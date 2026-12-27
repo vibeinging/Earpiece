@@ -1,4 +1,4 @@
-name: A-ear
+name: Earpiece
 options:
   bundleIdPrefix: com.four
   deploymentTarget:
@@ -16,10 +16,10 @@ settings:
     # 钥匙串里是统一的 Apple Development 证书，xcodegen 的默认值仍指向旧的 Mac Development。
     CODE_SIGN_IDENTITY: "Apple Development"
     DEVELOPMENT_TEAM: ""
-    MARKETING_VERSION: "0.1.5"
-    CURRENT_PROJECT_VERSION: "6"
+    MARKETING_VERSION: "0.2.0"
+    CURRENT_PROJECT_VERSION: "7"
 targets:
-  A-ear:
+  Earpiece:
     type: application
     platform: macOS
     sources:
@@ -34,17 +34,18 @@ targets:
       path: Info.plist
       properties:
         LSUIElement: true
-        CFBundleDisplayName: A-ear
+        LSHasLocalizedDisplayName: true
+        CFBundleDisplayName: 耳返
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
-        AearUpdateRepository: vibeinging/A-ear
-        NSMicrophoneUsageDescription: A-ear 在你开启录音时录下周围的声音，用于本机转写和总结。
-        NSSpeechRecognitionUsageDescription: A-ear 用系统自带的语音识别在本机把录音转成文字。
-        NSAudioCaptureUsageDescription: A-ear 在你开启「同时录制电脑系统声音」或检测到腾讯会议、飞书会议时，采集电脑播放的对方声音用于本机转写。
-        NSCalendarsFullAccessUsageDescription: A-ear 读取本机日历中的会议标题与参会人，自动标注时间轴上的会议名称并提供说话人快捷选项，不上云。
-        NSLocalNetworkUsageDescription: A-ear 通过局域网接收来自你 iPhone 与 Apple Watch 的录音块，全在本机处理，不上传云端。
+        EarpieceUpdateRepository: vibeinging/Earpiece
+        NSMicrophoneUsageDescription: 耳返在你开启录音时录下周围的声音，用于本机转写和总结。
+        NSSpeechRecognitionUsageDescription: 耳返用系统自带的语音识别在本机把录音转成文字。
+        NSAudioCaptureUsageDescription: 耳返在你开启「同时录制电脑系统声音」或检测到腾讯会议、飞书会议时，采集电脑播放的对方声音用于本机转写。
+        NSCalendarsFullAccessUsageDescription: 耳返读取本机日历中的会议标题与参会人，自动标注时间轴上的会议名称并提供说话人快捷选项，不上云。
+        NSLocalNetworkUsageDescription: 耳返通过局域网接收来自你 iPhone 与 Apple Watch 的录音块，全在本机处理，不上传云端。
         NSBonjourServices:
-          - _aear._tcp
+          - _earpiece._tcp
         NSAppTransportSecurity:
           NSAllowsLocalNetworking: true
     entitlements:
@@ -55,13 +56,14 @@ targets:
         com.apple.security.cs.disable-library-validation: true
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.four.aear
+        PRODUCT_NAME: Earpiece
+        PRODUCT_BUNDLE_IDENTIFIER: com.four.earpiece
         ARCHS: "arm64 x86_64"
         ENABLE_APP_SANDBOX: NO
         ENABLE_HARDENED_RUNTIME: YES
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
 
-  A-ear-iOS:
+  Earpiece-iOS:
     type: application
     platform: iOS
     sources:
@@ -70,7 +72,7 @@ targets:
     dependencies:
       - package: AearKit
         product: AearCore
-      - target: A-ear-Watch
+      - target: Earpiece-Watch
         embed: true
     entitlements:
       path: A-ear-iOS/A-ear-iOS.entitlements
@@ -82,27 +84,27 @@ targets:
     info:
       path: A-ear-iOS/Info.plist
       properties:
-        CFBundleDisplayName: A-ear
+        CFBundleDisplayName: 耳返
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         UILaunchScreen: {}
         UIBackgroundModes:
           - audio
-        NSMicrophoneUsageDescription: A-ear 用麦克风录制语音，用于本机离线转写和总结。
-        NSSpeechRecognitionUsageDescription: A-ear 用系统自带的语音识别在本机把手表和手机录音转成文字。
-        NSCameraUsageDescription: A-ear 用相机扫描 Mac 设置页的配对二维码，建立本地局域网加密连接。
-        NSLocalNetworkUsageDescription: A-ear 通过局域网发现同 Wi-Fi 下的 Mac，Mac 在线时将录音直接发给 Mac 离线处理，不上传云端。
+        NSMicrophoneUsageDescription: 耳返用麦克风录制语音，用于本机离线转写和总结。
+        NSSpeechRecognitionUsageDescription: 耳返用系统自带的语音识别在本机把手表和手机录音转成文字。
+        NSCameraUsageDescription: 耳返用相机扫描 Mac 设置页的配对二维码，建立本地局域网加密连接。
+        NSLocalNetworkUsageDescription: 耳返通过局域网发现同 Wi-Fi 下的 Mac，Mac 在线时将录音直接发给 Mac 离线处理，不上传云端。
         NSBonjourServices:
-          - _aear._tcp
+          - _earpiece._tcp
         NSAppTransportSecurity:
           NSAllowsLocalNetworking: true
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.four.aear.ios
+        PRODUCT_BUNDLE_IDENTIFIER: com.four.earpiece.ios
         SUPPORTED_PLATFORMS: "iphoneos iphonesimulator"
         TARGETED_DEVICE_FAMILY: "1"
 
-  A-ear-Watch:
+  Earpiece-Watch:
     type: application
     platform: watchOS
     sources:
@@ -114,25 +116,25 @@ targets:
     info:
       path: A-ear-Watch/Info.plist
       properties:
-        CFBundleDisplayName: A-ear
+        CFBundleDisplayName: 耳返
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         WKApplication: true
-        WKCompanionAppBundleIdentifier: com.four.aear.ios
+        WKCompanionAppBundleIdentifier: com.four.earpiece.ios
         WKBackgroundModes:
           - audio
-        NSMicrophoneUsageDescription: A-ear 在手表上省电录制周围语音，并同步到 iPhone 进行离线转写。
+        NSMicrophoneUsageDescription: 耳返在手表上省电录制周围语音，并同步到 iPhone 进行离线转写。
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.four.aear.ios.watchkitapp
+        PRODUCT_BUNDLE_IDENTIFIER: com.four.earpiece.ios.watchkitapp
         SUPPORTED_PLATFORMS: "watchos watchsimulator"
         TARGETED_DEVICE_FAMILY: "4"
         SKIP_INSTALL: YES
 schemes:
-  A-ear:
+  Earpiece:
     build:
       targets:
-        A-ear: all
+        Earpiece: all
     run:
       config: Debug
     test:
@@ -143,15 +145,15 @@ schemes:
       config: Debug
     archive:
       config: Release
-  A-ear-iOS:
+  Earpiece-iOS:
     build:
       targets:
-        A-ear-iOS: all
+        Earpiece-iOS: all
     run:
       config: Debug
-  A-ear-Watch:
+  Earpiece-Watch:
     build:
       targets:
-        A-ear-Watch: all
+        Earpiece-Watch: all
     run:
       config: Debug

@@ -1,10 +1,11 @@
 import Foundation
 
-/// Where A-ear keeps its data. Recordings may live on another volume; everything small stays here.
+/// Where Earpiece keeps its data. Recordings may live on another volume; everything small stays here.
 public enum StorageLayout {
-    private static let defaultRoot: URL = FileManager.default
+    private static let supportRoot: URL = FileManager.default
         .urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-        .appendingPathComponent("A-ear", isDirectory: true)
+    private static let defaultRoot = supportRoot.appendingPathComponent("Earpiece", isDirectory: true)
+    public static var legacyDefaultRoot: URL { supportRoot.appendingPathComponent("A-ear", isDirectory: true) }
 
     /// Tests and verification runs point this at a scratch folder so the real data is never touched.
     private static var root = defaultRoot
@@ -15,7 +16,64 @@ public enum StorageLayout {
         root = url
     }
 
-    public static var databaseURL: URL { applicationSupportDirectory.appendingPathComponent("aear.sqlite3") }
+    public static var databaseURL: URL { applicationSupportDirectory.appendingPathComponent("earpiece.sqlite3") }
+
+    @discardableResult
+    public static func migrateLegacyDataDirectoryIfNeeded(fileManager: FileManager = .default) -> Bool {
+        guard root == defaultRoot else { return false }
+        return (try? migrateLegacyDirectory(from: legacyDefaultRoot, to: defaultRoot, fileManager: fileManager)) ?? false
+    }
+
+    static func prepareDatabase(at url: URL) throws {
+        guard root == defaultRoot, url == databaseURL else { return }
+        // Propagate migration errors before SQLite can create an empty replacement database.
+        try migrateLegacyDirectory(from: legacyDefaultRoot, to: defaultRoot)
+    }
+
+    @discardableResult
+    public static func migrateLegacyDirectory(
+        from legacyRoot: URL, to newRoot: URL, fileManager: FileManager = .default
+    ) throws -> Bool {
+        guard legacyRoot.standardizedFileURL != newRoot.standardizedFileURL,
+              !fileManager.fileExists(atPath: newRoot.appendingPathComponent("earpiece.sqlite3").path)
+        else { return false }
+
+        let oldDatabase = legacyRoot.appendingPathComponent("aear.sqlite3")
+        let pendingDatabase = newRoot.appendingPathComponent("aear.sqlite3")
+        var moved = false
+        if !fileManager.fileExists(atPath: newRoot.path) {
+            var directory: ObjCBool = false
+            guard fileManager.fileExists(atPath: legacyRoot.path, isDirectory: &directory),
+                  directory.boolValue else { return false }
+            try fileManager.moveItem(at: legacyRoot, to: newRoot)
+            moved = true
+        } else if !fileManager.fileExists(atPath: pendingDatabase.path),
+                  fileManager.fileExists(atPath: oldDatabase.path) {
+            // Another component may already have created the destination. Avoid merging
+            // conflicting trees or creating an empty database over an unfinished move.
+            let names = try fileManager.contentsOfDirectory(atPath: legacyRoot.path)
+            for name in names where fileManager.fileExists(atPath: newRoot.appendingPathComponent(name).path) {
+                throw CocoaError(.fileWriteFileExists, userInfo: [NSFilePathErrorKey: newRoot.appendingPathComponent(name).path])
+            }
+            for name in names where name != "aear.sqlite3" {
+                try fileManager.moveItem(at: legacyRoot.appendingPathComponent(name), to: newRoot.appendingPathComponent(name))
+            }
+            try fileManager.moveItem(at: oldDatabase, to: pendingDatabase)
+        }
+
+        // Resume after an interrupted directory move. Publish the database last so a
+        // retry can finish renaming its journal without ever opening a partial database.
+        guard fileManager.fileExists(atPath: pendingDatabase.path)
+        else { return moved }
+        for suffix in ["-wal", "-shm", "-journal", ""] {
+            let source = newRoot.appendingPathComponent("aear.sqlite3" + suffix)
+            if fileManager.fileExists(atPath: source.path) {
+                try fileManager.moveItem(at: source, to: newRoot.appendingPathComponent("earpiece.sqlite3" + suffix))
+            }
+        }
+        return true
+    }
+
     /// Recordings when no other location is set.
     public static var defaultRecordingsDirectory: URL { applicationSupportDirectory.appendingPathComponent("Recordings", isDirectory: true) }
     /// Where chunks go while the recordings location cannot be reached.

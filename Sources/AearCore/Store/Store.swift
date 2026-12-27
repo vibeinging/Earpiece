@@ -58,7 +58,8 @@ public final class Store: @unchecked Sendable {
             mergedIntoID INTEGER,
             mergedSources TEXT,
             refinedText TEXT,
-            refinedModel TEXT
+            refinedModel TEXT,
+            translatedText TEXT
         )
         """,
         "CREATE INDEX IF NOT EXISTS segments_chunk ON segments(chunkID)",
@@ -137,6 +138,7 @@ public final class Store: @unchecked Sendable {
 
     public init(url: URL) throws {
         self.url = url
+        try StorageLayout.prepareDatabase(at: url)
         try StorageLayout.ensureDirectory(url.deletingLastPathComponent())
         db = try SQLiteDatabase(url: url)
         for statement in Self.schema {
@@ -169,6 +171,10 @@ public final class Store: @unchecked Sendable {
         if !segmentCols.contains("refinedText") {
             try db.execute("ALTER TABLE segments ADD COLUMN refinedText TEXT")
         }
+        if !segmentCols.contains("translatedText") {
+            try db.execute("ALTER TABLE segments ADD COLUMN translatedText TEXT")
+        }
+        try migrateRecordingPaths()
         let vpCols = Set(try db.query("PRAGMA table_info(segment_voiceprints)", []) { $0.text(1) })
         if !vpCols.contains("rmsDB") {
             try db.execute("ALTER TABLE segment_voiceprints ADD COLUMN rmsDB REAL")
@@ -180,6 +186,29 @@ public final class Store: @unchecked Sendable {
         let summaryCols = Set(try db.query("PRAGMA table_info(conversation_summaries)", []) { $0.text(1) })
         if !summaryCols.contains("dismissedTasksJSON") {
             try db.execute("ALTER TABLE conversation_summaries ADD COLUMN dismissedTasksJSON TEXT NOT NULL DEFAULT '[]'")
+        }
+    }
+
+    private func migrateRecordingPaths() throws {
+        let root = url.deletingLastPathComponent()
+        guard root.lastPathComponent != "A-ear" else { return }
+        let marker = "/Application Support/A-ear/"
+        let paths = try db.query("SELECT filePath FROM chunks WHERE instr(filePath, ?) > 0", [.text(marker)]) {
+            $0.text(0)
+        }
+        guard !paths.isEmpty else { return }
+        try db.transaction {
+            for path in paths {
+                guard let range = path.range(of: marker) else { continue }
+                let suffix = String(path[range.upperBound...])
+                guard !suffix.split(separator: "/").contains("..") else { continue }
+                let replacement = root.appendingPathComponent(suffix).path
+                guard FileManager.default.fileExists(atPath: replacement)
+                    || !FileManager.default.fileExists(atPath: path) else { continue }
+                // Keep both rows if a separate import already owns the new path.
+                try db.execute("UPDATE OR IGNORE chunks SET filePath = ? WHERE filePath = ?",
+                               [.text(replacement), .text(path)])
+            }
         }
     }
 
@@ -285,7 +314,7 @@ public final class Store: @unchecked Sendable {
         }
     }
 
-    /// Returns indexed event timestamps on `day` where A-ear detected an active local call/meeting.
+    /// Returns indexed event timestamps on `day` where Earpiece detected an active local call/meeting.
     public func callDetectionTimestampsMS(onDay day: String, chunks dayChunks: [ChunkRecord]? = nil) throws -> [Int64] {
         let resolvedChunks = try dayChunks ?? chunks(onDay: day)
         guard let minStart = resolvedChunks.map(\.startMS).min(),
@@ -307,7 +336,7 @@ public final class Store: @unchecked Sendable {
 
     // MARK: - Transcripts
 
-    static let segmentColumns = "id, chunkID, startMS, endMS, day, text, speakerID, speakerLabel, speakerSource, speakerScore, mergedIntoID, mergedSources, refinedText, refinedModel"
+    static let segmentColumns = "id, chunkID, startMS, endMS, day, text, speakerID, speakerLabel, speakerSource, speakerScore, mergedIntoID, mergedSources, refinedText, refinedModel, translatedText"
 
     /// Stores how a chunk's transcription ended, together with its sentences. An earlier
     /// attempt at the same chunk is replaced.
@@ -328,19 +357,7 @@ public final class Store: @unchecked Sendable {
                  .text(transcript.error), .integer(transcript.elapsedMS), .integer(transcript.finishedMS)]
             )
             for segment in segments {
-                try db.execute(
-                    "INSERT INTO segments (chunkID, startMS, endMS, day, text, speakerID, speakerLabel, speakerSource, speakerScore, mergedIntoID, mergedSources, refinedText, refinedModel) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    [.integer(segment.chunkID), .integer(segment.startMS), .integer(segment.endMS),
-                     .text(segment.day), .text(segment.text),
-                     segment.speakerID.map(SQLValue.text) ?? .null,
-                     segment.speakerLabel.map(SQLValue.text) ?? .null,
-                     segment.speakerSource.map { SQLValue.text($0.rawValue) } ?? .null,
-                     segment.speakerScore.map(SQLValue.real) ?? .null,
-                     segment.mergedIntoID.map(SQLValue.integer) ?? .null,
-                     segment.mergedSources.map(SQLValue.text) ?? .null,
-                     segment.refinedText.map(SQLValue.text) ?? .null,
-                     segment.refinedModel.map(SQLValue.text) ?? .null]
-                )
+                try insertSegment(segment, chunkID: segment.chunkID)
             }
         }
     }
@@ -354,21 +371,26 @@ public final class Store: @unchecked Sendable {
             guard existing.isEmpty else { return }
             try db.execute("DELETE FROM segments WHERE chunkID = ?", [.integer(chunkID)])
             for segment in segments {
-                try db.execute(
-                    "INSERT INTO segments (chunkID, startMS, endMS, day, text, speakerID, speakerLabel, speakerSource, speakerScore, mergedIntoID, mergedSources, refinedText, refinedModel) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    [.integer(chunkID), .integer(segment.startMS), .integer(segment.endMS),
-                     .text(segment.day), .text(segment.text),
-                     segment.speakerID.map(SQLValue.text) ?? .null,
-                     segment.speakerLabel.map(SQLValue.text) ?? .null,
-                     segment.speakerSource.map { SQLValue.text($0.rawValue) } ?? .null,
-                     segment.speakerScore.map(SQLValue.real) ?? .null,
-                     segment.mergedIntoID.map(SQLValue.integer) ?? .null,
-                     segment.mergedSources.map(SQLValue.text) ?? .null,
-                     segment.refinedText.map(SQLValue.text) ?? .null,
-                     segment.refinedModel.map(SQLValue.text) ?? .null]
-                )
+                try insertSegment(segment, chunkID: chunkID)
             }
         }
+    }
+
+    private func insertSegment(_ segment: SegmentRecord, chunkID: Int64) throws {
+        try db.execute(
+            "INSERT INTO segments (chunkID, startMS, endMS, day, text, speakerID, speakerLabel, speakerSource, speakerScore, mergedIntoID, mergedSources, refinedText, refinedModel, translatedText) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [.integer(chunkID), .integer(segment.startMS), .integer(segment.endMS),
+             .text(segment.day), .text(segment.text),
+             segment.speakerID.map(SQLValue.text) ?? .null,
+             segment.speakerLabel.map(SQLValue.text) ?? .null,
+             segment.speakerSource.map { SQLValue.text($0.rawValue) } ?? .null,
+             segment.speakerScore.map(SQLValue.real) ?? .null,
+             segment.mergedIntoID.map(SQLValue.integer) ?? .null,
+             segment.mergedSources.map(SQLValue.text) ?? .null,
+             segment.refinedText.map(SQLValue.text) ?? .null,
+             segment.refinedModel.map(SQLValue.text) ?? .null,
+             segment.translatedText.map(SQLValue.text) ?? .null]
+        )
     }
 
     public func latestFailedTranscriptError() throws -> String? {
@@ -510,9 +532,8 @@ public final class Store: @unchecked Sendable {
                 .replacingOccurrences(of: "\\", with: "\\\\")
                 .replacingOccurrences(of: "%", with: "\\%")
                 .replacingOccurrences(of: "_", with: "\\_")
-            conditions.append("(text LIKE ? ESCAPE '\\' OR COALESCE(refinedText, '') LIKE ? ESCAPE '\\')")
-            values.append(.text("%\(escaped)%"))
-            values.append(.text("%\(escaped)%"))
+            conditions.append("(text LIKE ? ESCAPE '\\' OR COALESCE(refinedText, '') LIKE ? ESCAPE '\\' OR COALESCE(translatedText, '') LIKE ? ESCAPE '\\')")
+            values.append(contentsOf: Array(repeating: .text("%\(escaped)%"), count: 3))
         }
         if let sinceDay, !sinceDay.isEmpty {
             conditions.append("day >= ?")
@@ -840,6 +861,11 @@ public final class Store: @unchecked Sendable {
         )
     }
 
+    public func updateSegmentTranslation(segmentID: Int64, translatedText: String?) throws {
+        try db.execute("UPDATE segments SET translatedText = ? WHERE id = ?",
+                       [translatedText.map(SQLValue.text) ?? .null, .integer(segmentID)])
+    }
+
     /// Stores or clears LLM-refined text while keeping the raw ASR `text` untouched.
     public func updateSegmentRefinement(segmentID: Int64, refinedText: String?, model: String?) throws {
         try db.execute(
@@ -925,7 +951,8 @@ public final class Store: @unchecked Sendable {
             mergedIntoID: s.isNull(10) ? nil : s.integer(10),
             mergedSources: s.isNull(11) ? nil : s.text(11),
             refinedText: s.isNull(12) ? nil : s.text(12),
-            refinedModel: s.isNull(13) ? nil : s.text(13)
+            refinedModel: s.isNull(13) ? nil : s.text(13),
+            translatedText: s.isNull(14) ? nil : s.text(14)
         )
     }
 

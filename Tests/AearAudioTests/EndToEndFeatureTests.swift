@@ -214,7 +214,7 @@ final class EndToEndFeatureTests: XCTestCase {
         try FileManager.default.createDirectory(at: dataDir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: tmp) }
 
-        let store = try Store(url: dataDir.appendingPathComponent("aear.sqlite3"))
+        let store = try Store(url: dataDir.appendingPathComponent("earpiece.sqlite3"))
         var chunk = ChunkRecord(startMS: 1_765_000_000_000, durationMS: 60_000, day: "2026-12-06", filePath: "/tmp/x.caf", byteCount: 100, deviceName: "DJI Mic")
         try store.insertChunk(&chunk)
         try store.recordTranscript(
@@ -224,8 +224,8 @@ final class EndToEndFeatureTests: XCTestCase {
         var note = NoteRecord(createdMS: 1_765_000_005_000, day: "2026-12-06", text: "记得带上双轨测试报告")
         try store.insertNote(&note)
 
-        _ = try SkillExporter.export(to: skillDir, config: .init(dataDirectory: dataDir, recordingsDirectory: tmp))
-        let pyScript = skillDir.appendingPathComponent("scripts/aear_read.py")
+        let exported = try SkillExporter.export(to: skillDir, config: .init(dataDirectory: dataDir, recordingsDirectory: tmp))
+        let pyScript = exported.readerScript
 
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/usr/bin/python3")

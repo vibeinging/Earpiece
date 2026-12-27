@@ -6,6 +6,7 @@ public struct HandoffTranscript: Codable, Equatable, Sendable {
         public var startMS: Int64
         public var endMS: Int64
         public var text: String
+        public var translatedText: String?
         /// Optional speaker identifier (present when speaker diarization is enabled).
         public var speakerID: String?
         /// Optional speaker display name such as "我" or "说话人 1".
@@ -19,11 +20,13 @@ public struct HandoffTranscript: Codable, Equatable, Sendable {
             text: String,
             speakerID: String? = nil,
             speaker: String? = nil,
-            sources: [String]? = nil
+            sources: [String]? = nil,
+            translatedText: String? = nil
         ) {
             self.startMS = startMS
             self.endMS = endMS
             self.text = text
+            self.translatedText = translatedText
             self.speakerID = speakerID
             self.speaker = speaker
             self.sources = sources
@@ -94,7 +97,7 @@ public struct HandoffManifest: Codable, Equatable, Sendable {
     }
 }
 
-/// Snapshot of active A-ear paths written to `paths.json` inside the app data folder so
+/// Snapshot of active Earpiece paths written to `paths.json` inside the app data folder so
 /// exported Skills and read scripts stay accurate even after the user changes storage location.
 public struct RuntimePaths: Codable, Equatable, Sendable {
     public var dataDir: String
@@ -146,7 +149,7 @@ public struct RuntimePaths: Codable, Equatable, Sendable {
 }
 
 /// Writes a transcript into a folder of its own, in a form an agent can read without knowing
-/// anything about A-ear's database.
+/// anything about Earpiece's database.
 public enum DayExporter {
     /// How much is handed over.
     public enum Scope: String, Sendable {
@@ -328,7 +331,8 @@ public enum DayExporter {
                             text: Self.oneLine($0.displayText),
                             speakerID: $0.speakerID,
                             speaker: $0.displaySpeaker,
-                            sources: tiers.count >= 2 ? tiers.map(\.code) : nil
+                            sources: tiers.count >= 2 ? tiers.map(\.code) : nil,
+                            translatedText: $0.translatedText.map(Self.oneLine)
                         )
                     }
                 )
@@ -359,6 +363,9 @@ public enum DayExporter {
                 } else {
                     lines.append("[\(clock(segment.startMS))] \(oneLine(segment.displayText))")
                 }
+                if let translation = segment.translatedText.map(oneLine), !translation.isEmpty {
+                    lines.append("  译文：\(translation)")
+                }
             }
         }
         lines.append("")
@@ -387,7 +394,7 @@ public enum DayExporter {
         return try encoder.encode(value)
     }
 
-    /// Readable by the owner only, like everything else A-ear writes.
+    /// Readable by the owner only, like everything else Earpiece writes.
     private static func write(_ text: String, to url: URL) throws {
         try write(Data(text.utf8), to: url)
     }

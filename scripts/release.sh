@@ -1,5 +1,5 @@
 #!/bin/zsh
-# 构建可分发的签名 + 公证版 A-ear.app 与拖拽安装 DMG（消除 macOS Gatekeeper「无法验证开发者」提示）。
+# 构建可分发的签名 + 公证版 Earpiece.app 与拖拽安装 DMG（消除 macOS Gatekeeper「无法验证开发者」提示）。
 #
 # 用法：
 #   scripts/release.sh                                   # 构建 Universal (arm64+x86_64) 签名 DMG + SHA256
@@ -9,10 +9,10 @@
 #
 # 可在 scripts/.env.local（已 gitignore）配置本机参数：
 #   DEVELOPMENT_TEAM="<你的TeamID>"
-#   NOTARY_PROFILE="A-ear-Notary"
+#   NOTARY_PROFILE="Earpiece-Notary"
 #
 # 首次开启 --notarize 前，只需把 Apple ID 专用密码存进本机钥匙串一次：
-#   xcrun notarytool store-credentials "A-ear-Notary" \
+#   xcrun notarytool store-credentials "Earpiece-Notary" \
 #     --apple-id "<你的AppleID邮箱>" \
 #     --team-id "<你的TeamID>" \
 #     --password "<App专用密码>"
@@ -28,7 +28,7 @@ fi
 NOTARIZE=0
 PUBLISH=0
 ALSO_INTEL=0
-NOTARY_PROFILE="${NOTARY_PROFILE:-A-ear-Notary}"
+NOTARY_PROFILE="${NOTARY_PROFILE:-Earpiece-Notary}"
 VERSION="${VERSION:-}"
 
 for arg in "$@"; do
@@ -52,8 +52,8 @@ xcodegen generate >/dev/null
 
 typeset -a build_args
 build_args=(
-  -project A-ear.xcodeproj
-  -scheme A-ear
+  -project Earpiece.xcodeproj
+  -scheme Earpiece
   -configuration Release
   -derivedDataPath build/DerivedDataRelease
   ARCHS="arm64 x86_64"
@@ -70,8 +70,8 @@ fi
 
 xcodebuild "${build_args[@]}" build >/dev/null
 
-BUILT_APP="$ROOT/build/DerivedDataRelease/Build/Products/Release/A-ear.app"
-BUILT_ARCHS="$(lipo -archs "$BUILT_APP/Contents/MacOS/A-ear")"
+BUILT_APP="$ROOT/build/DerivedDataRelease/Build/Products/Release/Earpiece.app"
+BUILT_ARCHS="$(lipo -archs "$BUILT_APP/Contents/MacOS/Earpiece")"
 echo "==> 编译完成，主程序架构: $BUILT_ARCHS"
 if [[ "$BUILT_ARCHS" != *"x86_64"* || "$BUILT_ARCHS" != *"arm64"* ]]; then
   echo "错误：预期 Universal (arm64 + x86_64)，实际架构为: $BUILT_ARCHS" >&2
@@ -79,7 +79,7 @@ if [[ "$BUILT_ARCHS" != *"x86_64"* || "$BUILT_ARCHS" != *"arm64"* ]]; then
 fi
 
 if [[ -z "$VERSION" ]]; then
-  VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$BUILT_APP/Contents/Info.plist" 2>/dev/null || echo '0.1.0')"
+  VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$BUILT_APP/Contents/Info.plist" 2>/dev/null || echo '0.2.0')"
 fi
 
 DIST_DIR="$ROOT/dist"
@@ -128,14 +128,14 @@ sign_and_package_dmg() {
     --sign "$IDENTITY" "$work_app"
 
   codesign --verify --deep --strict --verbose=2 "$work_app"
-  echo "==> App 签名校验通过 (${dmg_name}, 架构: $(lipo -archs "$work_app/Contents/MacOS/A-ear"))"
+  echo "==> App 签名校验通过 (${dmg_name}, 架构: $(lipo -archs "$work_app/Contents/MacOS/Earpiece"))"
 
   echo "==> 打包拖拽安装 DMG: $dmg_path"
   mkdir -p "$stage_dir"
-  cp -R "$work_app" "$stage_dir/A-ear.app"
+  cp -R "$work_app" "$stage_dir/Earpiece.app"
   ln -s /Applications "$stage_dir/Applications"
 
-  hdiutil create -volname "A-ear" -srcfolder "$stage_dir" -ov -format UDZO "$dmg_path" >/dev/null
+  hdiutil create -volname "Earpiece" -srcfolder "$stage_dir" -ov -format UDZO "$dmg_path" >/dev/null
   rm -rf "$stage_dir"
 
   codesign --force --timestamp --sign "$IDENTITY" "$dmg_path"
@@ -162,8 +162,8 @@ sign_and_package_dmg() {
   fi
 }
 
-APP="$DIST_DIR/A-ear.app"
-DMG_NAME="A-ear-${VERSION}.dmg"
+APP="$DIST_DIR/Earpiece.app"
+DMG_NAME="Earpiece-${VERSION}.dmg"
 DMG="$DIST_DIR/$DMG_NAME"
 SHA_FILE="${DMG}.sha256"
 
@@ -173,7 +173,7 @@ typeset -a release_assets
 release_assets=("$DMG" "$SHA_FILE")
 
 if [[ "$ALSO_INTEL" -eq 1 ]]; then
-  INTEL_DMG_NAME="A-ear-${VERSION}-intel-x86_64.dmg"
+  INTEL_DMG_NAME="Earpiece-${VERSION}-intel-x86_64.dmg"
   INTEL_DMG="$DIST_DIR/$INTEL_DMG_NAME"
   INTEL_SHA="${INTEL_DMG}.sha256"
   sign_and_package_dmg "$BUILT_APP" "$INTEL_DMG_NAME" "x86_64" ""
@@ -191,7 +191,7 @@ if [[ "$PUBLISH" -eq 1 ]]; then
   TAG="v${VERSION}"
   echo "==> 发布 GitHub Release $TAG..."
   gh release create "$TAG" "${release_assets[@]}" \
-    --title "A-ear ${TAG}" \
+    --title "Earpiece ${TAG}" \
     --generate-notes
   echo "==> GitHub Release $TAG 已发布！"
 fi

@@ -35,7 +35,7 @@ struct Arguments {
 
 func usage() {
     print("""
-    aearctl — A-ear 的命令行验证工具
+    aearctl — 耳返 Earpiece v0.2.0 的命令行验证工具
 
     probe [--locale zh-CN] [--json]        转写引擎、语言包、麦克风权限和输入设备
     setup [--locale zh-CN]                 下载并安装语言包
@@ -52,7 +52,7 @@ func usage() {
     export [--day YYYY-MM-DD] [--data-dir DIR]
                                            把数据库里的转写同步导出到 transcripts/YYYY-MM-DD/
     export-skill [--out DIR] [--data-dir DIR]
-                                           导出供外部 Agent 使用的 a-ear Skill（默认到 ~/.agents/skills/a-ear）
+                                           导出供外部 Agent 使用的 earpiece Skill（默认到 ~/.agents/skills/earpiece）
     """)
 }
 
@@ -249,12 +249,12 @@ func record() async -> Int32 {
     let seconds = Double(arguments.value("--seconds") ?? "20") ?? 20
     let chunkSeconds = Double(arguments.value("--chunk-seconds") ?? "300") ?? 300
     let speed = Double(arguments.value("--speed") ?? "1") ?? 1
-    let out = URL(fileURLWithPath: arguments.value("--out") ?? NSTemporaryDirectory() + "aear-recordings", isDirectory: true)
+    let out = URL(fileURLWithPath: arguments.value("--out") ?? NSTemporaryDirectory() + "earpiece-recordings", isDirectory: true)
     let json = arguments.flag("--json")
     let collector = ChunkCollector()
     let level = LevelTap()
     let keepAwake = KeepAwake()
-    keepAwake.begin(reason: "A-ear 录音测试")
+    keepAwake.begin(reason: "耳返 录音测试")
     let recorder = AudioRecorder(options: .init(outputDirectory: out, chunkSeconds: chunkSeconds))
     recorder.onEvent = { event in
         switch event {
@@ -449,7 +449,7 @@ func drain() async -> Int32 {
     let root = URL(fileURLWithPath: path, isDirectory: true)
     let store: Store
     do {
-        store = try Store(url: root.appendingPathComponent("aear.sqlite3"))
+        store = try Store(url: root.appendingPathComponent("earpiece.sqlite3"))
     } catch {
         print("打不开 \(root.path) 里的数据库：\(error.localizedDescription)")
         return 1
@@ -532,7 +532,7 @@ func exportTranscripts() -> Int32 {
     let dataDir = arguments.value("--data-dir").map { URL(fileURLWithPath: $0, isDirectory: true) } ?? StorageLayout.applicationSupportDirectory
     let store: Store
     do {
-        store = try Store(url: dataDir.appendingPathComponent("aear.sqlite3"))
+        store = try Store(url: dataDir.appendingPathComponent("earpiece.sqlite3"))
     } catch {
         print("打不开数据库：\(error.localizedDescription)")
         return 1
@@ -568,7 +568,7 @@ func exportSkill() -> Int32 {
     }
     var recordingsDir: URL?
     var customSkill: String?
-    if let store = try? Store(url: dataDir.appendingPathComponent("aear.sqlite3")) {
+    if let store = try? Store(url: dataDir.appendingPathComponent("earpiece.sqlite3")) {
         let loaded = SettingsStore(store: store).load()
         recordingsDir = loaded.primaryLocation.resolve()
         customSkill = loaded.customSkillMarkdown

@@ -21,34 +21,50 @@ enum AearApp {
 
 private enum AearAppBootstrap {
     @MainActor
-    static func make() -> (RecorderController, TranscriptController, AppEnvironment.Overrides) {
+    static func make() -> (RecorderController, TranscriptController, CopilotCoordinator, AppEnvironment.Overrides) {
         let overrides = AppEnvironment.overrides(from: ProcessInfo.processInfo.environment)
         AppEnvironment.apply(overrides)
         do {
+            if overrides.dataDirectory == nil {
+                StorageLayout.migrateLegacyDataDirectoryIfNeeded()
+                AppEnvironment.migrateLegacyDefaultsIfNeeded()
+            }
             let store = try Store()
             let controller = RecorderController(store: store, settingsStore: SettingsStore(store: store), verification: overrides)
             let transcript = TranscriptController(store: store, settings: controller.settings) { [weak controller] kind, message in
                 controller?.logEvent(kind, message)
             }
+            let copilot = CopilotCoordinator(recorder: controller, transcript: transcript)
             transcript.isCallActiveProvider = controller.isCallActiveProvider
             controller.onChunkIndexed = { [weak transcript] in transcript?.kick() }
-            controller.onSettingsChanged = { [weak transcript] settings in transcript?.applySettings(settings) }
+            controller.onSettingsChanged = { [weak transcript, weak copilot] settings in
+                transcript?.applySettings(settings)
+                copilot?.applySettings(settings)
+            }
             controller.onRecordingStopped = { [weak transcript] in transcript?.stopLiveSession() }
             controller.onCallEnded = { [weak transcript] in transcript?.handleCallEnded() }
-            controller.onActiveMeetingChanged = { [weak transcript] active in transcript?.setCallLiveCaptionActive(active) }
-            controller.setLiveAudioHandlers(
-                onChunkStarted: { [weak transcript] startMS in transcript?.startLiveSession(anchorMS: startMS) },
-                onPCM: { [weak transcript] buffer in transcript?.feedLivePCM(buffer) }
-            )
+            controller.onActiveMeetingChanged = { [weak transcript, weak copilot] active in
+                transcript?.setCallLiveCaptionActive(active)
+                copilot?.handleCallStateChanged(isActive: active)
+            }
+            controller.onShutdown = { [weak copilot] in copilot?.shutdown() }
+            controller.setLiveChunkStartHandler { [weak transcript] startMS in
+                transcript?.startLiveSession(anchorMS: startMS)
+            }
+            controller.setDualLiveAudioHandler { [weak transcript] mic, system, active in
+                transcript?.feedDualLivePCM(mic: mic, system: system, systemActive: active)
+            }
             DispatchQueue.main.async {
                 controller.launch()
                 transcript.start()
+                copilot.start()
+                if overrides.showCopilotHUD { copilot.showHUD() }
             }
-            return (controller, transcript, overrides)
+            return (controller, transcript, copilot, overrides)
         } catch {
             let alert = NSAlert()
             alert.alertStyle = .critical
-            alert.messageText = "A-ear 打不开自己的数据库"
+            alert.messageText = "耳返打不开自己的数据库"
             alert.informativeText = "\(error.localizedDescription)\n\n位置：\(StorageLayout.databaseURL.path)"
             alert.runModal()
             exit(1)
@@ -106,21 +122,23 @@ private struct AearModernApp: App {
     @Environment(\.dismissWindow) private var dismissWindow
     @StateObject private var controller: RecorderController
     @StateObject private var transcript: TranscriptController
+    @StateObject private var copilot: CopilotCoordinator
     @StateObject private var updater = AppUpdateController()
     @State private var section = MainWindow.Section.records
     @State private var didCheckOnboarding = false
     private let launchOverrides: AppEnvironment.Overrides
 
     init() {
-        let (controller, transcript, overrides) = AearAppBootstrap.make()
+        let (controller, transcript, copilot, overrides) = AearAppBootstrap.make()
         _controller = StateObject(wrappedValue: controller)
         _transcript = StateObject(wrappedValue: transcript)
+        _copilot = StateObject(wrappedValue: copilot)
         self.launchOverrides = overrides
     }
 
     var body: some Scene {
         MenuBarExtra {
-            MenuBarPopover(controller: controller, transcript: transcript, updater: updater, section: $section)
+            MenuBarPopover(controller: controller, transcript: transcript, copilot: copilot, updater: updater, section: $section)
         } label: {
             HStack(spacing: 4) {
                 Image(systemName: AearAppBootstrap.menuBarSymbol(for: controller))
@@ -144,14 +162,14 @@ private struct AearModernApp: App {
         }
         .menuBarExtraStyle(.window)
 
-        Window("A-ear", id: AearApp.mainWindowID) {
-            MainWindow(section: $section, recorder: controller, transcript: transcript, updater: updater)
+        Window("耳返", id: AearApp.mainWindowID) {
+            MainWindow(section: $section, recorder: controller, transcript: transcript, copilot: copilot, updater: updater)
         }
         .windowStyle(.hiddenTitleBar)
         .defaultSize(width: 960, height: 640)
         .defaultLaunchBehavior(.suppressed)
 
-        Window("欢迎使用 A-ear", id: AearApp.onboardingWindowID) {
+        Window("欢迎使用耳返 Earpiece", id: AearApp.onboardingWindowID) {
             OnboardingView(recorder: controller, transcript: transcript) {
                 dismissWindow(id: AearApp.onboardingWindowID)
                 NSApp.activate(ignoringOtherApps: true)
@@ -168,21 +186,23 @@ private struct AearLegacyApp: App {
     @Environment(\.dismissWindow) private var dismissWindow
     @StateObject private var controller: RecorderController
     @StateObject private var transcript: TranscriptController
+    @StateObject private var copilot: CopilotCoordinator
     @StateObject private var updater = AppUpdateController()
     @State private var section = MainWindow.Section.records
     @State private var didCheckOnboarding = false
     private let launchOverrides: AppEnvironment.Overrides
 
     init() {
-        let (controller, transcript, overrides) = AearAppBootstrap.make()
+        let (controller, transcript, copilot, overrides) = AearAppBootstrap.make()
         _controller = StateObject(wrappedValue: controller)
         _transcript = StateObject(wrappedValue: transcript)
+        _copilot = StateObject(wrappedValue: copilot)
         self.launchOverrides = overrides
     }
 
     var body: some Scene {
         MenuBarExtra {
-            MenuBarPopover(controller: controller, transcript: transcript, updater: updater, section: $section)
+            MenuBarPopover(controller: controller, transcript: transcript, copilot: copilot, updater: updater, section: $section)
         } label: {
             HStack(spacing: 4) {
                 Image(systemName: AearAppBootstrap.menuBarSymbol(for: controller))
@@ -206,13 +226,13 @@ private struct AearLegacyApp: App {
         }
         .menuBarExtraStyle(.window)
 
-        Window("A-ear", id: AearApp.mainWindowID) {
-            MainWindow(section: $section, recorder: controller, transcript: transcript, updater: updater)
+        Window("耳返", id: AearApp.mainWindowID) {
+            MainWindow(section: $section, recorder: controller, transcript: transcript, copilot: copilot, updater: updater)
         }
         .windowStyle(.hiddenTitleBar)
         .defaultSize(width: 960, height: 640)
 
-        Window("欢迎使用 A-ear", id: AearApp.onboardingWindowID) {
+        Window("欢迎使用耳返 Earpiece", id: AearApp.onboardingWindowID) {
             OnboardingView(recorder: controller, transcript: transcript) {
                 dismissWindow(id: AearApp.onboardingWindowID)
                 NSApp.activate(ignoringOtherApps: true)

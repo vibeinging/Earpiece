@@ -26,6 +26,7 @@ fileprivate enum DetailSelection: Equatable {
 struct TranscriptTimelineView: View {
     let recorder: RecorderController
     @ObservedObject var transcript: TranscriptController
+    @ObservedObject var copilot: CopilotCoordinator
     @ObservedObject var updater: AppUpdateController
     var openSettings: () -> Void
 
@@ -36,6 +37,7 @@ struct TranscriptTimelineView: View {
     @State private var newSpeakerName = ""
     @State private var enrollingSpeaker: SpeakerRecord?
     @State private var triggeredUpdateHere = false
+    @AppStorage("earpiece.dismissedSenseVoicePrompt") private var dismissedSenseVoicePrompt = false
     @AppStorage("aear.dismissedSelfVoicePrompt") private var dismissedSelfVoicePrompt = false
 
     var body: some View {
@@ -88,6 +90,10 @@ struct TranscriptTimelineView: View {
     private var topBanners: some View {
         VStack(spacing: 0) {
             updateBannerView
+            if transcript.asrBackend == .autoSenseVoice,
+               transcript.senseVoiceModelStatus == .notDownloaded, !dismissedSenseVoicePrompt {
+                senseVoicePromptBanner
+            }
             if transcript.readiness != .ready {
                 ReadinessBanner(transcript: transcript)
             }
@@ -128,6 +134,7 @@ struct TranscriptTimelineView: View {
             let matching = meta.conversation.segments.filter {
                 $0.displayText.localizedCaseInsensitiveContains(query)
                     || $0.text.localizedCaseInsensitiveContains(query)
+                    || ($0.translatedText?.localizedCaseInsensitiveContains(query) ?? false)
                     || ($0.displaySpeaker?.localizedCaseInsensitiveContains(query) ?? false)
             }
             guard !matching.isEmpty else { return nil }
@@ -406,6 +413,7 @@ struct TranscriptTimelineView: View {
                         ConversationDetailPane(
                             meta: meta,
                             transcript: transcript,
+                            copilot: copilot,
                             isRefining: transcript.refiningConversationIDs.contains(meta.id),
                             isSummarizing: transcript.summarizingConversationIDs.contains(meta.id),
                             nowPlayingID: transcript.nowPlayingID,
@@ -534,6 +542,27 @@ struct TranscriptTimelineView: View {
         transcript.diarizationSettings.provider == .localModel
             && !transcript.hasSelfVoiceprint
             && !dismissedSelfVoicePrompt
+    }
+
+    private var senseVoicePromptBanner: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "waveform").foregroundStyle(AearTheme.cerulean)
+            Text("下载本机 SenseVoice 中英混识小模型，彻底告别同音乱码与中英夹杂错字")
+                .font(AearFont.callout)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 0)
+            Button("立即下载") { transcript.downloadSenseVoiceModel() }
+                .controlSize(.small)
+                .buttonStyle(.borderedProminent)
+            Button { dismissedSenseVoicePrompt = true } label: {
+                Image(systemName: "xmark").foregroundStyle(.secondary)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("关闭 SenseVoice 下载提示")
+        }
+        .padding(.horizontal, 20)
+        .padding(.vertical, 8)
+        .background(AearTheme.ceruleanSoft)
     }
 
     private var selfVoicePromptBanner: some View {
@@ -819,6 +848,7 @@ private struct ConversationListRow: View {
 private struct ConversationDetailPane: View {
     let meta: ConversationItemMeta
     let transcript: TranscriptController
+    let copilot: CopilotCoordinator
     let isRefining: Bool
     let isSummarizing: Bool
     let nowPlayingID: Int64?
@@ -889,51 +919,70 @@ private struct ConversationDetailPane: View {
     }
 
     private func detailHeader(attendees: [String]) -> some View {
-        HStack(alignment: .center, spacing: 12) {
-            VStack(alignment: .leading, spacing: 4) {
-                Text(meta.displayTitle)
-                    .font(.system(size: 20, weight: .bold))
-                    .lineLimit(1)
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .center, spacing: 12) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(meta.displayTitle)
+                        .font(.system(size: 20, weight: .bold))
+                        .lineLimit(1)
 
-                HStack(spacing: 8) {
-                    Text("\(shortTime(meta.conversation.startMS)) – \(shortTime(meta.conversation.endMS))")
-                        .font(AearFont.meta)
-                        .foregroundStyle(.secondary)
-                        .monospacedDigit()
-                    Text("· \(DayTime.durationString(ms: meta.conversation.durationMS))")
-                        .font(AearFont.meta)
-                        .foregroundStyle(.secondary)
-                    if meta.isDualTrackCall {
-                        Text("双轨通话")
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(AearTheme.cerulean)
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 2)
-                            .background(AearTheme.ceruleanSoft, in: Capsule())
-                    }
-                    if let source = meta.sourceBadge {
-                        Label(source.label, systemImage: source.symbol)
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(AearTheme.cerulean)
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 2)
-                            .background(AearTheme.ceruleanSoft, in: Capsule())
-                            .help(source.help)
-                    }
-                    if meta.isAmbientBystander {
-                        Text("旁听")
-                            .font(.system(size: 11))
+                    HStack(spacing: 8) {
+                        Text("\(shortTime(meta.conversation.startMS)) – \(shortTime(meta.conversation.endMS))")
+                            .font(AearFont.meta)
                             .foregroundStyle(.secondary)
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 2)
-                            .background(Color.primary.opacity(0.06), in: Capsule())
-                            .help("未检测到「我」发言，已自动跳过 AI 总结与待办提取")
+                            .monospacedDigit()
+                        Text("· \(DayTime.durationString(ms: meta.conversation.durationMS))")
+                            .font(AearFont.meta)
+                            .foregroundStyle(.secondary)
+                        if meta.isDualTrackCall {
+                            Text("双轨通话")
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(AearTheme.cerulean)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2)
+                                .background(AearTheme.ceruleanSoft, in: Capsule())
+                        }
+                        if let source = meta.sourceBadge {
+                            Label(source.label, systemImage: source.symbol)
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(AearTheme.cerulean)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2)
+                                .background(AearTheme.ceruleanSoft, in: Capsule())
+                                .help(source.help)
+                        }
+                        if meta.isAmbientBystander {
+                            Text("旁听")
+                                .font(.system(size: 11))
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2)
+                                .background(Color.primary.opacity(0.06), in: Capsule())
+                                .help("未检测到「我」发言，已自动跳过 AI 总结与待办提取")
+                        }
                     }
                 }
+
+                Spacer(minLength: 10)
+
+                Button("加入备战") {
+                    copilot.pinConversationToActiveProfile(
+                        day: meta.conversation.segments.first?.day ?? transcript.day,
+                        conversationStartMS: meta.conversation.startMS,
+                        title: meta.displayTitle
+                    )
+                }
+                .controlSize(.small)
+                .help("把这场对话加入副驾当前的备战预设")
             }
+            detailActions(attendees: attendees)
+        }
+        .padding(.horizontal, 26)
+        .padding(.vertical, 14)
+    }
 
-            Spacer(minLength: 10)
-
+    private func detailActions(attendees: [String]) -> some View {
+        HStack(spacing: 8) {
             Button {
                 transcript.summarizeConversation(meta.conversation)
             } label: {
@@ -1055,8 +1104,6 @@ private struct ConversationDetailPane: View {
             .menuStyle(.borderlessButton)
             .fixedSize()
         }
-        .padding(.horizontal, 26)
-        .padding(.vertical, 14)
     }
 
     private var summarizePromptBar: some View {
@@ -1504,10 +1551,19 @@ private struct TimelineSentenceRow: View {
             speakerChip
 
             HStack(alignment: .firstTextBaseline, spacing: 6) {
-                Text(segment.displayText)
-                    .font(AearFont.body)
-                    .foregroundStyle(.primary)
-                    .multilineTextAlignment(.leading)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(segment.displayText)
+                        .font(AearFont.body)
+                        .foregroundStyle(.primary)
+                    if let translation = segment.translatedText?.trimmingCharacters(in: .whitespacesAndNewlines),
+                       !translation.isEmpty {
+                        Text(translation)
+                            .font(AearFont.callout)
+                            .foregroundStyle(.secondary)
+                            .accessibilityLabel("中文译文，\(translation)")
+                    }
+                }
+                .multilineTextAlignment(.leading)
                 if segment.isAIRefined {
                     Image(systemName: "sparkles")
                         .font(.system(size: 10, weight: .semibold))
@@ -1761,7 +1817,7 @@ struct ReadinessBanner: View {
                     ProgressView(value: progress).frame(width: 140)
                 }
             case .notAllowed:
-                banner("A-ear 尚未获得语音识别权限，请在「系统设置 › 隐私与安全性 › 语音识别」开启") {
+                banner("耳返尚未获得语音识别权限，请在「系统设置 › 隐私与安全性 › 语音识别」开启") {
                     HStack(spacing: 8) {
                         Button("打开系统设置") { Self.openSpeechSettings() }.controlSize(.small)
                         Button("重新检查") { transcript.start() }.controlSize(.small)

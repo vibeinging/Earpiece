@@ -28,6 +28,7 @@ struct MainWindow: View {
     @Binding var section: Section
     let recorder: RecorderController
     let transcript: TranscriptController
+    @ObservedObject var copilot: CopilotCoordinator
     let updater: AppUpdateController
 
     @State private var showGlobalSearch = false
@@ -69,6 +70,7 @@ struct MainWindow: View {
                 .padding(.top, 6)
 
             SidebarDualTrackBanner(recorder: recorder)
+            CopilotToggleButton(copilot: copilot)
 
             Button {
                 showGlobalSearch = true
@@ -154,6 +156,7 @@ struct MainWindow: View {
             TranscriptTimelineView(
                 recorder: recorder,
                 transcript: transcript,
+                copilot: copilot,
                 updater: updater,
                 openSettings: { section = .settings }
             )
@@ -164,7 +167,7 @@ struct MainWindow: View {
                 onOpenRecords: { section = .records }
             )
         case .settings:
-            SettingsPane(controller: recorder, transcript: transcript, updater: updater)
+            SettingsPane(controller: recorder, transcript: transcript, copilot: copilot, updater: updater)
         }
     }
 
@@ -389,5 +392,30 @@ private struct SidebarDaysList: View {
             return "\(totalMinutes)m"
         }
         return "\(max(1, Int(ms / 1000)))s"
+    }
+}
+
+struct CopilotToggleButton: View {
+    @ObservedObject var copilot: CopilotCoordinator
+
+    var body: some View {
+        Button {
+            copilot.toggleHUD()
+        } label: {
+            HStack(spacing: 6) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("🎧 耳返副驾").font(.headline)
+                    Text(copilot.isHUDVisible ? "防投屏窗已开启" : "防投屏窗已关闭")
+                        .font(.caption)
+                }
+                Spacer(minLength: 4)
+                Text("⌥⌘E").font(.caption.monospaced())
+            }
+            .padding(.vertical, 5)
+            .frame(maxWidth: .infinity)
+        }
+        .buttonStyle(.borderedProminent)
+        .tint(copilot.isHUDVisible ? .green : AearTheme.cerulean)
+        .help("显示或隐藏耳返副驾（⌥⌘E）")
     }
 }

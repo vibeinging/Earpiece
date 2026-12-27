@@ -252,7 +252,7 @@ struct WatchContentView: View {
 
     private var statusTitle: String {
         switch recorder.state {
-        case .idle: return "A-ear"
+        case .idle: return "耳返"
         case .recording: return "录音中"
         case .interrupted: return "已暂停"
         case .error(let msg): return msg

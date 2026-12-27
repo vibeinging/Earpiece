@@ -6,6 +6,7 @@ import SwiftUI
 struct MenuBarPopover: View {
     @ObservedObject var controller: RecorderController
     @ObservedObject var transcript: TranscriptController
+    @ObservedObject var copilot: CopilotCoordinator
     @ObservedObject var updater: AppUpdateController
     @Binding var section: MainWindow.Section
     @Environment(\.openWindow) private var openWindow
@@ -17,6 +18,7 @@ struct MenuBarPopover: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             headerCard
+            CopilotToggleButton(copilot: copilot)
             modeSwitchPills
             deviceAndQuickNoteRow
 
@@ -60,7 +62,7 @@ struct MenuBarPopover: View {
             bottomBar
         }
         .padding(16)
-        .frame(width: 376, height: 340, alignment: .top)
+        .frame(width: 376, height: 404, alignment: .top)
         .background(Color(nsColor: .windowBackgroundColor))
     }
 
@@ -393,7 +395,7 @@ struct MenuBarPopover: View {
             Button {
                 open(.records)
             } label: {
-                Label("打开 A-ear", systemImage: "macwindow")
+                Label("打开耳返", systemImage: "macwindow")
                     .font(AearFont.calloutMedium)
                     .foregroundStyle(.white)
                     .padding(.horizontal, 14)
@@ -428,7 +430,7 @@ struct MenuBarPopover: View {
                     .padding(6)
             }
             .buttonStyle(.plain)
-            .help("退出 A-ear")
+            .help("退出耳返")
         }
     }
 
@@ -550,7 +552,7 @@ struct MenuBarPopover: View {
             return sysErr
         }
         switch transcript.readiness {
-        case .missingModel, .installing: return "中文语音模型尚未就绪，打开 A-ear 下载"
+        case .missingModel, .installing: return "中文语音模型尚未就绪，打开耳返下载"
         case .notAllowed: return "尚未允许语音识别，录音暂时无法转文字"
         case .unavailable(let reason): return reason
         case .ready, .checking: break

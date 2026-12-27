@@ -180,6 +180,7 @@ public struct SegmentRecord: Codable, Equatable, Sendable, Identifiable {
     public var refinedText: String?
     /// Model name that last refined or checked this sentence.
     public var refinedModel: String?
+    public var translatedText: String? = nil
 
     public init(
         id: Int64 = 0,
@@ -195,7 +196,8 @@ public struct SegmentRecord: Codable, Equatable, Sendable, Identifiable {
         mergedIntoID: Int64? = nil,
         mergedSources: String? = nil,
         refinedText: String? = nil,
-        refinedModel: String? = nil
+        refinedModel: String? = nil,
+        translatedText: String? = nil
     ) {
         self.id = id
         self.chunkID = chunkID
@@ -211,6 +213,7 @@ public struct SegmentRecord: Codable, Equatable, Sendable, Identifiable {
         self.mergedSources = mergedSources
         self.refinedText = refinedText
         self.refinedModel = refinedModel
+        self.translatedText = translatedText
     }
 
     public var mergedSourceTiers: [RecordingSourceTier] {

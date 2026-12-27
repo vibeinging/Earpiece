@@ -129,7 +129,7 @@ final class RecorderController: ObservableObject {
         /// Armed in meetings-only mode: waiting silently for an online call or meeting to start.
         case standby
         case recording
-        /// A-ear stopped because storage asked for it; recording resumes on its own.
+        /// 耳返 stopped because storage asked for it; recording resumes on its own.
         case paused(reason: String)
         /// Recording is wanted but cannot start.
         case failed(reason: String)
@@ -178,6 +178,7 @@ final class RecorderController: ObservableObject {
     private var lastLevelAt: Date = .distantPast
 
     let store: Store
+    var currentStore: Store { store }
     private let settingsStore: SettingsStore
     private let verification: AppEnvironment.Overrides
     private let recorder: AudioRecorder
@@ -186,7 +187,7 @@ final class RecorderController: ObservableObject {
     private let housekeeper: Housekeeper
     private let keepAwake = KeepAwake()
     /// Disk work that must not block the menu.
-    private let maintenanceQueue = DispatchQueue(label: "com.four.aear.maintenance", qos: .utility)
+    private let maintenanceQueue = DispatchQueue(label: "com.four.earpiece.maintenance", qos: .utility)
     private let deviceObserver = InputDeviceObserver()
     private let meetingDetector = MeetingDetector()
     private let systemAudioTap: SystemAudioTap
@@ -551,7 +552,7 @@ final class RecorderController: ObservableObject {
                 markSystemAudioVerified()
                 systemAudioTestMessage = hasSignal
                     ? "已授权并收到电脑系统声音，双轨通话录制已就绪"
-                    : "系统音频采集已就绪（当前暂无软件正在放音；如未曾弹窗授权，请点右侧「打开隐私设置」确认已开启 A-ear 的「仅系统音频录制」）"
+                    : "系统音频采集已就绪（当前暂无软件正在放音；如未曾弹窗授权，请点右侧「打开隐私设置」确认已开启耳返的「仅系统音频录制」）"
             } catch {
                 systemAudioError = error.localizedDescription
                 systemAudioTestMessage = error.localizedDescription
@@ -742,6 +743,7 @@ final class RecorderController: ObservableObject {
     func shutdown() {
         guard !shutDown else { return }
         shutDown = true
+        onShutdown?()
         wantsRecording = false
         timers.forEach { $0.invalidate() }
         timers = []
@@ -957,7 +959,7 @@ final class RecorderController: ObservableObject {
     func startManualRecording(includeSystemAudio: Bool = false) {
         let auth = AVCaptureDevice.authorizationStatus(for: .audio)
         if auth == .denied || auth == .restricted {
-            status = .failed(reason: "未获得麦克风权限，请在「系统设置 → 隐私与安全性 → 麦克风」中勾选 A-ear")
+            status = .failed(reason: "未获得麦克风权限，请在「系统设置 → 隐私与安全性 → 麦克风」中勾选耳返")
             presentMicrophonePermissionAlert()
             return
         }
@@ -1007,7 +1009,7 @@ final class RecorderController: ObservableObject {
         let auth = AVCaptureDevice.authorizationStatus(for: .audio)
         if auth == .denied || auth == .restricted {
             wantsRecording = true
-            status = .failed(reason: "未获得麦克风权限，请在「系统设置 → 隐私与安全性 → 麦克风」中勾选 A-ear")
+            status = .failed(reason: "未获得麦克风权限，请在「系统设置 → 隐私与安全性 → 麦克风」中勾选耳返")
             presentMicrophonePermissionAlert()
             return
         }
@@ -1027,8 +1029,8 @@ final class RecorderController: ObservableObject {
         NSApp.activate(ignoringOtherApps: true)
         let alert = NSAlert()
         alert.alertStyle = .informational
-        alert.messageText = "A-ear 需要麦克风权限才能开始录音"
-        alert.informativeText = "请在「系统设置 → 隐私与安全性 → 麦克风」中打开 A-ear 开关（如果列表中已勾选，请先关闭再重新打开一次）。授权后将自动开始录音。"
+        alert.messageText = "耳返需要麦克风权限才能开始录音"
+        alert.informativeText = "请在「系统设置 → 隐私与安全性 → 麦克风」中打开耳返开关（如果列表中已勾选，请先关闭再重新打开一次）。授权后将自动开始录音。"
         alert.addButton(withTitle: "打开系统设置")
         alert.addButton(withTitle: "稍后")
         if alert.runModal() == .alertFirstButtonReturn {
@@ -1049,7 +1051,7 @@ final class RecorderController: ObservableObject {
                 log(.loginItem, problem!)
                 return
             }
-            log(.loginItem, next.startAtLogin ? "登录 Mac 时自动启动 A-ear" : "不再自动启动")
+            log(.loginItem, next.startAtLogin ? "登录 Mac 时自动启动耳返" : "不再自动启动")
         }
         applySettings(next, previous: settings)
     }
@@ -1139,14 +1141,14 @@ final class RecorderController: ObservableObject {
         NSWorkspace.shared.activateFileViewerSelecting([folder])
     }
 
-    /// Exports the `a-ear` Agent Skill (`SKILL.md` + `scripts/aear_read.py`) into a user-chosen folder.
+    /// Exports the `earpiece` Agent Skill (`SKILL.md` + `scripts/earpiece_read.py`) into a user-chosen folder.
     func exportSkillToFolder() {
         let panel = NSOpenPanel()
         panel.canChooseDirectories = true
         panel.canChooseFiles = false
         panel.canCreateDirectories = true
         panel.prompt = "导出到这里"
-        panel.message = "将在此文件夹中创建 a-ear 技能目录（包含 SKILL.md 和只读查询脚本）"
+        panel.message = "将在此文件夹中创建 earpiece 技能目录（包含 SKILL.md 和只读查询脚本）"
         guard panel.runModal() == .OK, let parent = panel.url else { return }
         let target = parent.lastPathComponent == SkillExporter.skillName
             ? parent
@@ -1154,7 +1156,7 @@ final class RecorderController: ObservableObject {
         exportSkill(to: target, revealInFinder: true)
     }
 
-    /// Installs the `a-ear` Agent Skill into `~/.agents/skills/a-ear`.
+    /// Installs the `earpiece` Agent Skill into `~/.agents/skills/earpiece`.
     func installSkillToDefaultLocation() {
         exportSkill(to: SkillExporter.defaultInstallDirectory, revealInFinder: false)
     }
@@ -1334,11 +1336,11 @@ final class RecorderController: ObservableObject {
                 if auth == .notDetermined {
                     let granted = await AVCaptureDevice.requestAccess(for: .audio)
                     if !granted {
-                        outcome = .failure(EngineCaptureSource.Failure.cannotStart("未获得麦克风权限，请在「系统设置 → 隐私与安全性 → 麦克风」中勾选 A-ear"))
+                        outcome = .failure(EngineCaptureSource.Failure.cannotStart("未获得麦克风权限，请在「系统设置 → 隐私与安全性 → 麦克风」中勾选耳返"))
                         break
                     }
                 } else if auth == .denied || auth == .restricted {
-                    outcome = .failure(EngineCaptureSource.Failure.cannotStart("未获得麦克风权限，请在「系统设置 → 隐私与安全性 → 麦克风」中勾选 A-ear"))
+                    outcome = .failure(EngineCaptureSource.Failure.cannotStart("未获得麦克风权限，请在「系统设置 → 隐私与安全性 → 麦克风」中勾选耳返"))
                     break
                 }
                 if let scope = prewarmScope {
@@ -1399,7 +1401,7 @@ final class RecorderController: ObservableObject {
     private func finished(_ operation: Operation, _ outcome: Result<String, Error>) {
         switch (operation, outcome) {
         case (.start, .success(let name)):
-            keepAwake.begin(reason: "A-ear 正在录音")
+            keepAwake.begin(reason: "耳返正在录音")
             deviceName = name
             deviceKey = effectiveDeviceKey
             graceUntil = Date().addingTimeInterval(20)
@@ -1472,6 +1474,7 @@ final class RecorderController: ObservableObject {
     var onChunkIndexed: (@MainActor () -> Void)?
 
     /// Told the settings each time they change.
+    var onShutdown: (@MainActor () -> Void)?
     var onSettingsChanged: (@MainActor (AppSettings) -> Void)?
 
     /// Told when recording stops (pause, sleep, or error), so live ASR stops cleanly.
@@ -1489,12 +1492,22 @@ final class RecorderController: ObservableObject {
         return { box.value }
     }
 
+    func setDualLiveAudioHandler(
+        _ handler: (@Sendable (_ mic: AVAudioPCMBuffer, _ system: AVAudioPCMBuffer?, _ systemActive: Bool) -> Void)?
+    ) {
+        recorder.onDualLivePCM = handler
+    }
+
+    func setLiveChunkStartHandler(_ handler: @escaping @Sendable (Int64) -> Void) {
+        recorder.onChunkStarted = handler
+    }
+
     /// Connects a live transcriber directly to the recorder's converted 16 kHz PCM stream.
     func setLiveAudioHandlers(
         onChunkStarted: @escaping @Sendable (Int64) -> Void,
         onPCM: @escaping @Sendable (AVAudioPCMBuffer) -> Void
     ) {
-        recorder.onChunkStarted = onChunkStarted
+        setLiveChunkStartHandler(onChunkStarted)
         recorder.onLivePCM = onPCM
     }
 

@@ -74,9 +74,9 @@ public final class AudioRecorder: @unchecked Sendable {
         let startMS: Int64
     }
 
-    private let writerQueue = DispatchQueue(label: "com.four.aear.chunk-writer", qos: .utility)
+    private let writerQueue = DispatchQueue(label: "com.four.earpiece.chunk-writer", qos: .utility)
     /// Compresses closed chunks off the writer queue, so sealing never delays the next write.
-    private let finalizeQueue = DispatchQueue(label: "com.four.aear.chunk-finalize", qos: .utility)
+    private let finalizeQueue = DispatchQueue(label: "com.four.earpiece.chunk-finalize", qos: .utility)
     private let lock = NSLock()
 
     // Guarded by `lock`: shared between the capture callback and the thread calling `stop()`.
@@ -106,6 +106,7 @@ public final class AudioRecorder: @unchecked Sendable {
     private var writer: ChunkWriter?
     private var converter: AVAudioConverter?
     private var scratch: AVAudioPCMBuffer?
+    private var liveSystemBuffer: AVAudioPCMBuffer?
     private var sysScratch: [Float] = []
     private var liveMixScratch: AVAudioPCMBuffer?
     private var stereoScratch: AVAudioPCMBuffer?
@@ -126,8 +127,10 @@ public final class AudioRecorder: @unchecked Sendable {
     /// Latest system audio peak (0...1) and whether non-zero samples have arrived, emitted at <= 8 Hz.
     public var onSystemLevel: (@Sendable (_ peak: Float, _ hasSignal: Bool) -> Void)?
     /// Converted 16 kHz mono Float32 PCM buffer, delivered on the writer queue for live ASR.
-    /// The buffer is reused after the callback returns; consumers must copy before returning.
+    /// The buffer is reused after the callback returns. Consumers must copy before returning.
     public var onLivePCM: (@Sendable (AVAudioPCMBuffer) -> Void)?
+    /// Borrowed buffers on the writer queue. Consume synchronously or copy before returning.
+    public var onDualLivePCM: (@Sendable (_ mic: AVAudioPCMBuffer, _ system: AVAudioPCMBuffer?, _ systemActive: Bool) -> Void)?
     /// Wall-clock startMS whenever a new chunk file begins on the writer queue.
     public var onChunkStarted: (@Sendable (Int64) -> Void)?
     /// Optional system audio stream mixed into the 16 kHz mono PCM before writing and live ASR.
@@ -415,6 +418,21 @@ public final class AudioRecorder: @unchecked Sendable {
         }
         if sysActive && isMicrophoneMuted, let micPtr = mic.floatChannelData?[0] {
             memset(micPtr, 0, count * MemoryLayout<Float>.stride)
+        }
+
+        if let onDualLivePCM {
+            var system: AVAudioPCMBuffer?
+            if sysActive {
+                if (liveSystemBuffer?.frameCapacity ?? 0) < mic.frameLength {
+                    liveSystemBuffer = AVAudioPCMBuffer(pcmFormat: AudioSettings.pcmFormat, frameCapacity: mic.frameLength)
+                }
+                if let buffer = liveSystemBuffer, let samples = buffer.floatChannelData?[0] {
+                    buffer.frameLength = mic.frameLength
+                    sysScratch.withUnsafeBufferPointer { samples.update(from: $0.baseAddress!, count: count) }
+                    system = buffer
+                }
+            }
+            onDualLivePCM(mic, system, sysActive)
         }
 
         // Mixed mono view (mic + system) feeds real-time live captions & pause-aware cut detection.

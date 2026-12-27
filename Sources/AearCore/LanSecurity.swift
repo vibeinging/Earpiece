@@ -9,13 +9,14 @@ import Security
 /// Security model (Defense in Depth):
 /// 1. Transport layer: TLS-PSK (`TLS_PSK_WITH_AES_256_GCM_SHA384`) using a 256-bit key derived
 ///    from a user pairing code stored only in the device Keychain. Provides BOTH encryption on the
-///    wire AND mutual authentication (rogue clients cannot connect to Mac; spoofed `_aear._tcp`
+///    wire AND mutual authentication (rogue clients cannot connect to Mac; spoofed `_earpiece._tcp`
 ///    servers on public Wi-Fi cannot receive audio from iPhone).
 /// 2. Application layer: HMAC-SHA256 request signing over metadata + SHA-256(body), timestamp window
 ///    (±120 s), and nonce replay cache.
 /// 3. Input validation: strict audio extension allowlist (`m4a`/`wav`/`caf`), audio file magic-byte
-///    inspection, 32 MB body cap, 8 KB header cap, and anonymized Bonjour fingerprint (`A-ear-XXXX`).
+///    inspection, 32 MB body cap, 8 KB header cap, and anonymized Bonjour fingerprint (`Earpiece-XXXX`).
 public enum LanSecurity {
+    public static let bonjourType = "_earpiece._tcp"
     public static let keychainAccount = "lan_sync_pairing_code_v1"
     public static let pskIdentity = "aear-lan-psk-v1"
     public static let maxUploadBytes = 32 * 1024 * 1024 // 32 MB (~2+ hours of 24kbps AAC)
@@ -23,13 +24,13 @@ public enum LanSecurity {
     public static let maxClockSkewSeconds: Int64 = 120
     public static let allowedExtensions: Set<String> = ["m4a", "wav", "caf"]
 
-    /// Generates a fresh 128-bit random pairing code formatted as `AEAR-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX`
+    /// Generates a fresh 128-bit random pairing code formatted as `EARP-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX`
     /// (32 uppercase hex chars = 128 bits of entropy).
     public static func generatePairingCode() -> String {
         var bytes = [UInt8](repeating: 0, count: 16)
         _ = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
         let hex = bytes.map { String(format: "%02X", $0) }.joined()
-        var groups: [String] = ["AEAR"]
+        var groups: [String] = ["EARP"]
         var idx = hex.startIndex
         while idx < hex.endIndex {
             let next = hex.index(idx, offsetBy: 4, limitedBy: hex.endIndex) ?? hex.endIndex
@@ -41,15 +42,16 @@ public enum LanSecurity {
 
     /// URI encoded inside Mac's pairing QR code so iPhone can scan & pair in one tap.
     public static func pairingURI(for pairingCode: String) -> String {
-        "aear://pair?code=\(pairingCode)"
+        "earpiece://pair?code=\(pairingCode)"
     }
 
-    /// Normalizes user-entered pairing codes or scanned `aear://pair?code=...` URIs.
-    /// Returns canonical `AEAR-XXXX-...` form or `nil` if invalid.
+    /// Normalizes user-entered pairing codes or scanned `earpiece://pair?code=...` URIs.
+    /// Returns canonical `EARP-XXXX-...` form or `nil` if invalid.
     public static func normalizePairingCode(_ raw: String) -> String? {
         var source = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         if let url = URL(string: source),
-           url.scheme?.lowercased() == "aear",
+           let scheme = url.scheme?.lowercased(), ["earpiece", "aear"].contains(scheme),
+           url.host?.lowercased() == "pair",
            let comps = URLComponents(url: url, resolvingAgainstBaseURL: false),
            let codeParam = comps.queryItems?.first(where: { $0.name == "code" })?.value {
             source = codeParam
@@ -60,13 +62,14 @@ public enum LanSecurity {
             .replacingOccurrences(of: "-", with: "")
             .replacingOccurrences(of: " ", with: "")
         let hex: String
-        if cleaned.hasPrefix("AEAR") {
+        if cleaned.hasPrefix("AEAR") || cleaned.hasPrefix("EARP") {
             hex = String(cleaned.dropFirst(4))
         } else {
             hex = cleaned
         }
         guard hex.count == 32, hex.allSatisfy({ $0.isHexDigit }) else { return nil }
-        var groups: [String] = ["AEAR"]
+        // The prefix participates in the existing PSK, HMAC and fingerprint inputs.
+        var groups = [cleaned.hasPrefix("AEAR") ? "AEAR" : "EARP"]
         var idx = hex.startIndex
         while idx < hex.endIndex {
             let next = hex.index(idx, offsetBy: 4, limitedBy: hex.endIndex) ?? hex.endIndex
@@ -100,14 +103,14 @@ public enum LanSecurity {
     }
 
     /// Short 4-hex-char public fingerprint derived from the pairing code so Bonjour advertises
-    /// `A-ear-XXXX` instead of leaking the Mac's hostname, and iPhone only connects to its own Mac.
+    /// `Earpiece-XXXX` instead of leaking the Mac's hostname, and iPhone only connects to its own Mac.
     public static func fingerprint(for pairingCode: String) -> String {
         let digest = SHA256.hash(data: Data("aear-bonjour-fp-v1:\(pairingCode)".utf8))
         return digest.prefix(2).map { String(format: "%02X", $0) }.joined()
     }
 
     public static func serviceName(for pairingCode: String) -> String {
-        "A-ear-\(fingerprint(for: pairingCode))"
+        "Earpiece-\(fingerprint(for: pairingCode))"
     }
 
     /// Builds `NWParameters` configured with TLS-PSK (`TLS_PSK_WITH_AES_256_GCM_SHA384`).

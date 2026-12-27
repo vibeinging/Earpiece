@@ -2,15 +2,15 @@
   "use strict";
 
   const FALLBACK_RELEASE = {
-    version: "v0.1.5",
-    dmgName: "A-ear-0.1.5.dmg",
-    dmgUrl: "https://github.com/vibeinging/A-ear/releases/download/v0.1.5/A-ear-0.1.5.dmg",
-    sizeText: "12.4 MB",
-    sha256: "63667c2cb51fc5d2d52f11542bf6b455884ab8fe9286754480cc46a9786dbf32",
-    intelDmgName: "A-ear-0.1.5-intel-x86_64.dmg",
-    intelDmgUrl: "https://github.com/vibeinging/A-ear/releases/download/v0.1.5/A-ear-0.1.5-intel-x86_64.dmg",
-    intelSizeText: "7.4 MB",
-    intelSha256: "2e1409a71ada6ff0a0a03469c8ca749f5c56ef8a35b57fbfc949e3b7bd7e44cb"
+    version: "v0.2.0",
+    dmgName: "Earpiece-0.2.0.dmg",
+    dmgUrl: "https://github.com/vibeinging/Earpiece/releases/download/v0.2.0/Earpiece-0.2.0.dmg",
+    sizeText: "13.5 MB",
+    sha256: "e78f2db5a8a82932f2bb021abf5354ae5f60abd0aae705f69a2aab1b32f9532d",
+    intelDmgName: "Earpiece-0.2.0-intel-x86_64.dmg",
+    intelDmgUrl: "https://github.com/vibeinging/Earpiece/releases/download/v0.2.0/Earpiece-0.2.0-intel-x86_64.dmg",
+    intelSizeText: "8.0 MB",
+    intelSha256: "338517281bc0a2b28274a3fbb4799726953ffcc9836fc9144ec3dcc0a16bbc42"
   };
 
   let activeRelease = Object.assign({}, FALLBACK_RELEASE);
@@ -32,6 +32,8 @@
       el.textContent = "x86_64 · " + (info.intelSizeText || info.sizeText);
     });
     const shaShort = document.getElementById("sha-short");
+    const copyButton = document.getElementById("copy-sha-btn");
+    if (copyButton) copyButton.disabled = !info.sha256;
     if (shaShort && info.sha256) {
       shaShort.textContent = "SHA-256: " + info.sha256.slice(0, 12) + "…";
     }
@@ -39,7 +41,7 @@
 
   async function syncLatestRelease() {
     try {
-      const res = await fetch("https://api.github.com/repos/vibeinging/A-ear/releases/latest", {
+      const res = await fetch("https://api.github.com/repos/vibeinging/Earpiece/releases/latest", {
         headers: { Accept: "application/vnd.github+json" }
       });
       if (!res.ok) return;
@@ -47,7 +49,7 @@
       if (!data || !Array.isArray(data.assets)) return;
 
       const dmgs = data.assets.filter(function (a) {
-        return typeof a.name === "string" && a.name.toLowerCase().endsWith(".dmg");
+        return typeof a.name === "string" && a.name.startsWith("Earpiece-") && a.name.toLowerCase().endsWith(".dmg");
       });
       if (!dmgs.length) return;
 
@@ -59,7 +61,7 @@
         const lower = a.name.toLowerCase();
         return lower.includes("arm64") || lower.includes("apple-silicon");
       };
-      const universalDmg = dmgs.find(function (a) { return !isIntel(a) && !isArm(a); }) || dmgs[0];
+      const universalDmg = dmgs.find(function (a) { return !isIntel(a) && !isArm(a); });
       const intelDmg = dmgs.find(isIntel) || universalDmg;
 
       if (!universalDmg || !universalDmg.browser_download_url) return;
@@ -68,7 +70,7 @@
         return asset && asset.size ? (asset.size / (1024 * 1024)).toFixed(1) + " MB" : fallback;
       };
       const extractDigest = function (asset, fallback) {
-        if (asset && typeof asset.digest === "string" && asset.digest.startsWith("sha256:")) {
+        if (asset && typeof asset.digest === "string" && /^sha256:[a-f0-9]{64}$/i.test(asset.digest)) {
           return asset.digest.slice(7);
         }
         return fallback;

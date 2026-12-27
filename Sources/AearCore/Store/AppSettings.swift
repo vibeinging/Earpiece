@@ -31,7 +31,7 @@ public struct HotkeyBinding: Equatable, Codable, Sendable {
     }
 }
 
-/// Whether A-ear records continuously all day or arms quietly and records only during calls/meetings.
+/// Whether Earpiece records continuously all day or arms quietly and records only during calls/meetings.
 public enum RecordingMode: String, Codable, Equatable, Sendable, CaseIterable {
     case continuous
     case meetingsOnly
@@ -64,7 +64,7 @@ public enum SystemAudioMode: String, Codable, Equatable, Sendable, CaseIterable 
     case off
     /// Automatically mix meeting audio when Tencent Meeting, Feishu/Lark, etc. is in an active call.
     case autoInMeeting
-    /// Always mix all system playback audio (excluding A-ear's own playback).
+    /// Always mix all system playback audio (excluding Earpiece's own playback).
     case always
 
     public var displayName: String {
@@ -76,9 +76,9 @@ public enum SystemAudioMode: String, Codable, Equatable, Sendable, CaseIterable 
     }
 }
 
-/// Optional daily/weekly schedule controlling when A-ear automatically starts and pauses recording.
+/// Optional daily/weekly schedule controlling when Earpiece automatically starts and pauses recording.
 public struct RecordingSchedule: Codable, Equatable, Sendable {
-    /// When false, A-ear records continuously whenever the user leaves recording on.
+    /// When false, Earpiece records continuously whenever the user leaves recording on.
     public var enabled: Bool
     /// `Calendar.component(.weekday)` values: 1 = Sunday, 2 = Monday ... 7 = Saturday.
     public var weekdays: Set<Int>
@@ -146,8 +146,36 @@ public struct RecordingSchedule: Codable, Equatable, Sendable {
     }
 }
 
-/// Everything the user can set. Stored in the index, so a verification run with its own data
-/// folder never changes the real settings.
+/// 对方（右声道系统音频）的识别语言与同传模式。
+public enum PeerLanguageMode: String, Codable, Equatable, Sendable, CaseIterable {
+    case chinese, english, bilingualAuto
+
+    public var displayName: String {
+        switch self {
+        case .chinese: return "中文会议"
+        case .english: return "英语同传 (EN→中)"
+        case .bilingualAuto: return "中英双语自动译"
+        }
+    }
+
+    public var preferredASRIdentifier: String {
+        self == .english ? "en-US" : "zh-CN"
+    }
+}
+
+/// Settings are stored in the index alongside the recordings.
+public enum LocalASRBackend: String, Codable, Equatable, Sendable, CaseIterable {
+    case autoSenseVoice
+    case appleSystem
+
+    public var displayName: String {
+        switch self {
+        case .autoSenseVoice: return "SenseVoice Small 高精度中英混识（推荐）"
+        case .appleSystem: return "macOS 系统自带语音识别"
+        }
+    }
+}
+
 public struct AppSettings: Equatable, Sendable {
     public var startRecordingAtLaunch = true
     /// nil keeps recordings in the app's default folder.
@@ -186,6 +214,13 @@ public struct AppSettings: Equatable, Sendable {
     public var hasCompletedOnboarding = false
     /// Optional built-in OpenAI-compatible LLM for overlap fusion, ASR polishing, and summaries.
     public var llm = LLMSettings()
+    /// Fresh installations only. Upgrades require an explicit opt-in below.
+    public var copilotEnabled: Bool = true
+    public var copilotAutoPopupInCall: Bool = true
+    public var peerLanguageMode: PeerLanguageMode = .bilingualAuto
+    public var asrBackend: LocalASRBackend = .autoSenseVoice
+    public var activeWorkspaceProfileID: String? = nil
+    public var userRoleBrief: String = ""
 
     public init() {}
 
@@ -194,6 +229,8 @@ public struct AppSettings: Equatable, Sendable {
 
 extension AppSettings: Codable {
     private enum CodingKeys: String, CodingKey {
+        case asrBackend
+        case copilotEnabled, copilotAutoPopupInCall, peerLanguageMode, activeWorkspaceProfileID, userRoleBrief
         case startRecordingAtLaunch, storageLocation, retention, stagingLimitBytes, diskGuard, chunkSeconds
         case startAtLogin, hotkey, deleteSilentAudio, recordingSchedule, pauseOnScreenLock, inputDeviceUID, inputDeviceName, customSkillMarkdown, diarization, recordingMode, systemAudioMode, lanSyncEnabled, iCloudInboxEnabled, hasCompletedOnboarding, llm
     }
@@ -225,6 +262,13 @@ extension AppSettings: Codable {
         lanSyncEnabled = read(.lanSyncEnabled, false)
         iCloudInboxEnabled = read(.iCloudInboxEnabled, false)
         hasCompletedOnboarding = read(.hasCompletedOnboarding, false)
+        // Existing model credentials do not imply consent to send live speech.
+        copilotEnabled = read(.copilotEnabled, false)
+        copilotAutoPopupInCall = read(.copilotAutoPopupInCall, true)
+        peerLanguageMode = read(.peerLanguageMode, .bilingualAuto)
+        asrBackend = read(.asrBackend, .autoSenseVoice)
+        activeWorkspaceProfileID = try? values.decode(String.self, forKey: .activeWorkspaceProfileID)
+        userRoleBrief = read(.userRoleBrief, "")
         llm = read(.llm, LLMSettings())
     }
 }
@@ -244,5 +288,45 @@ public final class SettingsStore: @unchecked Sendable {
 
     public func save(_ settings: AppSettings) throws {
         try store.setValue(Self.key, settings)
+    }
+}
+
+/// One recognition request has a fixed sample rate. Its offsets omit every buffer
+/// skipped for silence or dropped under load. Keep the jumps in wall time intact.
+package struct LiveStreamTimeline: Sendable {
+    private let sampleRate: Double
+    private var submittedFrames: Int64 = 0
+    private var anchors: [(frame: Int64, wallStartMS: Int64)] = []
+
+    package init(sampleRate: Double) {
+        precondition(sampleRate.isFinite && sampleRate > 0)
+        self.sampleRate = sampleRate
+    }
+
+    package mutating func recordSubmission(frameCount: Int, wallStartMS: Int64) {
+        guard frameCount > 0 else { return }
+        // Accumulate integer frames so an exact boundary cannot drift into the previous span.
+        anchors.append((submittedFrames, wallStartMS))
+        submittedFrames += Int64(frameCount)
+    }
+
+    /// Use the last anchor at or before the offset, never interpolate across a gap.
+    package func mapStreamOffsetToWallMS(_ seconds: Double) -> Int64? {
+        guard seconds.isFinite, seconds >= 0, !anchors.isEmpty,
+              let frame = Int64(exactly: (seconds * sampleRate).rounded()),
+              frame <= submittedFrames else { return nil }
+        var low = 0
+        var high = anchors.count
+        while low < high {
+            let mid = low + (high - low) / 2
+            if anchors[mid].frame <= frame {
+                low = mid + 1
+            } else {
+                high = mid
+            }
+        }
+        let anchor = anchors[low - 1]
+        let deltaMS = Double(frame - anchor.frame) * 1000 / sampleRate
+        return anchor.wallStartMS + Int64(deltaMS.rounded())
     }
 }

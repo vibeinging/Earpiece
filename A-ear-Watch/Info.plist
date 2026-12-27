@@ -5,7 +5,7 @@
 	<key>CFBundleDevelopmentRegion</key>
 	<string>$(DEVELOPMENT_LANGUAGE)</string>
 	<key>CFBundleDisplayName</key>
-	<string>A-ear</string>
+	<string>耳返</string>
 	<key>CFBundleExecutable</key>
 	<string>$(EXECUTABLE_NAME)</string>
 	<key>CFBundleIdentifier</key>
@@ -21,7 +21,7 @@
 	<key>CFBundleVersion</key>
 	<string>$(CURRENT_PROJECT_VERSION)</string>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>A-ear 在手表上省电录制周围语音，并同步到 iPhone 进行离线转写。</string>
+	<string>耳返在手表上省电录制周围语音，并同步到 iPhone 进行离线转写。</string>
 	<key>WKApplication</key>
 	<true/>
 	<key>WKBackgroundModes</key>
@@ -29,6 +29,6 @@
 		<string>audio</string>
 	</array>
 	<key>WKCompanionAppBundleIdentifier</key>
-	<string>com.four.aear.ios</string>
+	<string>com.four.earpiece.ios</string>
 </dict>
 </plist>

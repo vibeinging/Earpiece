@@ -9,12 +9,14 @@ public enum SpeechEngineKind: String, Codable, Sendable, CaseIterable {
     case speechTranscriber
     case dictationTranscriber
     case sfSpeechRecognizer
+    case senseVoice
 
     public var displayName: String {
         switch self {
         case .speechTranscriber: return "SpeechTranscriber"
         case .dictationTranscriber: return "DictationTranscriber"
         case .sfSpeechRecognizer: return "SFSpeechRecognizer"
+        case .senseVoice: return "SenseVoice Small"
         }
     }
 }
@@ -185,7 +187,41 @@ public struct SpeechEngine: Sendable {
     }
 
     public var locale: Locale
-    /// nil picks SpeechTranscriber and falls back to DictationTranscriber / SFSpeechRecognizer.
+
+    // The transcription queue holds a copy of this engine. Share settings that can change while recording.
+    private final class RecognitionPreferences: @unchecked Sendable {
+        let lock = NSLock()
+        var locale: Locale?
+        var backend: LocalASRBackend = .autoSenseVoice
+        var corrector = GlossaryCorrector()
+    }
+    private let preferences = RecognitionPreferences()
+    public var peerLocale: Locale? {
+        preferences.lock.withLock { preferences.locale }
+    }
+
+    public func setPeerLocale(_ locale: Locale?) {
+        preferences.lock.withLock { preferences.locale = locale }
+    }
+
+    public func setASRBackend(_ backend: LocalASRBackend) {
+        preferences.lock.withLock { preferences.backend = backend }
+    }
+
+    public func setGlossaryCorrector(_ corrector: GlossaryCorrector) {
+        preferences.lock.withLock { preferences.corrector = corrector }
+    }
+
+    var currentCorrector: GlossaryCorrector {
+        preferences.lock.withLock { preferences.corrector }
+    }
+
+    func usesSenseVoice(modelDownloaded: @autoclosure () -> Bool) -> Bool {
+        if let kind { return kind == .senseVoice }
+        return preferences.lock.withLock { preferences.backend } == .autoSenseVoice && modelDownloaded()
+    }
+
+    /// nil follows the current backend preference and local model availability.
     public var kind: SpeechEngineKind?
     public var timeoutSeconds: Double
     public var inputMode: InputMode = .auto
@@ -335,8 +371,10 @@ public struct SpeechEngine: Sendable {
             try? FileManager.default.removeItem(at: rightURL)
         }
 
+        var peerEngine = self
+        peerEngine.locale = peerLocale ?? locale
         let leftResult = try await transcribeSingleChannel(fileURL: leftURL)
-        let rightResult = try await transcribeSingleChannel(fileURL: rightURL)
+        let rightResult = try await peerEngine.transcribeSingleChannel(fileURL: rightURL)
 
         let leftRMS = Self.segmentRMSLevelsDB(fileURL: leftURL, segments: leftResult.segments)
         let filteredLeft = Self.filterDualTrackLeftChannel(
@@ -656,6 +694,19 @@ public struct SpeechEngine: Sendable {
             }
         }
 
+        if reportEngine == .senseVoice {
+            do {
+                return try await transcribeSenseVoice(
+                    fileURL: fileURL, durationMS: durationMS, speech: neuralSpeech ?? activity.speech,
+                    pauses: activity.pauses, startedAt: startedAt, details: details
+                )
+            } catch {
+                try Task.checkCancellation()
+                guard kind == nil, !(error is CancellationError) else { throw error }
+                if verbose { details.append("SenseVoice 转写失败，改用系统识别：\(error.localizedDescription)") }
+            }
+        }
+
         if kind == .sfSpeechRecognizer {
             return try await transcribeWithSFSpeech(
                 fileURL: fileURL, audioFile: audioFile, durationMS: durationMS,
@@ -706,7 +757,59 @@ public struct SpeechEngine: Sendable {
         )
     }
 
-    private func defaultReportEngine() async -> SpeechEngineKind {
+    private func transcribeSenseVoice(
+        fileURL: URL, durationMS: Int64, speech: [SpeechSpan], pauses: [PauseSpan],
+        startedAt: Date, details: [String]
+    ) async throws -> FileTranscription {
+        try Task.checkCancellation()
+        let samples = try VoiceprintService.readMono16k(fileURL)
+        guard !samples.isEmpty else { throw SpeechEngineError.cannotOpenFile(fileURL.lastPathComponent) }
+        let windows = Self.senseVoiceWindows(
+            speech: speech, pauses: pauses, durationMS: durationMS, skipsSilent: skipsSilentChunks
+        )
+        var segments: [TranscribedSegment] = []
+        var dropped = 0
+        for window in windows {
+            try Task.checkCancellation()
+            let start = Int(window.startMS) * 16
+            let end = min(Int(window.endMS) * 16, samples.count)
+            guard start < end else { continue }
+            let result = try await SenseVoiceService.shared.transcribeSamples(
+                Array(samples[start..<end]), corrector: currentCorrector
+            )
+            guard !result.isNonSpeech, !TranscriptText.spokenText(result.text).isEmpty else {
+                dropped += 1
+                continue
+            }
+            segments.append(TranscribedSegment(startMS: window.startMS, endMS: window.endMS, text: result.text))
+        }
+        return FileTranscription(
+            engine: .senseVoice, localeIdentifier: locale.identifier, durationMS: durationMS,
+            elapsedMS: Int64(Date().timeIntervalSince(startedAt) * 1000), segments: segments,
+            pauses: pauses, speech: speech, droppedSegments: dropped, details: details
+        )
+    }
+
+    static func senseVoiceWindows(
+        speech: [SpeechSpan], pauses: [PauseSpan], durationMS: Int64, skipsSilent: Bool
+    ) -> [(startMS: Int64, endMS: Int64)] {
+        var merged: [(startMS: Int64, endMS: Int64)] = []
+        for span in speech.sorted(by: { $0.startMS < $1.startMS }) {
+            let start = max(0, span.startMS)
+            let end = min(durationMS, span.endMS)
+            guard start < end else { continue }
+            if let last = merged.last, start - last.endMS < 320 {
+                merged[merged.count - 1].endMS = max(last.endMS, end)
+            } else {
+                merged.append((start, end))
+            }
+        }
+        if merged.isEmpty, !skipsSilent, durationMS > 0 { merged.append((0, durationMS)) }
+        return splitWindows(merged, pauses: pauses, maxWindowMS: 24_000)
+    }
+
+    func defaultReportEngine() async -> SpeechEngineKind {
+        if usesSenseVoice(modelDownloaded: SenseVoiceService.modelIsDownloaded) { return .senseVoice }
         if let kind { return kind }
         if #available(macOS 26.0, *) {
             if let (engine, _) = try? await resolvedModule() {
@@ -813,7 +916,9 @@ public struct SpeechEngine: Sendable {
         var dropped = 0
         for candidate in candidates {
             if !filtersNoise || SpeechGate.keep(candidate, speech: baseSpeech, settings: gate) {
-                segments.append(candidate.segment)
+                var segment = candidate.segment
+                segment.text = currentCorrector.correct(segment.text)
+                segments.append(segment)
             } else {
                 dropped += 1
                 if verbose {
@@ -1033,6 +1138,12 @@ public struct SpeechEngine: Sendable {
             }
         }
 
+        return splitWindows(merged, pauses: pauses, maxWindowMS: maxWindowMS)
+    }
+
+    private static func splitWindows(
+        _ merged: [(startMS: Int64, endMS: Int64)], pauses: [PauseSpan], maxWindowMS: Int64
+    ) -> [(startMS: Int64, endMS: Int64)] {
         var result: [(startMS: Int64, endMS: Int64)] = []
         for win in merged {
             var cursor = win.startMS
@@ -1135,6 +1246,8 @@ public struct SpeechEngine: Sendable {
         Task.detached(priority: .utility) {
             do {
                 let engine = SpeechEngine(locale: Locale(identifier: localeID))
+                // This process only retries a failed Apple recognition session.
+                engine.setASRBackend(.appleSystem)
                 let result = try await engine.transcribe(fileURL: URL(fileURLWithPath: filePath))
                 let data = try JSONEncoder().encode(result)
                 FileHandle.standardOutput.write(Data("\n\(workerOutputPrefix)".utf8))
@@ -1155,7 +1268,7 @@ public struct SpeechEngine: Sendable {
             return nil
         }
         guard let execURL = Bundle.main.executableURL,
-              (Bundle.main.bundleIdentifier == "com.four.aear" || execURL.lastPathComponent == "A-ear"),
+              (Bundle.main.bundleIdentifier == "com.four.earpiece" || execURL.lastPathComponent == "Earpiece"),
               FileManager.default.isExecutableFile(atPath: execURL.path) else {
             return nil
         }
@@ -1195,7 +1308,11 @@ public struct SpeechEngine: Sendable {
                 readGroup.wait()
                 if finishedProc.terminationStatus == 0 {
                     do {
-                        let parsed = try Self.parseWorkerOutput(outDataBox.get())
+                        var parsed = try Self.parseWorkerOutput(outDataBox.get())
+                        let corrector = self.currentCorrector
+                        for index in parsed.segments.indices {
+                            parsed.segments[index].text = corrector.correct(parsed.segments[index].text)
+                        }
                         state.finish(.success(parsed))
                     } catch {
                         state.finish(.failure(error))
@@ -1340,7 +1457,7 @@ public struct SpeechEngine: Sendable {
         switch kind {
         case .speechTranscriber: return await speechModule(locale)
         case .dictationTranscriber: return await dictationModule(locale)
-        case .sfSpeechRecognizer: return nil
+        case .sfSpeechRecognizer, .senseVoice: return nil
         }
     }
 
@@ -1479,7 +1596,7 @@ public struct SpeechEngine: Sendable {
         }
     }
 
-    /// Re-reads the file in a format the module accepts. Only needed for audio not recorded by A-ear.
+    /// Re-reads the file in a format the module accepts. Only needed for audio not recorded by Earpiece.
     @available(macOS 26.0, *)
     private static func convertedInputs(from audioFile: AVAudioFile, to target: AVAudioFormat?) throws -> AsyncStream<AnalyzerInput> {
         guard let target, let converter = AVAudioConverter(from: audioFile.processingFormat, to: target) else {
@@ -1606,7 +1723,9 @@ public struct SpeechEngine: Sendable {
         var dropped = 0
         for candidate in candidates {
             if !filtersNoise || SpeechGate.keep(candidate, speech: speech, settings: gate) {
-                segments.append(candidate.segment)
+                var segment = candidate.segment
+                segment.text = currentCorrector.correct(segment.text)
+                segments.append(segment)
             } else {
                 dropped += 1
                 if verbose {

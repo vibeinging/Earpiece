@@ -67,7 +67,7 @@ final class SkillAndHandoffTests: AearTestCase {
             TranscriptRecord(chunkID: doneChunk.id, state: .done, engine: "speechTranscriber", elapsedMS: 500, finishedMS: 1),
             segments: [
                 SegmentRecord(chunkID: doneChunk.id, startMS: doneChunk.startMS + 1_000, endMS: doneChunk.startMS + 3_000, day: "2026-12-04", text: "今天下午三点开评审会", speakerID: "spk_1", speakerLabel: "我"),
-                SegmentRecord(chunkID: doneChunk.id, startMS: doneChunk.startMS + 4_000, endMS: doneChunk.startMS + 6_000, day: "2026-12-04", text: "好的，我来准备文档"),
+                SegmentRecord(chunkID: doneChunk.id, startMS: doneChunk.startMS + 4_000, endMS: doneChunk.startMS + 6_000, day: "2026-12-04", text: "I will prepare the docs", translatedText: "好的，我来准备文档"),
             ]
         )
         try store.recordTranscript(
@@ -87,7 +87,7 @@ final class SkillAndHandoffTests: AearTestCase {
 
         let markdown = try String(contentsOf: output.transcriptMarkdown, encoding: .utf8)
         XCTAssertTrue(markdown.contains("[14:30:01] 我：今天下午三点开评审会"), markdown)
-        XCTAssertTrue(markdown.contains("[14:30:04] 好的，我来准备文档"), markdown)
+        XCTAssertTrue(markdown.contains("[14:30:04] I will prepare the docs"), markdown)
 
         let manifest = try JSONDecoder().decode(HandoffManifest.self, from: Data(contentsOf: output.manifest))
         XCTAssertEqual(manifest.conversations, 1)
@@ -99,6 +99,8 @@ final class SkillAndHandoffTests: AearTestCase {
         let transcript = try JSONDecoder().decode(HandoffTranscript.self, from: Data(contentsOf: output.transcriptJSON))
         XCTAssertEqual(transcript.conversations[0].sentences[0].speaker, "我")
         XCTAssertEqual(transcript.conversations[0].sentences[0].speakerID, "spk_1")
+        XCTAssertTrue(markdown.contains("译文：好的，我来准备文档"))
+        XCTAssertEqual(transcript.conversations[0].sentences[1].translatedText, "好的，我来准备文档")
         XCTAssertNil(transcript.conversations[0].sentences[1].speaker)
     }
 
@@ -107,23 +109,23 @@ final class SkillAndHandoffTests: AearTestCase {
         try store.recordTranscript(
             TranscriptRecord(chunkID: chunk.id, state: .done, engine: "speechTranscriber", elapsedMS: 200, finishedMS: 1),
             segments: [
-                SegmentRecord(chunkID: chunk.id, startMS: chunk.startMS + 2_000, endMS: chunk.startMS + 5_000, day: "2026-12-04", text: "确认下周五上线 A-ear 新版本", speakerID: "spk_1", speakerLabel: "我"),
+                SegmentRecord(chunkID: chunk.id, startMS: chunk.startMS + 2_000, endMS: chunk.startMS + 5_000, day: "2026-12-04", text: "确认下周五上线 耳返 新版本", speakerID: "spk_1", speakerLabel: "我", translatedText: "Ship on Friday"),
             ]
         )
         try RuntimePaths.write(recordingsDirectory: recordingsRoot)
         _ = try DayExporter.syncAllDays(from: store)
 
-        let skillDir = scratch.appendingPathComponent("exported-skill/a-ear", isDirectory: true)
+        let skillDir = scratch.appendingPathComponent("exported-skill/earpiece", isDirectory: true)
         let exported = try SkillExporter.export(
             to: skillDir,
             config: .init(dataDirectory: StorageLayout.applicationSupportDirectory, recordingsDirectory: recordingsRoot)
         )
 
         let skillText = try String(contentsOf: exported.skillMarkdown, encoding: .utf8)
-        XCTAssertTrue(skillText.contains("name: a-ear"))
+        XCTAssertTrue(skillText.contains("name: earpiece"))
         XCTAssertTrue(skillText.contains(StorageLayout.applicationSupportDirectory.path))
         XCTAssertTrue(skillText.contains(StorageLayout.transcriptsDirectory.path))
-        XCTAssertTrue(skillText.contains("aear_read.py"))
+        XCTAssertTrue(skillText.contains("earpiece_read.py"))
         XCTAssertTrue(skillText.contains("正式会议纪要整理规范"))
         XCTAssertTrue(skillText.contains("### 核心结论："))
         XCTAssertTrue(skillText.contains("### 现有业务痛点梳理"))
@@ -145,19 +147,41 @@ final class SkillAndHandoffTests: AearTestCase {
         XCTAssertEqual(conversations.count, 1)
         let sentences = try XCTUnwrap(conversations[0]["sentences"] as? [[String: Any]])
         XCTAssertEqual(sentences[0]["speaker"] as? String, "我")
-        XCTAssertEqual(sentences[0]["text"] as? String, "确认下周五上线 A-ear 新版本")
+        XCTAssertEqual(sentences[0]["text"] as? String, "确认下周五上线 耳返 新版本")
 
-        let searchOutput = try runPython(exported.readerScript, args: ["search", "上线", "--days", "0", "--json"])
+        XCTAssertEqual(sentences[0]["translatedText"] as? String, "Ship on Friday")
+        let searchOutput = try runPython(exported.readerScript, args: ["search", "Friday", "--days", "0", "--json"])
         let searchJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(searchOutput.utf8)) as? [String: Any])
         XCTAssertEqual(searchJSON["count"] as? Int, 1)
 
         // Custom edited SKILL.md overrides default template on export.
-        let customDir = scratch.appendingPathComponent("custom-skill/a-ear", isDirectory: true)
+        let customDir = scratch.appendingPathComponent("custom-skill/earpiece", isDirectory: true)
         let customOut = try SkillExporter.export(
             to: customDir,
-            config: .init(dataDirectory: StorageLayout.applicationSupportDirectory, customSkillMarkdown: "---\nname: a-ear\n---\n# 自定义规则\n")
+            config: .init(dataDirectory: StorageLayout.applicationSupportDirectory, customSkillMarkdown: "---\nname: earpiece\n---\n# 自定义规则\n")
         )
-        XCTAssertEqual(try String(contentsOf: customOut.skillMarkdown, encoding: .utf8), "---\nname: a-ear\n---\n# 自定义规则\n")
+        XCTAssertEqual(try String(contentsOf: customOut.skillMarkdown, encoding: .utf8), "---\nname: earpiece\n---\n# 自定义规则\n")
+    }
+
+    func testReaderPrefersCurrentDatabaseAndIgnoresStalePaths() throws {
+        let legacy = scratch.appendingPathComponent("A-ear")
+        let current = scratch.appendingPathComponent("Earpiece")
+        let oldStore = try Store(url: legacy.appendingPathComponent("aear.sqlite3"))
+        var oldChunk = chunkRecord(legacy.appendingPathComponent("2026-12-04/143005.caf"))
+        try oldStore.insertChunk(&oldChunk)
+        let output = try SkillExporter.export(to: scratch.appendingPathComponent("skill"),
+                                              config: .init(dataDirectory: current))
+        XCTAssertEqual(output.readerScript.lastPathComponent, "earpiece_read.py")
+        func pendingCount() throws -> Int? {
+            let text = try runPython(output.readerScript, args: ["--data-dir", current.path, "status", "--json"])
+            let status = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any])
+            return status["pendingChunks"] as? Int
+        }
+        XCTAssertEqual(try pendingCount(), 1)
+        _ = try Store(url: current.appendingPathComponent("earpiece.sqlite3"))
+        let stale = ["dataDir": legacy.path, "databasePath": oldStore.url.path]
+        try JSONEncoder().encode(stale).write(to: current.appendingPathComponent("paths.json"))
+        XCTAssertEqual(try pendingCount(), 0)
     }
 
     func testDaySummariesSearchRecentAndSpeakerRenameDelete() throws {

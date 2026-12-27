@@ -27,23 +27,26 @@ final class AppUpdateController: ObservableObject {
     private var periodicTimer: Timer?
 
     var currentVersion: String {
-        let raw = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.1.0"
+        let raw = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.2.0"
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty ? "0.1.0" : trimmed
+        return trimmed.isEmpty ? "0.2.0" : trimmed
     }
 
     var repository: String {
-        let raw = Bundle.main.infoDictionary?["AearUpdateRepository"] as? String
-            ?? ReleaseUpdateChecker.defaultRepository
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty ? ReleaseUpdateChecker.defaultRepository : trimmed
+        for key in ["EarpieceUpdateRepository", "AearUpdateRepository"] {
+            if let raw = Bundle.main.infoDictionary?[key] as? String {
+                let repo = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !repo.isEmpty { return repo }
+            }
+        }
+        return ReleaseUpdateChecker.defaultRepository
     }
 
     var releasesPageURL: URL {
         let safeRepo = (try? ReleaseUpdateChecker.validatedRepository(repository))
             ?? ReleaseUpdateChecker.defaultRepository
         return URL(string: "https://github.com/\(safeRepo)/releases")
-            ?? URL(string: "https://github.com/vibeinging/A-ear/releases")!
+            ?? URL(string: "https://github.com/vibeinging/Earpiece/releases")!
     }
 
     var availableRelease: GitHubReleaseInfo? {
@@ -125,7 +128,7 @@ final class AppUpdateController: ObservableObject {
         activeTask = Task { [weak self] in
             guard let self else { return }
             let tempDir = FileManager.default.temporaryDirectory
-                .appendingPathComponent("aear-update-\(UUID().uuidString)", isDirectory: true)
+                .appendingPathComponent("earpiece-update-\(UUID().uuidString)", isDirectory: true)
             do {
                 try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
                 let dmgURL = try await self.downloadDMG(release: release, into: tempDir)
@@ -186,8 +189,8 @@ final class AppUpdateController: ObservableObject {
                     return
                 }
 
-                self.state = .installing(release, step: "正在准备替换并重启 A-ear…")
-                let staged = currentParent.appendingPathComponent(".A-ear-update-\(UUID().uuidString).app", isDirectory: true)
+                self.state = .installing(release, step: "正在准备替换并重启 Earpiece…")
+                let staged = currentParent.appendingPathComponent(".Earpiece-update-\(UUID().uuidString).app", isDirectory: true)
                 stagingBundleURL = staged
                 try await Task.detached(priority: .userInitiated) {
                     try Self.runProcess("/usr/bin/ditto", arguments: [newAppURL.path, staged.path])
@@ -215,13 +218,13 @@ final class AppUpdateController: ObservableObject {
 
     private func downloadDMG(release: GitHubReleaseInfo, into directory: URL) async throws -> URL {
         let safeFileName = (release.dmgAssetName as NSString).lastPathComponent
-        let destination = directory.appendingPathComponent(safeFileName.isEmpty ? "A-ear-update.dmg" : safeFileName)
+        let destination = directory.appendingPathComponent(safeFileName.isEmpty ? "Earpiece-update.dmg" : safeFileName)
         FileManager.default.createFile(atPath: destination.path, contents: nil)
         let handle = try FileHandle(forWritingTo: destination)
         defer { try? handle.close() }
 
         var request = URLRequest(url: release.dmgDownloadURL, timeoutInterval: 300)
-        request.setValue("A-ear/\(currentVersion)", forHTTPHeaderField: "User-Agent")
+        request.setValue("Earpiece/\(currentVersion)", forHTTPHeaderField: "User-Agent")
 
         let (bytes, response) = try await URLSession.shared.bytes(for: request)
         guard let http = response as? HTTPURLResponse else {
@@ -285,7 +288,7 @@ final class AppUpdateController: ObservableObject {
     }
 
     private nonisolated static func findAppBundle(in mountPoint: URL) throws -> URL {
-        let exact = mountPoint.appendingPathComponent("A-ear.app", isDirectory: true)
+        let exact = mountPoint.appendingPathComponent("Earpiece.app", isDirectory: true)
         if FileManager.default.fileExists(atPath: exact.path) {
             return exact
         }
@@ -293,7 +296,7 @@ final class AppUpdateController: ObservableObject {
         if let firstApp = items.first(where: { $0.pathExtension.lowercased() == "app" }) {
             return firstApp
         }
-        throw ReleaseUpdateError.installFailed("安装包内未找到 A-ear.app")
+        throw ReleaseUpdateError.installFailed("安装包内未找到 Earpiece.app")
     }
 
     private nonisolated static func verifyCodeSignature(newAppURL: URL, currentAppURL: URL) throws {
@@ -342,7 +345,7 @@ final class AppUpdateController: ObservableObject {
         tempDir: URL
     ) throws {
         let backupURL = currentAppURL.deletingLastPathComponent()
-            .appendingPathComponent(".A-ear-backup-\(UUID().uuidString).app", isDirectory: true)
+            .appendingPathComponent(".Earpiece-backup-\(UUID().uuidString).app", isDirectory: true)
         let script = """
         PID="$1"
         CUR="$2"
@@ -375,7 +378,7 @@ final class AppUpdateController: ObservableObject {
         proc.arguments = [
             "-c",
             script,
-            "aear-updater",
+            "earpiece-updater",
             String(parentPID),
             currentAppURL.path,
             stagedAppURL.path,

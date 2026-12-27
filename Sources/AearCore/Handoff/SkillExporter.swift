@@ -1,12 +1,12 @@
 import Foundation
 
-/// Generates a self-contained Agent Skill folder (`SKILL.md` + `scripts/aear_read.py`) that tells
-/// any external AI agent (Antigravity, Claude Code, Codex, ZCode, etc.) where A-ear stores its
+/// Generates a self-contained Agent Skill folder (`SKILL.md` + `scripts/earpiece_read.py`) that tells
+/// any external AI agent (Antigravity, Claude Code, Codex, ZCode, etc.) where 耳返（Earpiece） stores its
 /// transcripts and how to read, search, and summarize them safely.
 public enum SkillExporter {
-    public static let skillName = "a-ear"
+    public static let skillName = "earpiece"
 
-    /// Default install target shared by common local agent runtimes (`~/.agents/skills/a-ear`).
+    /// Default install target shared by common local agent runtimes (`~/.agents/skills/earpiece`).
     public static var defaultInstallDirectory: URL {
         #if os(macOS)
         FileManager.default.homeDirectoryForCurrentUser
@@ -40,7 +40,7 @@ public enum SkillExporter {
         }
 
         public var databaseURL: URL {
-            dataDirectory.appendingPathComponent("aear.sqlite3")
+            dataDirectory.appendingPathComponent("earpiece.sqlite3")
         }
 
         public var pathsFileURL: URL {
@@ -54,16 +54,16 @@ public enum SkillExporter {
         public let readerScript: URL
     }
 
-    /// Exports the `a-ear` Skill into `destinationDirectory` (creating it if needed).
-    /// When `destinationDirectory` does not end with `a-ear`, callers decide whether to pass the
-    /// final skill folder directly (e.g. `.../a-ear`).
+    /// Exports the `earpiece` Skill into `destinationDirectory` (creating it if needed).
+    /// When `destinationDirectory` does not end with `earpiece`, callers decide whether to pass the
+    /// final skill folder directly (e.g. `.../earpiece`).
     @discardableResult
     public static func export(to destinationDirectory: URL, config: Configuration = Configuration()) throws -> Output {
         let scriptsDirectory = destinationDirectory.appendingPathComponent("scripts", isDirectory: true)
         try FileManager.default.createDirectory(at: scriptsDirectory, withIntermediateDirectories: true)
 
         let skillURL = destinationDirectory.appendingPathComponent("SKILL.md")
-        let scriptURL = scriptsDirectory.appendingPathComponent("aear_read.py")
+        let scriptURL = scriptsDirectory.appendingPathComponent("earpiece_read.py")
 
         let markdown: String
         if let custom = config.customSkillMarkdown, !custom.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -87,22 +87,22 @@ public enum SkillExporter {
         return """
         ---
         name: \(skillName)
-        description: 读取 A-ear 本机录音的转写与速记（含实时内容），支持按日期、最近时段和关键词检索，并按高管级平实公文规范整理正式会议纪要与待办。当用户要求查看/总结录音、搜索原话、输出会议纪要或提取待办时使用。
+        description: 读取 耳返（Earpiece） 本机录音的转写与速记（含实时内容），支持按日期、最近时段和关键词检索，并按高管级平实公文规范整理正式会议纪要与待办。当用户要求查看/总结录音、搜索原话、输出会议纪要或提取待办时使用。
         ---
 
-        # A-ear 录音转写读取与会议纪要整理
+        # 耳返（Earpiece） 录音转写读取与会议纪要整理
 
         ## 1. 数据拉取（只读查询脚本）
 
-        A-ear 在本机录音并离线转写。使用本目录自带的 `scripts/aear_read.py`（仅依赖 Python 3 标准库，SQLite `mode=ro`）拉取内容：
+        耳返（Earpiece）在本机录音并离线转写。使用本目录自带的 `scripts/earpiece_read.py`（仅依赖 Python 3 标准库，SQLite `mode=ro`）拉取内容：
 
         ```sh
-        python3 scripts/aear_read.py read                     # 读取今天完整对话与速记（含 [实时] 内容）
-        python3 scripts/aear_read.py read 2026-12-09          # 读取指定日期（加 --json 输出结构化数据）
-        python3 scripts/aear_read.py recent --hours 2         # 读取最近 N 小时对话与速记（含 [实时]）
-        python3 scripts/aear_read.py search "关键词" --days 7  # 关键词检索（--days 0 查全部）
-        python3 scripts/aear_read.py days                     # 列出所有有记录的日期与句数
-        python3 scripts/aear_read.py status                   # 查看待转写块数与当前数据路径
+        python3 scripts/earpiece_read.py read                     # 读取今天完整对话与速记（含 [实时] 内容）
+        python3 scripts/earpiece_read.py read 2026-12-09          # 读取指定日期（加 --json 输出结构化数据）
+        python3 scripts/earpiece_read.py recent --hours 2         # 读取最近 N 小时对话与速记（含 [实时]）
+        python3 scripts/earpiece_read.py search "关键词" --days 7  # 关键词检索（--days 0 查全部）
+        python3 scripts/earpiece_read.py days                     # 列出所有有记录的日期与句数
+        python3 scripts/earpiece_read.py status                   # 查看待转写块数与当前数据路径
         ```
 
         - **数据目录**：`\(dataDir)`（每日文本备份在 `\(transcriptsDir)/YYYY-MM-DD/transcript.md`）。如需覆盖路径，在子命令前加 `--data-dir <路径>`。
@@ -169,7 +169,7 @@ public enum SkillExporter {
         """
     }
 
-    /// Renders `scripts/aear_read.py`, a pure Python 3 stdlib read-only query tool.
+    /// Renders `scripts/earpiece_read.py`, a pure Python 3 stdlib read-only query tool.
     public static func renderReaderScript(config: Configuration = Configuration()) -> String {
         let escapedDataDir = config.dataDirectory.path
             .replacingOccurrences(of: "\\", with: "\\\\")
@@ -177,7 +177,7 @@ public enum SkillExporter {
 
         return """
         #!/usr/bin/env python3
-        \"\"\"Read-only query helper for A-ear transcripts and SQLite index.
+        \"\"\"Read-only query helper for 耳返（Earpiece） transcripts and SQLite index.
         Uses Python 3 standard library only and opens SQLite in read-only mode.
         \"\"\"
 
@@ -211,17 +211,26 @@ public enum SkillExporter {
             return dt.datetime.now().astimezone().strftime("%Y-%m-%d")
 
 
+        def database_path(data_dir: Path) -> Path:
+            current = data_dir / "earpiece.sqlite3"
+            legacy = data_dir / "aear.sqlite3"
+            return current if current.is_file() or not legacy.is_file() else legacy
+
+
         def load_paths(data_dir: Path) -> Dict[str, Any]:
             paths_file = data_dir / "paths.json"
             if paths_file.is_file():
                 try:
-                    return json.loads(paths_file.read_text(encoding="utf-8"))
+                    paths = json.loads(paths_file.read_text(encoding="utf-8"))
+                    if isinstance(paths, dict) and paths.get("dataDir") == str(data_dir):
+                        paths["databasePath"] = str(database_path(data_dir))
+                        return paths
                 except Exception:
                     pass
             return {
                 "dataDir": str(data_dir),
                 "transcriptsDir": str(data_dir / "transcripts"),
-                "databasePath": str(data_dir / "aear.sqlite3"),
+                "databasePath": str(database_path(data_dir)),
                 "recordingsDir": str(data_dir / "Recordings"),
                 "stagingDir": str(data_dir / "Staging"),
             }
@@ -229,7 +238,7 @@ public enum SkillExporter {
 
         def open_ro_db(db_path: Path) -> sqlite3.Connection:
             if not db_path.is_file():
-                sys.stderr.write(f"找不到 A-ear 数据库: {db_path}\\n")
+                sys.stderr.write(f"找不到 耳返（Earpiece） 数据库: {db_path}\\n")
                 sys.exit(1)
             encoded = urllib.parse.quote(str(db_path))
             uri = f"file:{encoded}?mode=ro"
@@ -255,6 +264,8 @@ public enum SkillExporter {
                 select_cols += ", speakerSource"
             if has_merged_sources:
                 select_cols += ", mergedSources"
+            if "translatedText" in cols:
+                select_cols += ", translatedText"
             if has_refined:
                 select_cols += ", refinedText"
             return select_cols, has_speaker, has_source, has_merged_sources, has_refined
@@ -279,6 +290,8 @@ public enum SkillExporter {
                 "time": ms_to_clock(row["startMS"]),
                 "text": text,
             }
+            if "translatedText" in row.keys() and row["translatedText"]:
+                item["translatedText"] = row["translatedText"]
             if refined_text and refined_text != raw_text:
                 item["rawText"] = raw_text
             if has_speaker:
@@ -334,9 +347,9 @@ public enum SkillExporter {
             if seg.get("live"):
                 prefix += " [实时]"
             speaker = seg.get("speaker")
-            if speaker:
-                return f"{prefix} {speaker}：{seg['text']}"
-            return f"{prefix} {seg['text']}"
+            label = f"{speaker}：" if speaker else ""
+            translation = f"\\n  译文：{seg['translatedText']}" if seg.get("translatedText") else ""
+            return f"{prefix} {label}{seg['text']}{translation}"
 
 
         def load_live_sentences(data_dir: Path, day: Optional[str], cutoff_ms: int) -> List[Dict[str, Any]]:
@@ -377,7 +390,7 @@ public enum SkillExporter {
 
         def cmd_status(data_dir: Path, as_json: bool) -> None:
             paths = load_paths(data_dir)
-            db_path = Path(paths.get("databasePath", data_dir / "aear.sqlite3"))
+            db_path = Path(paths["databasePath"])
             conn = open_ro_db(db_path)
             try:
                 pending = conn.execute(
@@ -419,7 +432,7 @@ public enum SkillExporter {
 
         def cmd_days(data_dir: Path, as_json: bool) -> None:
             paths = load_paths(data_dir)
-            conn = open_ro_db(Path(paths.get("databasePath", data_dir / "aear.sqlite3")))
+            conn = open_ro_db(Path(paths["databasePath"]))
             try:
                 cols = segment_columns(conn)
                 merged_where = "WHERE mergedIntoID IS NULL " if "mergedIntoID" in cols else ""
@@ -451,7 +464,7 @@ public enum SkillExporter {
 
         def cmd_read(data_dir: Path, day: str, as_json: bool) -> None:
             paths = load_paths(data_dir)
-            conn = open_ro_db(Path(paths.get("databasePath", data_dir / "aear.sqlite3")))
+            conn = open_ro_db(Path(paths["databasePath"]))
             try:
                 cols = segment_columns(conn)
                 select_cols, has_speaker, has_source, has_merged_sources, has_refined = select_segment_columns(cols)
@@ -530,7 +543,7 @@ public enum SkillExporter {
         def cmd_recent(data_dir: Path, hours: float, as_json: bool) -> None:
             paths = load_paths(data_dir)
             cutoff_ms = int((dt.datetime.now().timestamp() - max(0.0, hours) * 3600.0) * 1000)
-            conn = open_ro_db(Path(paths.get("databasePath", data_dir / "aear.sqlite3")))
+            conn = open_ro_db(Path(paths["databasePath"]))
             try:
                 cols = segment_columns(conn)
                 select_cols, has_speaker, has_source, has_merged_sources, has_refined = select_segment_columns(cols)
@@ -575,25 +588,21 @@ public enum SkillExporter {
 
         def cmd_search(data_dir: Path, query: str, days: int, limit: int, as_json: bool) -> None:
             paths = load_paths(data_dir)
-            conn = open_ro_db(Path(paths.get("databasePath", data_dir / "aear.sqlite3")))
+            conn = open_ro_db(Path(paths["databasePath"]))
             try:
                 cols = segment_columns(conn)
                 select_cols, has_speaker, has_source, has_merged_sources, has_refined = select_segment_columns(cols)
                 merged_and = " AND mergedIntoID IS NULL" if "mergedIntoID" in cols else ""
-                text_filter = "(text LIKE ? OR COALESCE(refinedText, '') LIKE ?)" if has_refined else "text LIKE ?"
+                fields = [name for name in ("text", "refinedText", "translatedText") if name in cols]
+                text_filter = "(" + " OR ".join(f"{name} LIKE ?" for name in fields) + ")"
+                params = [f"%{query}%"] * len(fields)
                 if days > 0:
-                    cutoff_day = (dt.datetime.now().astimezone() - dt.timedelta(days=days)).strftime("%Y-%m-%d")
-                    params = (cutoff_day, f"%{query}%", f"%{query}%", limit) if has_refined else (cutoff_day, f"%{query}%", limit)
-                    rows = conn.execute(
-                        f"SELECT {select_cols} FROM segments WHERE day >= ? AND {text_filter}{merged_and} ORDER BY startMS DESC LIMIT ?",
-                        params,
-                    ).fetchall()
-                else:
-                    params = (f"%{query}%", f"%{query}%", limit) if has_refined else (f"%{query}%", limit)
-                    rows = conn.execute(
-                        f"SELECT {select_cols} FROM segments WHERE {text_filter}{merged_and} ORDER BY startMS DESC LIMIT ?",
-                        params,
-                    ).fetchall()
+                    text_filter = "day >= ? AND " + text_filter
+                    params.insert(0, (dt.datetime.now().astimezone() - dt.timedelta(days=days)).strftime("%Y-%m-%d"))
+                rows = conn.execute(
+                    f"SELECT {select_cols} FROM segments WHERE {text_filter}{merged_and} ORDER BY startMS DESC LIMIT ?",
+                    [*params, limit],
+                ).fetchall()
             finally:
                 conn.close()
 
@@ -610,8 +619,8 @@ public enum SkillExporter {
 
 
         def main() -> None:
-            parser = argparse.ArgumentParser(description="只读查询 A-ear 转写数据")
-            parser.add_argument("--data-dir", default=os.environ.get("AEAR_DATA_DIR", DEFAULT_DATA_DIR), help="A-ear 应用数据目录")
+            parser = argparse.ArgumentParser(description="只读查询 耳返（Earpiece） 转写数据")
+            parser.add_argument("--data-dir", default=os.environ.get("EARPIECE_DATA_DIR", os.environ.get("AEAR_DATA_DIR", DEFAULT_DATA_DIR)), help="耳返（Earpiece） 应用数据目录")
             sub = parser.add_subparsers(dest="command", required=True)
 
             p_status = sub.add_parser("status", help="查看路径与转写状态")
@@ -636,6 +645,10 @@ public enum SkillExporter {
 
             args = parser.parse_args()
             data_dir = Path(args.data_dir).expanduser()
+            if data_dir.name == "Earpiece" and not database_path(data_dir).is_file():
+                legacy = data_dir.with_name("A-ear")
+                if (legacy / "aear.sqlite3").is_file():
+                    data_dir = legacy
 
             if args.command == "status":
                 cmd_status(data_dir, args.json)

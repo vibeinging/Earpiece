@@ -1,5 +1,5 @@
 #!/bin/zsh
-# 构建 A-ear，把产物放到 build/A-ear.app，并可选运行它（调用者的 AEAR_* 环境变量原样传进去）。
+# 构建 Earpiece，把产物放到 build/Earpiece.app，并可选运行它（调用者的 EARPIECE_* 和 AEAR_* 环境变量原样传进去）。
 # 用法：scripts/app.sh [--build-only]       只构建不运行
 set -euo pipefail
 
@@ -14,8 +14,8 @@ xcodegen generate >/dev/null
 
 typeset -a build_args
 build_args=(
-  -project A-ear.xcodeproj
-  -scheme A-ear
+  -project Earpiece.xcodeproj
+  -scheme Earpiece
   -derivedDataPath build/DerivedData
   CODE_SIGN_STYLE=Manual
   CODE_SIGN_IDENTITY="-"
@@ -26,9 +26,9 @@ fi
 
 xcodebuild "${build_args[@]}" build >/dev/null
 
-APP="$ROOT/build/A-ear.app"
+APP="$ROOT/build/Earpiece.app"
 rm -rf "$APP"
-cp -R "$ROOT/build/DerivedData/Build/Products/Debug/A-ear.app" "$APP"
+cp -R "$ROOT/build/DerivedData/Build/Products/Debug/Earpiece.app" "$APP"
 
 IDENTITY="$(security find-identity -v -p codesigning 2>/dev/null | grep 'Apple Development' | head -1 | awk '{print $2}' || true)"
 if [[ -n "$IDENTITY" ]]; then
@@ -42,11 +42,11 @@ fi
 
 if [[ "${1:-}" == "--build-only" ]]; then exit 0; fi
 
-# 经 LaunchServices 启动（而不是直接执行二进制）：麦克风和语音识别的授权才记在 A-ear 名下。
+# 经 LaunchServices 启动（而不是直接执行二进制）：麦克风和语音识别的授权才记在 Earpiece 名下。
 typeset -a launch
 launch=(open -W -n)
 local name
-for name in ${(k)parameters[(I)AEAR_*]}; do
+for name in ${(k)parameters[(I)EARPIECE_*]} ${(k)parameters[(I)AEAR_*]}; do
   launch+=(--env "$name=${(P)name}")
 done
 exec "${launch[@]}" "$APP"

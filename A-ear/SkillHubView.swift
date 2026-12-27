@@ -2,8 +2,8 @@ import AearCore
 import AppKit
 import SwiftUI
 
-/// Dedicated Agent Skill hub: explains where A-ear writes daily transcripts, lets users
-/// edit `SKILL.md` directly, and install/export the `a-ear` Skill in one click.
+/// Dedicated Agent Skill hub: explains where 耳返 writes daily transcripts, lets users
+/// edit `SKILL.md` directly, and install/export the `earpiece` Skill in one click.
 struct SkillHubView: View {
     @ObservedObject var recorder: RecorderController
     @ObservedObject var transcript: TranscriptController
@@ -14,7 +14,7 @@ struct SkillHubView: View {
                 VStack(alignment: .leading, spacing: 6) {
                     Text("Agent Skill")
                         .font(AearFont.pageTitle)
-                    Text("A-ear 专注把录音与离线转写结构化落盘；可自由编辑 Skill 提示词，装好后任意外部 Agent 都能直接读取并总结。")
+                    Text("耳返专注把录音与离线转写结构化落盘；可自由编辑 Skill 提示词，装好后任意外部 Agent 都能直接读取并总结。")
                         .font(AearFont.callout)
                         .foregroundStyle(.secondary)
                 }
@@ -60,7 +60,7 @@ struct SkillHubContent: View {
                             commitDraftIfNeeded()
                             recorder.installSkillToDefaultLocation()
                         } label: {
-                            Label("安装到 ~/.agents/skills/a-ear", systemImage: "arrow.down.circle.fill")
+                            Label("安装到 ~/.agents/skills/earpiece", systemImage: "arrow.down.circle.fill")
                                 .font(AearFont.calloutMedium)
                                 .foregroundStyle(.white)
                                 .padding(.horizontal, 15)

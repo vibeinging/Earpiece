@@ -6,17 +6,23 @@ import XCTest
 final class LanSecurityTests: XCTestCase {
     func testPairingCodeGenerateAndNormalize() {
         let code = LanSecurity.generatePairingCode()
-        XCTAssertTrue(code.hasPrefix("AEAR-"))
+        XCTAssertTrue(code.hasPrefix("EARP-"))
         XCTAssertEqual(LanSecurity.normalizePairingCode(code), code)
         XCTAssertEqual(LanSecurity.normalizePairingCode(LanSecurity.pairingURI(for: code)), code)
         XCTAssertEqual(LanSecurity.normalizePairingCode(code.lowercased().replacingOccurrences(of: "-", with: " ")), code)
         XCTAssertNil(LanSecurity.normalizePairingCode("AEAR-1234"))
         XCTAssertNil(LanSecurity.normalizePairingCode("not-a-valid-code"))
 
+        XCTAssertEqual(LanSecurity.bonjourType, "_earpiece._tcp")
+        XCTAssertEqual(LanSecurity.pairingURI(for: code), "earpiece://pair?code=\(code)")
+        let legacy = "AEAR-" + code.dropFirst(5)
+        XCTAssertEqual(LanSecurity.normalizePairingCode("aear://pair?code=\(legacy)"), legacy)
+        XCTAssertEqual(LanSecurity.normalizePairingCode(LanSecurity.pairingURI(for: legacy)), legacy)
+
         let fp = LanSecurity.fingerprint(for: code)
         XCTAssertEqual(fp.count, 4)
         XCTAssertTrue(fp.allSatisfy(\.isHexDigit))
-        XCTAssertEqual(LanSecurity.serviceName(for: code), "A-ear-\(fp)")
+        XCTAssertEqual(LanSecurity.serviceName(for: code), "Earpiece-\(fp)")
     }
 
     func testAudioMagicByteValidation() {

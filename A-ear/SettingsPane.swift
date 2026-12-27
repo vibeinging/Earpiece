@@ -9,6 +9,7 @@ struct SettingsPane: View {
     @Environment(\.openWindow) private var openWindow
     @ObservedObject var controller: RecorderController
     @ObservedObject var transcript: TranscriptController
+    @ObservedObject var copilot: CopilotCoordinator
     @ObservedObject var updater: AppUpdateController
 
     @State private var newSpeakerName = ""
@@ -123,8 +124,11 @@ struct SettingsPane: View {
                     switch selectedTab {
                     case .recording:
                         recordingCard
+                        senseVoiceCard
                     case .intelligence:
                         aiModelCard
+                        copilotCard
+                        WorkspaceProfilesCard(copilot: copilot)
                         speakersCard
                     case .storage:
                         softwareUpdateCard
@@ -145,6 +149,7 @@ struct SettingsPane: View {
         .tint(AearTheme.cerulean)
         .task {
             controller.refreshInputDevices()
+            transcript.refreshSenseVoiceModelStatus()
             transcript.refreshVoiceprintModelStatus()
             transcript.loadSpeakers()
             if updater.pendingOpenUpdateTab {
@@ -251,6 +256,7 @@ struct SettingsPane: View {
                                         }
                                         await MainActor.run {
                                             transcript.refreshLLMReadiness()
+                                            copilot.refreshLLMConfiguration()
                                         }
                                     }
                                     llmKeySaved = true
@@ -273,6 +279,7 @@ struct SettingsPane: View {
                                         KeychainSecret.save(trimmed, account: LLMClient.keychainAccount)
                                         await MainActor.run {
                                             transcript.refreshLLMReadiness()
+                                            copilot.refreshLLMConfiguration()
                                         }
                                     }
                                 }
@@ -314,6 +321,34 @@ struct SettingsPane: View {
                     .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                 }
             }
+        }
+    }
+
+    private var copilotCard: some View {
+        GlassCard(cornerRadius: 16, padding: 20) {
+            VStack(alignment: .leading, spacing: 14) {
+                cardTitle("耳返副驾", symbol: "headphones")
+                Toggle("启用实时副驾", isOn: setting(\.copilotEnabled))
+                Toggle("通话自动弹出防投屏耳返窗", isOn: setting(\.copilotAutoPopupInCall))
+                    .disabled(!controller.settings.copilotEnabled)
+                Picker("默认对方语言模式", selection: setting(\.peerLanguageMode)) {
+                    ForEach(PeerLanguageMode.allCases, id: \.self) { mode in
+                        Text(mode.displayName).tag(mode)
+                    }
+                }
+                LabeledContent("实时副驾极速模型") {
+                    TextField("可选，留空使用主模型", text: setting(\.llm.copilotModel))
+                }
+                LabeledContent("我的默认角色和底牌") {
+                    TextField("例如，我负责交付，排期需要团队确认", text: setting(\.userRoleBrief), axis: .vertical)
+                        .lineLimit(2...5)
+                }
+                Text("翻译与接话建议需要启用 AI 大模型。使用在线模型时，相关对话、角色说明和命中的项目资料可能发送给模型服务商。共享屏幕前，请先确认对方看不到副驾窗口。")
+                    .font(AearFont.meta)
+                    .foregroundStyle(.secondary)
+            }
+            .toggleStyle(.switch)
+            .textFieldStyle(.roundedBorder)
         }
     }
 
@@ -388,7 +423,7 @@ struct SettingsPane: View {
                     HStack(spacing: 10) {
                         Text(showFullPairingCode
                              ? controller.lanPairingCode
-                             : "AEAR-••••-••••-••••-••••-••••-••••-••••-\(controller.lanPairingCode.suffix(4))")
+                             : "EARP-••••-••••-••••-••••-••••-••••-••••-\(controller.lanPairingCode.suffix(4))")
                             .font(AearFont.mono)
                             .textSelection(.enabled)
                             .padding(.horizontal, 10)
@@ -436,7 +471,7 @@ struct SettingsPane: View {
                                 .background(Color.white, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
 
                             VStack(alignment: .leading, spacing: 6) {
-                                Text("用 iPhone A-ear 扫码即可完成安全配对")
+                                Text("用 iPhone 耳返扫码即可完成安全配对")
                                     .font(AearFont.calloutMedium)
                                 Text("打开 iPhone 端「设备与同步 → 扫码配对」，对准左侧二维码。配对码仅保存在两台设备的系统钥匙串中，不经过任何云端。")
                                     .font(AearFont.meta)
@@ -526,7 +561,7 @@ struct SettingsPane: View {
 
                 Divider().opacity(0.45)
 
-                Toggle("登录 Mac 时自动启动 A-ear", isOn: setting(\.startAtLogin))
+                Toggle("登录 Mac 时自动启动耳返", isOn: setting(\.startAtLogin))
                     .font(AearFont.body)
                     .toggleStyle(.switch)
 
@@ -1263,6 +1298,61 @@ struct SettingsPane: View {
         }
     }
 
+    private var senseVoiceCard: some View {
+        GlassCard(cornerRadius: 16, padding: 20) {
+            VStack(alignment: .leading, spacing: 14) {
+                cardTitle("本机高精度语音识别（SenseVoice Small）", symbol: "waveform")
+                Picker("识别引擎", selection: setting(\.asrBackend)) {
+                    ForEach(LocalASRBackend.allCases, id: \.self) { backend in
+                        Text(backend.displayName).tag(backend)
+                    }
+                }
+                Text("SenseVoice 支持离线中英混识。模型未就绪时，使用 macOS 系统语音识别。")
+                    .font(AearFont.meta)
+                    .foregroundStyle(.secondary)
+                HStack(spacing: 10) {
+                    switch transcript.senseVoiceModelStatus {
+                    case .notDownloaded:
+                        Text("未下载").foregroundStyle(.secondary)
+                        Spacer()
+                        senseVoiceDownloadButton
+                    case .downloading(let progress):
+                        ProgressView(value: progress)
+                        Text("下载中 \(Int(progress * 100))%").monospacedDigit()
+                    case .ready(let bytes):
+                        Label("已就绪 · \(ByteSize.string(bytes))", systemImage: "checkmark.circle.fill")
+                            .foregroundStyle(AearTheme.cerulean)
+                        Spacer()
+                        clearSenseVoiceButton
+                    case .failed(let reason):
+                        Text(reason).foregroundStyle(.orange).textSelection(.enabled)
+                        Spacer()
+                        senseVoiceDownloadButton
+                        clearSenseVoiceButton
+                    }
+                }
+                .font(AearFont.calloutMedium)
+                .controlSize(.small)
+            }
+        }
+    }
+
+    private var senseVoiceDownloadButton: some View {
+        Button {
+            if controller.settings.asrBackend != .autoSenseVoice {
+                controller.updateSettings { $0.asrBackend = .autoSenseVoice }
+            }
+            transcript.downloadSenseVoiceModel()
+        } label: {
+            Label("下载并启用（推荐）", systemImage: "arrow.down.circle")
+        }
+        .buttonStyle(.borderedProminent)
+    }
+
+    private var clearSenseVoiceButton: some View {
+        Button("清理模型缓存") { transcript.deleteSenseVoiceModel() }
+    }
+
     private var localModelPanel: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 12) {
@@ -1440,7 +1530,7 @@ struct SettingsPane: View {
                         .font(AearFont.meta)
                         .foregroundStyle(.secondary)
                 } else {
-                    Text("录 8 秒自然说话声，让 A-ear 记住你的声纹，之后自动标出哪些话是你说的。")
+                    Text("录 8 秒自然说话声，让耳返记住你的声纹，之后自动标出哪些话是你说的。")
                         .font(AearFont.meta)
                         .foregroundStyle(.secondary)
                 }
@@ -1870,6 +1960,115 @@ private struct SettingsEventsList: View {
                     }
                 }
             }
+        }
+    }
+}
+
+private struct WorkspaceProfilesCard: View {
+    @ObservedObject var copilot: CopilotCoordinator
+    @State private var draft: CopilotWorkspaceProfile?
+    @State private var pendingDeletion: CopilotWorkspaceProfile?
+
+    var body: some View {
+        GlassCard(cornerRadius: 16, padding: 20) {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack {
+                    Label("会前项目备战预设", systemImage: "folder")
+                        .font(.headline)
+                    Spacer()
+                    Button("新增预设") { draft = CopilotWorkspaceProfile(name: "") }
+                }
+                Text("选择项目目录后，副驾可查找相关资料。在对话详情点「加入备战」可关联历史会议。")
+                    .font(AearFont.meta)
+                    .foregroundStyle(.secondary)
+                ForEach(copilot.workspaceProfiles) { profile in
+                    let selected = profile.id == copilot.activeProfileID
+                    Divider()
+                    HStack {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(profile.name).lineLimit(1)
+                            Text("\(profile.folderPaths.count) 个目录 · \(profile.pinnedMeetingKeys.count) 场会议")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Button(selected ? "取消选用" : "选用") {
+                            copilot.selectWorkspaceProfile(selected ? nil : profile.id)
+                        }
+                        Button("编辑") { draft = profile }
+                        Button("删除", role: .destructive) { pendingDeletion = profile }
+                    }
+                }
+            }
+        }
+        .sheet(item: $draft) { profile in
+            WorkspaceProfileEditor(profile: profile) { updated in
+                copilot.saveWorkspaceProfile(updated)
+            }
+        }
+        .alert("删除预设「\(pendingDeletion?.name ?? "")」？", isPresented: Binding(
+            get: { pendingDeletion != nil },
+            set: { if !$0 { pendingDeletion = nil } }
+        ), presenting: pendingDeletion) { profile in
+            Button("删除", role: .destructive) { copilot.deleteWorkspaceProfile(id: profile.id) }
+            Button("取消", role: .cancel) {}
+        } message: { _ in
+            Text("保留本地文件和历史会议。")
+        }
+    }
+}
+
+private struct WorkspaceProfileEditor: View {
+    @Environment(\.dismiss) private var dismiss
+    @State var profile: CopilotWorkspaceProfile
+    let onSave: (CopilotWorkspaceProfile) -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("会前项目备战预设").font(.title2.bold())
+            TextField("预设名称", text: $profile.name)
+            TextField("本场目标（可选）", text: $profile.sessionGoal, axis: .vertical)
+                .lineLimit(2...5)
+            Button("选择项目目录…", action: chooseFolders)
+            ScrollView {
+                VStack(alignment: .leading) {
+                    ForEach(profile.folderPaths, id: \.self) { path in
+                        HStack {
+                            Text(path).lineLimit(1).truncationMode(.middle).help(path)
+                            Spacer()
+                            Button("移除") { profile.folderPaths.removeAll { $0 == path } }
+                        }
+                    }
+                }
+            }
+            .frame(height: 120)
+            HStack {
+                Spacer()
+                Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("保存并选用") {
+                    profile.name = profile.name.trimmingCharacters(in: .whitespacesAndNewlines)
+                    profile.updatedMS = DayTime.nowMS()
+                    onSave(profile)
+                    dismiss()
+                }
+                .keyboardShortcut(.defaultAction)
+                .disabled(profile.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+        }
+        .textFieldStyle(.roundedBorder)
+        .padding(24)
+        .frame(width: 460)
+    }
+
+    private func chooseFolders() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = true
+        guard panel.runModal() == .OK else { return }
+        for url in panel.urls {
+            let path = url.standardizedFileURL.path
+            if !profile.folderPaths.contains(path) { profile.folderPaths.append(path) }
         }
     }
 }

@@ -9,37 +9,72 @@ import Speech
 /// One live-transcribed utterance from the chunk currently being recorded.
 /// Replaced seamlessly by the offline chunk transcript once the chunk seals.
 public struct LiveUtterance: Equatable, Sendable, Identifiable {
+    public enum SpeakerTrack: String, Codable, Equatable, Sendable { case mixed, me, peer }
+
     public let id: UUID
     /// Wall-clock instant of the utterance's first sound.
     public var startMS: Int64
     public var text: String
     public var isFinal: Bool
+    public var track: SpeakerTrack = .mixed
+    public var translatedText: String? = nil
+    public var localeIdentifier: String? = nil
 
-    public init(id: UUID = UUID(), startMS: Int64, text: String, isFinal: Bool) {
+    public init(
+        id: UUID = UUID(), startMS: Int64, text: String, isFinal: Bool,
+        track: SpeakerTrack = .mixed, translatedText: String? = nil, localeIdentifier: String? = nil
+    ) {
         self.id = id
         self.startMS = startMS
         self.text = text
         self.isFinal = isFinal
+        self.track = track
+        self.translatedText = translatedText
+        self.localeIdentifier = localeIdentifier
     }
 }
 
-/// Streams live 16 kHz mono Float32 PCM buffers into macOS `SpeechAnalyzer` so the UI shows
+/// Streams live 16 kHz mono Float32 PCM buffers into the selected recognizer so the UI shows
 /// spoken words within 1–2 seconds instead of waiting for a 5-minute chunk to seal.
 ///
 /// Designed to never stall recording: `feed(_:)` drops buffers if the session is still starting
 /// or the bounded stream is full, and all analyzer work happens on its own task.
 public final class LiveTranscriber: @unchecked Sendable {
-    public let locale: Locale
+    public let track: LiveUtterance.SpeakerTrack
+    private var currentLocale: Locale
+    private var backend: LocalASRBackend = .autoSenseVoice
+    private var corrector = GlossaryCorrector()
+
+    var currentCorrector: GlossaryCorrector { lock.withLock { corrector } }
+
+    func usesSenseVoice(modelDownloaded: @autoclosure () -> Bool) -> Bool {
+        lock.withLock { backend } == .autoSenseVoice && modelDownloaded()
+    }
+
+    public func updateASRBackend(_ backend: LocalASRBackend) {
+        replaceSession(anchorMS: DayTime.nowMS(), newBackend: backend)
+    }
+
+    public func updateGlossaryCorrector(_ corrector: GlossaryCorrector) {
+        lock.withLock { self.corrector = corrector }
+    }
+
+    public var locale: Locale { lock.withLock { currentLocale } }
     /// Called on an arbitrary thread whenever finalized lines or the in-progress draft change.
     public var onUpdate: (@Sendable (_ finalized: [LiveUtterance], _ volatile: LiveUtterance?) -> Void)?
 
+    private struct TimedPCM: Sendable {
+        let buffer: AVAudioPCMBuffer
+        let wallStartMS: Int64
+    }
+
     private let lock = NSLock()
-    private var pcmContinuation: AsyncStream<AVAudioPCMBuffer>.Continuation?
+    private var pcmContinuation: AsyncStream<TimedPCM>.Continuation?
     private var converter: AVAudioConverter?
     private var targetFormat: AVAudioFormat?
+    private var analyzerTimeline: LiveStreamTimeline?
     private var sessionTask: Task<Void, Never>?
     private var sessionID = UUID()
-    private var sessionStartMS: Int64 = 0
     private var finalized: [LiveUtterance] = []
     private var volatile: LiveUtterance?
     private var running = false
@@ -54,8 +89,9 @@ public final class LiveTranscriber: @unchecked Sendable {
     }()
     private static let hangoverTicks: UInt64 = UInt64(2.0 / machSecondsPerTick)
 
-    public init(locale: Locale = Locale(identifier: "zh-CN")) {
-        self.locale = locale
+    public init(locale: Locale = Locale(identifier: "zh-CN"), track: LiveUtterance.SpeakerTrack = .mixed) {
+        self.currentLocale = locale
+        self.track = track
     }
 
     public var isActive: Bool {
@@ -66,22 +102,11 @@ public final class LiveTranscriber: @unchecked Sendable {
 
     /// Starts (or restarts) a streaming session anchored at `startMS` (wall-clock ms).
     public func start(anchorMS: Int64 = DayTime.nowMS()) {
-        stopSessionOnly(clearState: false)
-        let id = UUID()
-        lock.lock()
-        sessionID = id
-        sessionStartMS = anchorMS
-        running = true
-        volatile = nil
-        lastSpeechHostTime = 0
-        lock.unlock()
+        replaceSession(anchorMS: anchorMS)
+    }
 
-        let task = Task<Void, Never>(priority: .utility) { [weak self] in
-            await self?.runSession(id: id, anchorMS: anchorMS)
-        }
-        lock.lock()
-        sessionTask = task
-        lock.unlock()
+    public func updateLocale(_ newLocale: Locale) {
+        replaceSession(anchorMS: DayTime.nowMS(), newLocale: newLocale)
     }
 
     /// Feeds one converted 16 kHz mono Float32 PCM buffer from `AudioRecorder`'s writer queue.
@@ -89,6 +114,10 @@ public final class LiveTranscriber: @unchecked Sendable {
     public func feed(_ buffer: AVAudioPCMBuffer) {
         let count = Int(buffer.frameLength)
         guard count > 0, let channel = buffer.floatChannelData?[0] else { return }
+        // The writer receives a completed buffer. Timestamp its first sample before
+        // conversion and queueing so recognition latency cannot shift the transcript.
+        let durationMS = Double(count) * 1000 / buffer.format.sampleRate
+        let wallStartMS = DayTime.nowMS() - Int64(durationMS.rounded())
         var rms: Float = 0
         vDSP_rmsqv(channel, 1, &rms, vDSP_Length(count))
         let now = mach_absolute_time()
@@ -108,12 +137,12 @@ public final class LiveTranscriber: @unchecked Sendable {
         lock.unlock()
 
         guard let out = Self.makeInputBuffer(from: buffer, target: targetFormat, converter: converter) else { return }
-        pcmContinuation.yield(out)
+        pcmContinuation.yield(TimedPCM(buffer: out, wallStartMS: wallStartMS))
     }
 
     /// Stops live transcription and clears any in-progress draft.
     public func stop() {
-        stopSessionOnly(clearState: true)
+        replaceSession(anchorMS: nil)
     }
 
     /// Drops finalized live lines older than `cutoffMS` (called once the sealed chunk's offline
@@ -130,39 +159,159 @@ public final class LiveTranscriber: @unchecked Sendable {
 
     // MARK: - Internals
 
-    private func stopSessionOnly(clearState: Bool) {
+    /// Invalidate the old stream and publish its replacement under one lock. A language
+    /// change preserves finalized lines and never starts an idle transcriber.
+    private func replaceSession(anchorMS: Int64?, newLocale: Locale? = nil, newBackend: LocalASRBackend? = nil) {
         lock.lock()
-        running = false
+        if let newBackend {
+            guard backend != newBackend else { lock.unlock(); return }
+            backend = newBackend
+            guard running else { lock.unlock(); return }
+        }
+        if let newLocale {
+            guard newLocale != currentLocale else {
+                lock.unlock()
+                return
+            }
+            currentLocale = newLocale
+            guard running else {
+                lock.unlock()
+                return
+            }
+        }
         let oldContinuation = pcmContinuation
         let oldTask = sessionTask
+        let id = UUID()
+        sessionID = id
+        running = anchorMS != nil
+        analyzerTimeline = nil
         pcmContinuation = nil
         converter = nil
         targetFormat = nil
-        sessionTask = nil
         volatile = nil
-        if clearState { finalized = [] }
-        let snapFinal = finalized
+        lastSpeechHostTime = 0
+        if let anchorMS {
+            let locale = currentLocale
+            sessionTask = Task<Void, Never>(priority: .utility) { [weak self] in
+                await self?.runSession(id: id, anchorMS: anchorMS, locale: locale)
+            }
+        } else {
+            sessionTask = nil
+            finalized.removeAll()
+        }
         let handler = onUpdate
+        let snapshot = finalized
         lock.unlock()
 
         oldContinuation?.finish()
         oldTask?.cancel()
-        if clearState { handler?(snapFinal, nil) }
+        if anchorMS == nil || newLocale != nil || newBackend != nil { handler?(snapshot, nil) }
     }
 
-    private func runSession(id: UUID, anchorMS: Int64) async {
+    private func runSession(id: UUID, anchorMS: Int64, locale: Locale) async {
+        if usesSenseVoice(modelDownloaded: SenseVoiceService.modelIsDownloaded) {
+            do {
+                try await runSenseVoiceSession(id: id, anchorMS: anchorMS)
+                return
+            } catch {
+                guard !Task.isCancelled else { return }
+                clearVolatile(sessionID: id)
+            }
+        }
         if #available(macOS 26.0, *), SpeechTranscriber.isAvailable {
-            if await runModernSession(id: id, anchorMS: anchorMS) {
+            if await runModernSession(id: id, anchorMS: anchorMS, locale: locale) {
                 return
             }
         }
-        await runSFSpeechSession(id: id, anchorMS: anchorMS)
+        await runSFSpeechSession(id: id, anchorMS: anchorMS, locale: locale)
     }
 
     /// Runs streaming live captions with macOS 26 `SpeechAnalyzer` (Apple Silicon).
     /// Returns `false` if `SpeechTranscriber` is not installed for `locale` so caller can fall back.
+    /// Count samples, not callback intervals. Input packets can straddle a sentence boundary.
+    struct SenseVoiceBuffer {
+        struct Window {
+            let samples: [Float]
+            let startMS: Int64
+            let isFinal: Bool
+        }
+
+        private static let samplesPerMS = 16
+        private static let finalSilence = 450 * samplesPerMS
+        private static let maximumLength = 20_000 * samplesPerMS
+        private static let draftInterval = 750 * samplesPerMS
+        private var samples: [Float] = []
+        private var utteranceWallStartMS: Int64 = 0
+        private var trailingSilence = 0
+        private var newSpeech = 0
+
+        mutating func append(_ packet: UnsafeBufferPointer<Float>, wallStartMS: Int64) -> [Window] {
+            guard let base = packet.baseAddress else { return [] }
+            var windows: [Window] = []
+            var offset = 0
+            while offset < packet.count {
+                // Measure at most 10 ms at a time, including for large capture packets.
+                var count = min(160, packet.count - offset, Self.maximumLength - samples.count)
+                var rms: Float = 0
+                vDSP_rmsqv(base + offset, 1, &rms, vDSP_Length(count))
+                let voiced = rms >= LiveTranscriber.speechRMSThreshold
+                if samples.isEmpty {
+                    guard voiced else { offset += count; continue }
+                    utteranceWallStartMS = wallStartMS + Int64(offset / Self.samplesPerMS)
+                }
+                if voiced {
+                    trailingSilence = 0
+                    newSpeech += count
+                } else {
+                    count = min(count, Self.finalSilence - trailingSilence)
+                    trailingSilence += count
+                }
+                samples.append(contentsOf: UnsafeBufferPointer(start: base + offset, count: count))
+                offset += count
+                let final = trailingSilence >= Self.finalSilence || samples.count >= Self.maximumLength
+                if final || newSpeech >= Self.draftInterval {
+                    windows.append(Window(samples: samples, startMS: utteranceWallStartMS, isFinal: final))
+                    newSpeech = 0
+                    if final {
+                        samples = []
+                        trailingSilence = 0
+                    }
+                }
+            }
+            return windows
+        }
+    }
+
+    private func runSenseVoiceSession(id: UUID, anchorMS: Int64) async throws {
+        let (stream, continuation) = AsyncStream.makeStream(of: TimedPCM.self, bufferingPolicy: .bufferingNewest(512))
+        defer { continuation.finish() }
+        guard installStream(id: id, format: AudioSettings.pcmFormat, converter: nil, continuation: continuation)
+        else { return }
+
+        var buffer = SenseVoiceBuffer()
+        for await packet in stream {
+            try Task.checkCancellation()
+            guard let channel = packet.buffer.floatChannelData?[0] else { continue }
+            let pcm = UnsafeBufferPointer(start: channel, count: Int(packet.buffer.frameLength))
+            let windows = withExtendedLifetime(packet.buffer) {
+                buffer.append(pcm, wallStartMS: packet.wallStartMS)
+            }
+            for window in windows {
+                try Task.checkCancellation()
+                let result = try await SenseVoiceService.shared.transcribeSamples(window.samples, corrector: currentCorrector)
+                try Task.checkCancellation()
+                guard !result.isNonSpeech, !TranscriptText.spokenText(result.text).isEmpty else {
+                    clearVolatile(sessionID: id)
+                    continue
+                }
+                publishText(result.text, startMS: window.startMS, isFinal: window.isFinal, sessionID: id,
+                            localeIdentifier: result.detectedLanguage == "en" ? "en-US" : "zh-CN")
+            }
+        }
+    }
+
     @available(macOS 26.0, *)
-    private func runModernSession(id: UUID, anchorMS: Int64) async -> Bool {
+    private func runModernSession(id: UUID, anchorMS: Int64, locale: Locale) async -> Bool {
         guard await SpeechTranscriber.supportedLocale(equivalentTo: locale) != nil else { return false }
         let transcriber = SpeechTranscriber(
             locale: locale,
@@ -194,16 +343,25 @@ public final class LiveTranscriber: @unchecked Sendable {
             return true
         }
 
-        let (pcmStream, pcmCont) = AsyncStream.makeStream(of: AVAudioPCMBuffer.self, bufferingPolicy: .bufferingNewest(64))
+        let (pcmStream, pcmCont) = AsyncStream.makeStream(of: TimedPCM.self, bufferingPolicy: .bufferingNewest(64))
         guard installStream(id: id, format: chosenFormat, converter: conv, continuation: pcmCont) else {
             pcmCont.finish()
             return true
         }
 
-        let (inputStream, inputCont) = AsyncStream.makeStream(of: AnalyzerInput.self, bufferingPolicy: .bufferingNewest(64))
+        // Do not evict an input already counted on the analyzer's clock.
+        let (inputStream, inputCont) = AsyncStream.makeStream(of: AnalyzerInput.self, bufferingPolicy: .bufferingOldest(64))
         let bridge = Task<Void, Never>(priority: .utility) {
-            for await buf in pcmStream {
-                inputCont.yield(AnalyzerInput(buffer: buf))
+            for await packet in pcmStream {
+                guard !Task.isCancelled else { break }
+                self.lock.withLock {
+                    guard self.sessionID == id, self.running else { return }
+                    if case .enqueued = inputCont.yield(AnalyzerInput(buffer: packet.buffer)) {
+                        self.analyzerTimeline?.recordSubmission(
+                            frameCount: Int(packet.buffer.frameLength), wallStartMS: packet.wallStartMS
+                        )
+                    }
+                }
             }
             inputCont.finish()
         }
@@ -238,6 +396,23 @@ public final class LiveTranscriber: @unchecked Sendable {
     private final class SFSpeechLiveState: @unchecked Sendable {
         private let lock = NSLock()
         private var token = UUID()
+        private var timeline = LiveStreamTimeline(sampleRate: AudioSettings.pcmFormat.sampleRate)
+
+        func record(_ packet: TimedPCM, for activeRequest: SFSpeechAudioBufferRecognitionRequest) -> Bool {
+            lock.withLock {
+                guard request === activeRequest, !suspendedByBatch else { return false }
+                timeline.recordSubmission(frameCount: Int(packet.buffer.frameLength), wallStartMS: packet.wallStartMS)
+                return true
+            }
+        }
+
+        func wallTime(_ seconds: Double, token candidate: UUID) -> Int64? {
+            lock.withLock {
+                guard token == candidate else { return nil }
+                return timeline.mapStreamOffsetToWallMS(seconds)
+            }
+        }
+
         private var request: SFSpeechAudioBufferRecognitionRequest?
         private var task: SFSpeechRecognitionTask?
         private var startedAt: Date?
@@ -306,6 +481,7 @@ public final class LiveTranscriber: @unchecked Sendable {
 
         func install(token: UUID, request: SFSpeechAudioBufferRecognitionRequest, task: SFSpeechRecognitionTask) {
             lock.withLock {
+                timeline = LiveStreamTimeline(sampleRate: AudioSettings.pcmFormat.sampleRate)
                 self.token = token
                 self.request = request
                 self.task = task
@@ -328,11 +504,11 @@ public final class LiveTranscriber: @unchecked Sendable {
     }
 
     /// Streaming live captions fallback using `SFSpeechRecognizer` for Intel Macs and macOS 14–15.
-    private func runSFSpeechSession(id: UUID, anchorMS: Int64) async {
+    private func runSFSpeechSession(id: UUID, anchorMS: Int64, locale: Locale) async {
         guard SFSpeechRecognizer.authorizationStatus() == .authorized,
               let recognizer = SpeechEngine.makeSFSpeechRecognizer(for: locale) else { return }
 
-        let (pcmStream, pcmCont) = AsyncStream.makeStream(of: AVAudioPCMBuffer.self, bufferingPolicy: .bufferingNewest(64))
+        let (pcmStream, pcmCont) = AsyncStream.makeStream(of: TimedPCM.self, bufferingPolicy: .bufferingNewest(64))
         guard installStream(id: id, format: AudioSettings.pcmFormat, converter: nil, continuation: pcmCont) else {
             pcmCont.finish()
             return
@@ -367,10 +543,8 @@ public final class LiveTranscriber: @unchecked Sendable {
                 if let result {
                     let raw = result.bestTranscription.formattedString
                     let offsetSec = result.bestTranscription.segments.first?.timestamp ?? 0
-                    let startMS = offsetSec.isFinite && offsetSec >= 0
-                        ? subAnchorMS + Int64((offsetSec * 1000).rounded())
-                        : subAnchorMS
-                    self.handleSFSpeechText(raw, startMS: startMS, isFinal: result.isFinal, sessionID: id)
+                    let startMS = state.wallTime(offsetSec, token: token) ?? subAnchorMS
+                    self.publishText(self.currentCorrector.correct(raw), startMS: startMS, isFinal: result.isFinal, sessionID: id)
                     if result.isFinal {
                         state.markRotate(ifCurrent: token)
                     }
@@ -386,18 +560,22 @@ public final class LiveTranscriber: @unchecked Sendable {
         }
 
         await withTaskCancellationHandler {
-            for await buffer in pcmStream {
+            for await packet in pcmStream {
                 guard !Task.isCancelled else { break }
                 if state.isSuspended() { continue }
                 let requestToUse = state.currentRequestIfValid() ?? startFreshSubRequest()
-                requestToUse.append(buffer)
+                if state.record(packet, for: requestToUse) {
+                    requestToUse.append(packet.buffer)
+                }
             }
         } onCancel: {
             state.tearDown()
         }
     }
 
-    private func handleSFSpeechText(_ raw: String, startMS: Int64, isFinal: Bool, sessionID id: UUID) {
+    private func publishText(
+        _ raw: String, startMS: Int64, isFinal: Bool, sessionID id: UUID, localeIdentifier: String? = nil
+    ) {
         let text = TranscriptText.normalize(raw)
         let spoken = TranscriptText.spokenText(text)
         if spoken.isEmpty {
@@ -410,11 +588,11 @@ public final class LiveTranscriber: @unchecked Sendable {
             return
         }
         if isFinal {
-            finalized.append(LiveUtterance(startMS: startMS, text: text, isFinal: true))
+            finalized.append(LiveUtterance(startMS: startMS, text: text, isFinal: true, track: track, localeIdentifier: localeIdentifier ?? currentLocale.identifier))
             if finalized.count > 30 { finalized.removeFirst(finalized.count - 30) }
             volatile = nil
         } else {
-            volatile = LiveUtterance(startMS: startMS, text: text, isFinal: false)
+            volatile = LiveUtterance(startMS: startMS, text: text, isFinal: false, track: track, localeIdentifier: localeIdentifier ?? currentLocale.identifier)
         }
         let snapFinal = finalized
         let snapVolatile = volatile
@@ -430,7 +608,9 @@ public final class LiveTranscriber: @unchecked Sendable {
             return
         }
         if !TranscriptText.spokenText(draft.text).isEmpty {
-            finalized.append(LiveUtterance(startMS: draft.startMS, text: draft.text, isFinal: true))
+            var line = draft
+            line.isFinal = true
+            finalized.append(line)
             if finalized.count > 30 { finalized.removeFirst(finalized.count - 30) }
         }
         volatile = nil
@@ -442,11 +622,12 @@ public final class LiveTranscriber: @unchecked Sendable {
 
     private func installStream(
         id: UUID, format: AVAudioFormat, converter: AVAudioConverter?,
-        continuation: AsyncStream<AVAudioPCMBuffer>.Continuation
+        continuation: AsyncStream<TimedPCM>.Continuation
     ) -> Bool {
         lock.lock()
         defer { lock.unlock() }
         guard running, sessionID == id else { return false }
+        analyzerTimeline = LiveStreamTimeline(sampleRate: format.sampleRate)
         targetFormat = format
         self.converter = converter
         self.pcmContinuation = continuation
@@ -455,14 +636,11 @@ public final class LiveTranscriber: @unchecked Sendable {
 
     @available(macOS 26.0, *)
     private func handle(result: SpeechTranscriber.Result, sessionID id: UUID, anchorMS: Int64) {
-        let raw = String(result.text.characters)
+        let raw = currentCorrector.correct(String(result.text.characters))
         let text = TranscriptText.normalize(raw)
         let spoken = TranscriptText.spokenText(text)
 
         let offsetSec = CMTimeGetSeconds(result.range.start)
-        let startMS = offsetSec.isFinite && offsetSec >= 0
-            ? anchorMS + Int64((offsetSec * 1000).rounded())
-            : DayTime.nowMS()
 
         // Filter obvious low-confidence 1–2 char fillers on finalized results.
         if result.isFinal {
@@ -492,12 +670,13 @@ public final class LiveTranscriber: @unchecked Sendable {
             lock.unlock()
             return
         }
+        let startMS = analyzerTimeline?.mapStreamOffsetToWallMS(offsetSec) ?? anchorMS
         if result.isFinal {
-            finalized.append(LiveUtterance(startMS: startMS, text: text, isFinal: true))
+            finalized.append(LiveUtterance(startMS: startMS, text: text, isFinal: true, track: track, localeIdentifier: currentLocale.identifier))
             if finalized.count > 30 { finalized.removeFirst(finalized.count - 30) }
             volatile = nil
         } else {
-            volatile = LiveUtterance(startMS: startMS, text: text, isFinal: false)
+            volatile = LiveUtterance(startMS: startMS, text: text, isFinal: false, track: track, localeIdentifier: currentLocale.identifier)
         }
         let snapFinal = finalized
         let snapVolatile = volatile

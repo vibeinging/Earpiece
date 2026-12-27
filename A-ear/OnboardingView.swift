@@ -3,7 +3,7 @@ import AearCore
 import AppKit
 import SwiftUI
 
-/// First-launch onboarding wizard for macOS A-ear: walks new users through privacy principles,
+/// First-launch onboarding wizard for macOS 耳返: walks new users through privacy principles,
 /// microphone & offline speech model setup, dual-track meeting/calendar enhancements, and optional
 /// built-in AI model configuration.
 struct OnboardingView: View {
@@ -73,7 +73,7 @@ struct OnboardingView: View {
                     .tint(AearTheme.cerulean)
                     .controlSize(.large)
                 } else {
-                    Button("开始使用 A-ear") {
+                    Button("开始使用耳返") {
                         recorder.completeOnboarding(startRecording: true)
                         onFinish()
                     }
@@ -131,7 +131,7 @@ struct OnboardingView: View {
             }
 
             VStack(spacing: 8) {
-                Text("欢迎使用 A-ear")
+                Text("欢迎使用耳返 Earpiece")
                     .font(.system(size: 26, weight: .bold))
                 Text("你的全天本机离线语音记忆与会议助手")
                     .font(.system(size: 15))
@@ -183,7 +183,7 @@ struct OnboardingView: View {
                 symbol: "mic.fill",
                 title: "麦克风权限",
                 subtitle: micStatus == .authorized
-                    ? "已授权，A-ear 可以安全收音（不影响蓝牙外放）"
+                    ? "已授权，耳返可以安全收音（不影响蓝牙外放）"
                     : "用于录制你的声音与离线转写",
                 isDone: micStatus == .authorized
             ) {
@@ -279,7 +279,7 @@ struct OnboardingView: View {
                 title: "录入我的声音（推荐 · 8 秒）",
                 subtitle: transcript.hasSelfVoiceprint
                     ? "已创建本机声纹，之后自动标出所有「我」说的话"
-                    : "念一段简短示例句，让 A-ear 自动分清哪句话是你说的（纯本机，不上云）",
+                    : "念一段简短示例句，让耳返自动分清哪句话是你说的（纯本机，不上云）",
                 isDone: transcript.hasSelfVoiceprint
             ) {
                 Button(transcript.hasSelfVoiceprint ? "重新录制" : "念一段话") {
@@ -392,7 +392,7 @@ struct OnboardingView: View {
                     set: { val in recorder.updateSettings { $0.startAtLogin = val } }
                 )) {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("登录 Mac 时自动启动 A-ear")
+                        Text("登录 Mac 时自动启动耳返")
                             .font(AearFont.bodyMedium)
                         Text("开机即在菜单栏安静守护，无需每天手动打开。")
                             .font(AearFont.meta)
@@ -430,7 +430,7 @@ struct OnboardingView: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("启用 App 内置 AI 大模型")
                             .font(AearFont.bodyMedium)
-                        Text("API Key 仅保存在本机钥匙串，不经过 A-ear 任何中间服务器。")
+                        Text("API Key 仅保存在本机钥匙串，不经过耳返任何中间服务器。")
                             .font(AearFont.meta)
                             .foregroundStyle(.secondary)
                     }
@@ -540,7 +540,7 @@ struct OnboardingView: View {
             VStack(alignment: .leading, spacing: 6) {
                 Text("一切准备就绪")
                     .font(.system(size: 22, weight: .bold))
-                Text("A-ear 常驻在屏幕右上角菜单栏，随时可以查看状态或暂停录音。")
+                Text("耳返常驻在屏幕右上角菜单栏，随时可以查看状态或暂停录音。")
                     .font(AearFont.callout)
                     .foregroundStyle(.secondary)
             }
@@ -580,7 +580,7 @@ struct OnboardingView: View {
         case .ready: return "已安装就绪，转写 100% 在本机完成"
         case .missingModel: return "首次使用需下载 Apple 本机中文语言包"
         case .installing: return "正在后台下载离线语音模型…"
-        case .notAllowed: return "请在系统设置中允许 A-ear 使用语音识别"
+        case .notAllowed: return "请在系统设置中允许耳返使用语音识别"
         case .checking: return "正在检查本机语音模型状态…"
         case .unavailable(let reason): return reason
         }

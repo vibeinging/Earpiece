@@ -18,30 +18,47 @@ enum AppEnvironment {
         var openSection: String?
         /// Whether to immediately show the floating Todo panel in pinned mode (without persisting to UserDefaults).
         var showFloatingTodo: Bool = false
+        var showCopilotHUD: Bool = false
 
         static let none = Overrides()
     }
 
     static func overrides(from environment: [String: String]) -> Overrides {
         var overrides = Overrides()
+        func value(_ suffix: String) -> String? {
+            if let current = environment["EARPIECE_" + suffix], !current.isEmpty { return current }
+            return environment["AEAR_" + suffix]
+        }
         func folder(_ key: String) -> URL? {
-            environment[key].flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0, isDirectory: true) }
+            value(key).flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0, isDirectory: true) }
         }
         func number(_ key: String) -> Double? {
-            environment[key].flatMap(Double.init)
+            value(key).flatMap(Double.init)
         }
-        overrides.dataDirectory = folder("AEAR_DATA_DIR")
-        overrides.replayFile = environment["AEAR_REPLAY"].flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0) }
-        if let text = environment["AEAR_UNPLUG"] {
+        overrides.dataDirectory = folder("DATA_DIR")
+        overrides.replayFile = value("REPLAY").flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0) }
+        if let text = value("UNPLUG") {
             let bounds = text.split(separator: "-").compactMap { Double($0) }
             if bounds.count == 2, bounds[0] < bounds[1] { overrides.unplug = bounds[0]...bounds[1] }
         }
-        overrides.exitAfter = number("AEAR_EXIT_AFTER")
-        overrides.externalFolder = folder("AEAR_STORAGE")
-        overrides.chunkSeconds = number("AEAR_CHUNK_SECONDS")
-        overrides.openSection = environment["AEAR_OPEN_WINDOW"].flatMap { $0.isEmpty ? nil : $0.lowercased() }
-        overrides.showFloatingTodo = environment["AEAR_SHOW_FLOATING_TODO"] == "1"
+        overrides.exitAfter = number("EXIT_AFTER")
+        overrides.externalFolder = folder("STORAGE")
+        overrides.chunkSeconds = number("CHUNK_SECONDS")
+        overrides.openSection = value("OPEN_WINDOW").flatMap { $0.isEmpty ? nil : $0.lowercased() }
+        overrides.showFloatingTodo = value("SHOW_FLOATING_TODO") == "1"
+        overrides.showCopilotHUD = value("SHOW_COPILOT") == "1"
         return overrides
+    }
+
+    static func migrateLegacyDefaultsIfNeeded(defaults: UserDefaults = .standard,
+                                              legacyDomain: String = "com.four.aear") {
+        let marker = "earpiece.didMigrateLegacyDefaults"
+        guard !defaults.bool(forKey: marker) else { return }
+        let legacy = defaults.persistentDomain(forName: legacyDomain) ?? [:]
+        for (key, value) in legacy where key.hasPrefix("aear.") && defaults.object(forKey: key) == nil {
+            defaults.set(value, forKey: key)
+        }
+        defaults.set(true, forKey: marker)
     }
 
     static func apply(_ overrides: Overrides) {

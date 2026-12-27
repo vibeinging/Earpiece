@@ -180,7 +180,7 @@ public enum ReleaseUpdateError: Error, LocalizedError, Equatable {
 
 /// Checks GitHub Releases for newer signed DMG builds and verifies SHA-256 checksums.
 public enum ReleaseUpdateChecker {
-    public static let defaultRepository = "vibeinging/A-ear"
+    public static let defaultRepository = "vibeinging/Earpiece"
 
     public static let trustedDownloadHosts: Set<String> = [
         "github.com",
@@ -226,7 +226,7 @@ public enum ReleaseUpdateChecker {
         var request = URLRequest(url: url, timeoutInterval: 20)
         request.httpMethod = "GET"
         request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
-        request.setValue("A-ear/\(currentVersion)", forHTTPHeaderField: "User-Agent")
+        request.setValue("Earpiece/\(currentVersion)", forHTTPHeaderField: "User-Agent")
 
         let (data, http) = try await transport.send(request)
         guard (200...299).contains(http.statusCode) else {
@@ -279,22 +279,22 @@ public enum ReleaseUpdateChecker {
         let isUniversalDMG: (GitHubReleasePayload.Asset) -> Bool = { asset in
             !isIntelDMG(asset) && !isArm64DMG(asset)
         }
-        let prefersAearPrefix: ([GitHubReleasePayload.Asset]) -> GitHubReleasePayload.Asset? = { list in
-            list.first { $0.name.lowercased().hasPrefix("a-ear-") } ?? list.first
+        let prefersEarpiecePrefix: ([GitHubReleasePayload.Asset]) -> GitHubReleasePayload.Asset? = { list in
+            list.first { $0.name.lowercased().hasPrefix("earpiece-") } ?? list.first
         }
 
         let dmgAsset: GitHubReleasePayload.Asset?
         if arch == "x86_64" || arch == "intel" {
-            dmgAsset = prefersAearPrefix(dmgAssets.filter(isIntelDMG))
-                ?? prefersAearPrefix(dmgAssets.filter(isUniversalDMG))
-                ?? prefersAearPrefix(dmgAssets)
+            dmgAsset = prefersEarpiecePrefix(dmgAssets.filter(isIntelDMG))
+                ?? prefersEarpiecePrefix(dmgAssets.filter(isUniversalDMG))
+                ?? prefersEarpiecePrefix(dmgAssets)
         } else if arch == "arm64" {
-            dmgAsset = prefersAearPrefix(dmgAssets.filter(isArm64DMG))
-                ?? prefersAearPrefix(dmgAssets.filter(isUniversalDMG))
-                ?? prefersAearPrefix(dmgAssets)
+            dmgAsset = prefersEarpiecePrefix(dmgAssets.filter(isArm64DMG))
+                ?? prefersEarpiecePrefix(dmgAssets.filter(isUniversalDMG))
+                ?? prefersEarpiecePrefix(dmgAssets)
         } else {
-            dmgAsset = prefersAearPrefix(dmgAssets.filter(isUniversalDMG))
-                ?? prefersAearPrefix(dmgAssets)
+            dmgAsset = prefersEarpiecePrefix(dmgAssets.filter(isUniversalDMG))
+                ?? prefersEarpiecePrefix(dmgAssets)
         }
 
         guard let dmgAsset else {

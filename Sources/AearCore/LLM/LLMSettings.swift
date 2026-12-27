@@ -54,6 +54,12 @@ public struct LLMSettings: Equatable, Sendable {
     public var preset: LLMPreset = .deepseek
     public var baseURL: String = LLMPreset.deepseek.defaultBaseURL
     public var model: String = LLMPreset.deepseek.defaultModel
+    public var copilotModel: String = ""
+    public var effectiveCopilotModel: String {
+        let fast = copilotModel.trimmingCharacters(in: .whitespacesAndNewlines)
+        return fast.isEmpty ? model.trimmingCharacters(in: .whitespacesAndNewlines) : fast
+    }
+
     public var autoOptimizeOverlaps: Bool = true
     public var autoSummarizeConversations: Bool = true
 
@@ -63,12 +69,14 @@ public struct LLMSettings: Equatable, Sendable {
         baseURL: String? = nil,
         model: String? = nil,
         autoOptimizeOverlaps: Bool = true,
-        autoSummarizeConversations: Bool = true
+        autoSummarizeConversations: Bool = true,
+        copilotModel: String = ""
     ) {
         self.enabled = enabled
         self.preset = preset
         self.baseURL = baseURL ?? preset.defaultBaseURL
         self.model = model ?? preset.defaultModel
+        self.copilotModel = copilotModel
         self.autoOptimizeOverlaps = autoOptimizeOverlaps
         self.autoSummarizeConversations = autoSummarizeConversations
     }
@@ -101,12 +109,13 @@ public struct LLMSettings: Equatable, Sendable {
         preset = newPreset
         baseURL = newPreset.defaultBaseURL
         model = newPreset.defaultModel
+        copilotModel = ""
     }
 }
 
 extension LLMSettings: Codable {
     private enum CodingKeys: String, CodingKey {
-        case enabled, preset, baseURL, model, autoOptimizeOverlaps, autoSummarizeConversations
+        case enabled, preset, baseURL, model, copilotModel, autoOptimizeOverlaps, autoSummarizeConversations
     }
 
     public init(from decoder: Decoder) throws {
@@ -116,6 +125,7 @@ extension LLMSettings: Codable {
         preset = decodedPreset
         baseURL = (try? values.decode(String.self, forKey: .baseURL)) ?? decodedPreset.defaultBaseURL
         model = (try? values.decode(String.self, forKey: .model)) ?? decodedPreset.defaultModel
+        copilotModel = (try? values.decode(String.self, forKey: .copilotModel)) ?? ""
         autoOptimizeOverlaps = (try? values.decode(Bool.self, forKey: .autoOptimizeOverlaps)) ?? true
         autoSummarizeConversations = (try? values.decode(Bool.self, forKey: .autoSummarizeConversations)) ?? true
     }

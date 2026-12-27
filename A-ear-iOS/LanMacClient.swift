@@ -3,15 +3,15 @@ import Foundation
 import Network
 import Security
 
-/// Discovers only the user's paired Mac A-ear on the local Wi-Fi via Bonjour (`_aear._tcp`
-/// filtered by pairing fingerprint `A-ear-XXXX`) and uploads Watch/iPhone audio chunks over a
+/// Discovers only the user's paired Mac 耳返 on the local Wi-Fi via Bonjour (`_earpiece._tcp`
+/// filtered by pairing fingerprint `Earpiece-XXXX`) and uploads Watch/iPhone audio chunks over a
 /// mutually authenticated TLS-PSK + HMAC-SHA256 connection. Zero cloud servers.
 ///
 /// If no pairing code is configured, or Mac is offline, `offloadToMac` returns `false` immediately
 /// so iPhone falls back to local on-device offline transcription.
 @MainActor
 final class LanMacClient: ObservableObject {
-    static let bonjourType = "_aear._tcp"
+    static let bonjourType = "_earpiece._tcp"
 
     @Published private(set) var isPaired = false
     @Published private(set) var fingerprint: String?
@@ -23,7 +23,7 @@ final class LanMacClient: ObservableObject {
     var onMacBecameOnline: (() -> Void)?
     var onMacRecordingChanged: ((Bool) -> Void)?
 
-    private let queue = DispatchQueue(label: "com.four.aear.ios.lan-client", qos: .utility)
+    private let queue = DispatchQueue(label: "com.four.earpiece.ios.lan-client", qos: .utility)
     private var browser: NWBrowser?
     private var activeEndpoint: NWEndpoint?
     private var pairingCode: String?
@@ -148,7 +148,7 @@ final class LanMacClient: ObservableObject {
         var request = Data()
         let headers = [
             "POST /upload HTTP/1.1",
-            "Host: aear.local",
+            "Host: earpiece.local",
             "Content-Type: application/octet-stream",
             "Content-Length: \(fileData.count)",
             "X-Start-MS: \(startMSStr)",
@@ -175,7 +175,7 @@ final class LanMacClient: ObservableObject {
             setMacRecording(false)
             return
         }
-        let req = Data("GET /health HTTP/1.1\r\nHost: aear.local\r\nConnection: close\r\n\r\n".utf8)
+        let req = Data("GET /health HTTP/1.1\r\nHost: earpiece.local\r\nConnection: close\r\n\r\n".utf8)
         guard let response = await sendTLSHTTPResponse(req, to: endpoint, pairingCode: code) else {
             return
         }

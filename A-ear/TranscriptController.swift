@@ -85,24 +85,90 @@ final class SearchUIState: ObservableObject {
     @Published fileprivate(set) var isSearching = false
 }
 
+/// PCM buffers belong to the recorder and may be reused immediately after the callback.
+/// Serialize starts/stops with routing, without ever hopping to the UI with a buffer.
+private final class LiveAudioRouter: @unchecked Sendable {
+    let liveTranscriber = LiveTranscriber(track: .mixed)
+    let meLiveTranscriber = LiveTranscriber(track: .me)
+    let peerLiveTranscriber = LiveTranscriber(track: .peer)
+    var tracks: [LiveTranscriber] { [liveTranscriber, meLiveTranscriber, peerLiveTranscriber] }
+    private let lock = NSLock()
+    private var anchor: Int64?
+    private var dual: Bool?
+    private var receivesDualCallback = false
+
+    func start(_ time: Int64, newChunk: Bool = false) {
+        lock.withLock {
+            anchor = time
+            // Reset the recognizer clock at file boundaries. start() retains finalized
+            // lines until the offline transcript for the preceding chunk arrives.
+            if newChunk {
+                for track in tracks where track.isActive { track.start(anchorMS: time) }
+            }
+        }
+    }
+
+    func restartActiveTracks() {
+        lock.withLock {
+            let now = DayTime.nowMS()
+            for track in tracks where track.isActive { track.start(anchorMS: now) }
+        }
+    }
+
+    func stop() {
+        lock.withLock {
+            anchor = nil
+            dual = nil
+            for track in tracks where track.isActive { track.stop() }
+        }
+    }
+
+    func feed(_ mic: AVAudioPCMBuffer, system: AVAudioPCMBuffer?, active: Bool, legacy: Bool = false) {
+        lock.withLock {
+            // AudioRecorder also emits the legacy downmix after each dual callback.
+            if legacy && receivesDualCallback { return }
+            if !legacy { receivesDualCallback = true }
+            guard let anchor else { return }
+            if dual != active {
+                let start = dual == nil ? anchor : DayTime.nowMS()
+                for track in tracks where track.isActive { track.stop() }
+                dual = active
+                if active {
+                    meLiveTranscriber.start(anchorMS: start)
+                    peerLiveTranscriber.start(anchorMS: start)
+                } else {
+                    liveTranscriber.start(anchorMS: start)
+                }
+            }
+            if active {
+                meLiveTranscriber.feed(mic)
+                if let system { peerLiveTranscriber.feed(system) }
+            } else {
+                liveTranscriber.feed(mic)
+            }
+        }
+    }
+}
+
 /// High-frequency live caption state isolated from `TranscriptController` so streaming ASR
 /// words only redraw compact live caption views instead of the entire app window.
 @MainActor
 final class LiveTranscriptState: ObservableObject {
     @Published private(set) var finalized: [LiveUtterance] = []
-    @Published private(set) var volatile: LiveUtterance?
+    @Published private(set) var drafts: [LiveUtterance] = []
+    var volatile: LiveUtterance? { drafts.last }
 
     var utterances: [LiveUtterance] {
-        finalized + (volatile.map { [$0] } ?? [])
+        (finalized + drafts).sorted { $0.startMS < $1.startMS }
     }
 
     var isEmpty: Bool {
         finalized.isEmpty && volatile == nil
     }
 
-    func update(finalized: [LiveUtterance], volatile: LiveUtterance?) {
+    func update(finalized: [LiveUtterance], drafts: [LiveUtterance]) {
+        if self.drafts != drafts { self.drafts = drafts }
         if self.finalized != finalized { self.finalized = finalized }
-        if self.volatile != volatile { self.volatile = volatile }
     }
 }
 
@@ -113,7 +179,7 @@ final class TranscriptController: ObservableObject {
         /// The speech model has to be downloaded first.
         case missingModel
         case installing(progress: Double)
-        /// Speech recognition is switched off for A-ear; System Settings has to allow it.
+        /// Speech recognition is switched off for 耳返; System Settings has to allow it.
         case notAllowed
         /// Speech recognition does not work here; the text says why.
         case unavailable(String)
@@ -134,7 +200,28 @@ final class TranscriptController: ObservableObject {
         case failed(String)
     }
 
-    @Published private(set) var readiness: Readiness = .checking
+    enum SenseVoiceModelStatus: Equatable {
+        case notDownloaded
+        case downloading(progress: Double)
+        case ready(bytes: Int64)
+        case failed(String)
+    }
+
+    @Published private(set) var senseVoiceModelStatus: SenseVoiceModelStatus = .notDownloaded
+    @Published private(set) var asrBackend: LocalASRBackend = .autoSenseVoice
+    @Published private var appleReadiness: Readiness = .checking
+    private var hasSenseVoiceModel = false
+    private var modelRevision = 0
+    private var deletingModel = false
+    private var startedASR = false
+    private var checkingApple = false
+    var readiness: Readiness { asrBackend == .autoSenseVoice && hasSenseVoiceModel ? .ready : appleReadiness }
+
+    private var workspaceTerms: [String] = []
+    private var speakerNames: [String] = []
+    private var quickNotes: [String] = []
+    private var glossaryCorrector: GlossaryCorrector?
+
     @Published var day: String {
         didSet { if day != oldValue { reload() } }
     }
@@ -235,7 +322,14 @@ final class TranscriptController: ObservableObject {
     private let store: Store
     private let queue: TranscriptionQueue
     private let linker: SpeakerLinker
-    private let liveTranscriber: LiveTranscriber
+    let speechEngine: SpeechEngine
+    private let audioRouter = LiveAudioRouter()
+    private var trackLines: [LiveUtterance.SpeakerTrack: [LiveUtterance]] = [:]
+    var onLiveTurnUpdate: (@MainActor (_ finalized: [LiveUtterance], _ volatile: LiveUtterance?) -> Void)?
+    var onChunkTranscribedForTranslation: (@MainActor (_ chunkID: Int64) -> Void)?
+    var currentSettingsLLM: LLMSettings { llmSettings }
+    var currentStore: Store { store }
+    var databaseStore: Store { store }
     private let callActiveBox = CallActiveBox()
     private let autoSummaryAttempts = AutoSummaryAttemptTracker()
     private let log: @MainActor (EventKind, String) -> Void
@@ -256,7 +350,6 @@ final class TranscriptController: ObservableObject {
     private var liveCaptionDemandCount = 0
     private var isCallLiveActive = false
     private var isRecordingLive = false
-    private var currentChunkAnchorMS: Int64?
     private var liveStopGraceWork: DispatchWorkItem?
     private var following: AnyCancellable?
     private var lastAutoTrackedToday: String
@@ -272,22 +365,25 @@ final class TranscriptController: ObservableObject {
         self.log = log
         self.diarizationSettings = settings.diarization
         self.llmSettings = settings.llm
-        let queue = TranscriptionQueue(store: store, transcriber: SpeechEngine(locale: locale))
+        speechEngine = SpeechEngine(locale: locale)
+        let queue = TranscriptionQueue(store: store, transcriber: speechEngine)
         self.queue = queue
         self.linker = SpeakerLinker(store: store, settings: settings.diarization.sensitivity.matcherSettings)
-        self.liveTranscriber = LiveTranscriber(locale: locale)
         let initialDay = DayTime.dayKey(for: Date())
         self.day = initialDay
         self.lastAutoTrackedToday = initialDay
+        setASRBackend(settings.asrBackend)
+        refreshSenseVoiceModelStatus()
         reload()
         loadSpeakers()
         refreshVoiceprintModelStatus()
         refreshLLMReadiness()
-        liveTranscriber.onUpdate = { [weak self] finalized, volatile in
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                self.live.update(finalized: finalized, volatile: volatile)
-                self.scheduleLiveSnapshot()
+        setPeerLanguageMode(settings.peerLanguageMode)
+        for source in audioRouter.tracks {
+            source.onUpdate = { [weak self, track = source.track] finalized, volatile in
+                DispatchQueue.main.async { [weak self] in
+                    self?.receive(track: track, finalized: finalized, volatile: volatile)
+                }
             }
         }
         following = player.$nowPlaying.sink { [weak self] sentence in
@@ -334,16 +430,30 @@ final class TranscriptController: ObservableObject {
             }
         }
         backfillVoiceprints()
+        startedASR = true
+        refreshSenseVoiceModelStatus()
+    }
+
+    private func activateRecognition() {
+        guard startedASR else { return }
+        if readiness == .ready {
+            refreshPending()
+            kick()
+            return
+        }
+        guard !checkingApple, appleReadiness == .checking else { return }
+        checkingApple = true
         Task {
+            defer { checkingApple = false }
             switch await SpeechEngine.authorization(request: true) {
             case "authorized":
                 await checkModel()
             case "restricted":
-                readiness = .unavailable("这台 Mac 不允许使用语音识别（系统设了限制）")
+                appleReadiness = .unavailable("这台 Mac 不允许使用语音识别（系统设了限制）")
             case "denied", "notDetermined":
-                readiness = .notAllowed
+                appleReadiness = .notAllowed
             default:
-                readiness = .unavailable("还没有允许 A-ear 使用语音识别")
+                appleReadiness = .unavailable("还没有允许 耳返 使用语音识别")
             }
         }
     }
@@ -351,42 +461,53 @@ final class TranscriptController: ObservableObject {
     func checkModel() async {
         let status = await SpeechEngine.status(for: locale)
         if status.speechTranscriber.installed || status.dictationTranscriber.installed {
-            readiness = .ready
+            appleReadiness = .ready
             refreshPending()
             kick()
         } else if (status.speechTranscriber.supported && status.speechTranscriber.needsDownload)
                || (status.dictationTranscriber.supported && status.dictationTranscriber.needsDownload) {
-            readiness = .missingModel
+            appleReadiness = .missingModel
         } else if status.sfSpeechRecognizer.installed {
-            readiness = .ready
+            appleReadiness = .ready
             refreshPending()
             kick()
         } else if status.speechTranscriber.supported || status.dictationTranscriber.supported || status.sfSpeechRecognizer.supported {
-            readiness = .missingModel
+            appleReadiness = .missingModel
         } else {
-            readiness = .unavailable("这台 Mac 的语音识别不支持中文（zh-CN）")
+            appleReadiness = .unavailable("这台 Mac 的语音识别不支持中文（zh-CN）")
         }
     }
 
     func installModel() {
         Task {
-            readiness = .installing(progress: 0)
+            appleReadiness = .installing(progress: 0)
             do {
                 try await SpeechEngine.installAssets(for: locale) { fraction in
                     Task { @MainActor in
-                        if case .installing = self.readiness { self.readiness = .installing(progress: fraction) }
+                        if case .installing = self.appleReadiness { self.appleReadiness = .installing(progress: fraction) }
                     }
                 }
                 log(.languagePack, "中文语音模型已下载")
                 await checkModel()
             } catch {
                 log(.languagePack, "语音模型下载失败：\(error.localizedDescription)")
-                readiness = .missingModel
+                appleReadiness = .missingModel
             }
         }
     }
 
+    private func setASRBackend(_ backend: LocalASRBackend) {
+        asrBackend = backend
+        speechEngine.setASRBackend(backend)
+        for track in audioRouter.tracks { track.updateASRBackend(backend) }
+    }
+
     func applySettings(_ settings: AppSettings) {
+        if settings.asrBackend != asrBackend {
+            setASRBackend(settings.asrBackend)
+            activateRecognition()
+        }
+        setPeerLanguageMode(settings.peerLanguageMode)
         let oldDiarization = diarizationSettings
         let oldLLM = llmSettings
         diarizationSettings = settings.diarization
@@ -502,6 +623,10 @@ final class TranscriptController: ObservableObject {
             let dayChunks = (try? store.chunks(onDay: targetDay)) ?? []
             let chunkDevices = Dictionary(uniqueKeysWithValues: dayChunks.map { ($0.id, $0.deviceName) })
             let dayNotes = (try? store.notes(onDay: targetDay)) ?? []
+            // Browsing history must not change the vocabulary of today's recording.
+            let today = DayTime.dayKey(for: Date())
+            let currentNotes = targetDay == today ? dayNotes : (try? store.notes(onDay: today)) ?? []
+            let noteTexts = currentNotes.map(\.text)
             let cachedSummaries = (try? store.conversationSummaries(onDay: targetDay)) ?? []
             let summariesMap = Dictionary(uniqueKeysWithValues: cachedSummaries.map { ($0.conversationStartMS, $0) })
             let calendarAuthorized = calendar.isAuthorized
@@ -535,6 +660,7 @@ final class TranscriptController: ObservableObject {
                 self.dayCallChunkIDs = callChunkIDs
                 if self.chunkDevices != chunkDevices { self.chunkDevices = chunkDevices }
                 if self.dayNotes != dayNotes { self.dayNotes = dayNotes }
+                self.updateQuickNotes(noteTexts)
                 if self.daySummariesMap != summariesMap { self.daySummariesMap = summariesMap }
                 if self.calendarAuthorized != calendarAuthorized { self.calendarAuthorized = calendarAuthorized }
                 if self.dayMeetings != dayMeetings { self.dayMeetings = dayMeetings }
@@ -1217,6 +1343,74 @@ final class TranscriptController: ObservableObject {
         return "[\(time)] \(segment.displayText)"
     }
 
+    func setPeerLanguageMode(_ mode: PeerLanguageMode) {
+        let locale = Locale(identifier: mode.preferredASRIdentifier)
+        audioRouter.peerLiveTranscriber.updateLocale(locale)
+        speechEngine.setPeerLocale(mode == .english ? locale : nil)
+    }
+
+    private func receive(track: LiveUtterance.SpeakerTrack, finalized: [LiveUtterance], volatile: LiveUtterance?) {
+        guard isRecordingLive else { return }
+        let translations = Dictionary(uniqueKeysWithValues: (trackLines[track] ?? []).compactMap { line in
+            line.translatedText.map { (line.id, $0) }
+        })
+        trackLines[track] = (finalized + (volatile.map { [$0] } ?? [])).map { line in
+            var result = line
+            result.translatedText = translations[line.id] ?? line.translatedText
+            return result
+        }
+        publishLines()
+        onLiveTurnUpdate?(live.finalized, live.volatile)
+        scheduleLiveSnapshot()
+    }
+
+    private func publishLines() {
+        let lines = trackLines.values.joined().sorted {
+            ($0.startMS, $0.track.rawValue) < ($1.startMS, $1.track.rawValue)
+        }
+        live.update(finalized: lines.filter(\.isFinal), drafts: lines.filter { !$0.isFinal })
+    }
+
+    func updateLiveTranslation(utteranceID: UUID, translatedText: String) {
+        for track in Array(trackLines.keys) {
+            guard let index = trackLines[track]?.firstIndex(where: { $0.id == utteranceID }) else { continue }
+            trackLines[track]?[index].translatedText = translatedText.isEmpty ? nil : translatedText
+            publishLines()
+            return
+        }
+    }
+
+    private var translationExports: [String: Task<Void, Never>] = [:]
+
+    func persistSegmentTranslation(segmentID: Int64, translatedText: String) {
+        let segmentDay = recentSegments.first { $0.id == segmentID }?.day ?? day
+        persistSegmentTranslation(segmentID: segmentID, translatedText: translatedText, day: segmentDay)
+    }
+
+    func persistSegmentTranslation(segmentID: Int64, translatedText: String, day dayKey: String) {
+        do {
+            try store.updateSegmentTranslation(segmentID: segmentID, translatedText: translatedText)
+            // The last translation can arrive after the queue's final export. A
+            // different day's translations must not cancel this day's pending write.
+            translationExports[dayKey]?.cancel()
+            translationExports[dayKey] = Task { [weak self] in
+                do { try await Task.sleep(for: .milliseconds(500)) } catch { return }
+                guard let self, !Task.isCancelled else { return }
+                self.translationExports[dayKey] = nil
+                self.syncDayTranscriptFile(dayKey)
+            }
+            guard recentSegments.contains(where: { $0.id == segmentID }) ||
+                conversationItems.contains(where: { $0.conversation.segments.contains { $0.id == segmentID } }) else { return }
+            scheduleReload()
+        } catch {
+            log(.error, "译文保存失败：\(error.localizedDescription)")
+        }
+    }
+
+    nonisolated func feedDualLivePCM(mic: AVAudioPCMBuffer, system: AVAudioPCMBuffer?, systemActive: Bool) {
+        audioRouter.feed(mic, system: system, active: systemActive)
+    }
+
     private var shouldRunLiveTranscriber: Bool {
         isRecordingLive && liveCaptionDemandCount > 0
     }
@@ -1241,15 +1435,13 @@ final class TranscriptController: ObservableObject {
         if shouldRunLiveTranscriber {
             liveStopGraceWork?.cancel()
             liveStopGraceWork = nil
-            if !liveTranscriber.isActive {
-                liveTranscriber.start(anchorMS: currentChunkAnchorMS ?? DayTime.nowMS())
-            }
-        } else if liveTranscriber.isActive && liveStopGraceWork == nil {
+            audioRouter.start(DayTime.nowMS())
+        } else if liveStopGraceWork == nil {
             let work = DispatchWorkItem { [weak self] in
                 guard let self else { return }
                 self.liveStopGraceWork = nil
                 if !self.shouldRunLiveTranscriber {
-                    self.liveTranscriber.stop()
+                    self.audioRouter.stop()
                 }
             }
             liveStopGraceWork = work
@@ -1262,29 +1454,30 @@ final class TranscriptController: ObservableObject {
         Task { @MainActor [weak self] in
             guard let self else { return }
             self.isRecordingLive = true
-            self.currentChunkAnchorMS = anchorMS
             self.liveStopGraceWork?.cancel()
             self.liveStopGraceWork = nil
             if self.shouldRunLiveTranscriber {
-                self.liveTranscriber.start(anchorMS: anchorMS)
-            } else if self.liveTranscriber.isActive {
-                self.liveTranscriber.stop()
+                self.audioRouter.start(anchorMS, newChunk: true)
+            } else {
+                self.audioRouter.stop()
             }
         }
     }
 
     /// Feeds converted 16 kHz mono Float32 PCM straight to the live transcriber (off MainActor).
     nonisolated func feedLivePCM(_ buffer: AVAudioPCMBuffer) {
-        liveTranscriber.feed(buffer)
+        audioRouter.feed(buffer, system: nil, active: false, legacy: true)
     }
 
     /// Stops live transcription when recording pauses or stops.
     func stopLiveSession() {
         isRecordingLive = false
-        currentChunkAnchorMS = nil
         liveStopGraceWork?.cancel()
         liveStopGraceWork = nil
-        liveTranscriber.stop()
+        audioRouter.stop()
+        trackLines.removeAll()
+        publishLines()
+        onLiveTurnUpdate?([], nil)
         liveSnapshotWork?.cancel()
         liveSnapshotWork = nil
         DispatchQueue.global(qos: .utility).async {
@@ -1816,10 +2009,118 @@ final class TranscriptController: ObservableObject {
         return (createdRecords, errors)
     }
 
+    // MARK: - Local recognition
+
+    func updateWorkspaceGlossaryTerms(_ terms: [String]) {
+        guard terms != workspaceTerms else { return }
+        workspaceTerms = terms
+        rebuildGlossary()
+    }
+
+    private func updateQuickNotes(_ texts: [String]) {
+        guard texts != quickNotes else { return }
+        quickNotes = texts
+        rebuildGlossary()
+    }
+
+    private func rebuildGlossary() {
+        updateGlossaryCorrector(GlossaryCorrector(
+            terms: workspaceTerms, speakerNames: speakerNames, quickNotes: quickNotes
+        ))
+    }
+
+    func updateGlossaryCorrector(_ corrector: GlossaryCorrector) {
+        guard glossaryCorrector != corrector else { return }
+        glossaryCorrector = corrector
+        speechEngine.setGlossaryCorrector(corrector)
+        for track in audioRouter.tracks { track.updateGlossaryCorrector(corrector) }
+    }
+
+    func refreshSenseVoiceModelStatus() {
+        guard !deletingModel else { return }
+        if case .downloading = senseVoiceModelStatus { return }
+        modelRevision += 1
+        let revision = modelRevision
+        Task.detached(priority: .utility) { [weak self] in
+            let bytes = SenseVoiceService.modelIsDownloaded ? SenseVoiceService.modelDiskBytes : nil
+            await MainActor.run { [weak self] in
+                guard let self, revision == self.modelRevision else { return }
+                if bytes == nil, case .failed = self.senseVoiceModelStatus { return }
+                self.setModelAvailability(bytes: bytes)
+            }
+        }
+    }
+
+    private func setModelAvailability(bytes: Int64?) {
+        let changed = hasSenseVoiceModel != (bytes != nil)
+        hasSenseVoiceModel = bytes != nil
+        senseVoiceModelStatus = bytes.map { .ready(bytes: $0) } ?? .notDownloaded
+        if changed && asrBackend == .autoSenseVoice { audioRouter.restartActiveTracks() }
+        activateRecognition()
+    }
+
+    func downloadSenseVoiceModel() {
+        guard !deletingModel else { return }
+        switch senseVoiceModelStatus {
+        case .downloading, .ready: return
+        case .failed, .notDownloaded: break
+        }
+        modelRevision += 1
+        let revision = modelRevision
+        senseVoiceModelStatus = .downloading(progress: 0)
+        Task {
+            do {
+                try await SenseVoiceService.shared.prepare { [weak self] progress in
+                    Task { @MainActor [weak self] in
+                        self?.updateDownloadProgress(progress, revision: revision)
+                    }
+                }
+                let bytes = await Task.detached(priority: .utility) {
+                    SenseVoiceService.modelDiskBytes
+                }.value
+                setModelAvailability(bytes: bytes)
+                log(.languagePack, "SenseVoice Small 已就绪")
+            } catch {
+                senseVoiceModelStatus = .failed(error.localizedDescription)
+                log(.languagePack, "SenseVoice 下载失败：\(error.localizedDescription)")
+                activateRecognition()
+            }
+        }
+    }
+
+    private func updateDownloadProgress(_ progress: Double, revision: Int) {
+        guard revision == modelRevision, case .downloading(let previous) = senseVoiceModelStatus,
+              progress.isFinite, progress > previous else { return }
+        senseVoiceModelStatus = .downloading(progress: min(progress, 1))
+    }
+
+    func deleteSenseVoiceModel() {
+        guard !deletingModel else { return }
+        if case .downloading = senseVoiceModelStatus { return }
+        deletingModel = true
+        modelRevision += 1
+        Task {
+            defer { deletingModel = false }
+            do {
+                try await SenseVoiceService.shared.unloadAndDeleteModel()
+                setModelAvailability(bytes: nil)
+                log(.languagePack, "已清理 SenseVoice Small 模型缓存")
+            } catch {
+                senseVoiceModelStatus = .failed("清理失败：\(error.localizedDescription)")
+                activateRecognition()
+            }
+        }
+    }
+
     // MARK: - Speakers, Local Voiceprint Model & Online Diarization
 
     func loadSpeakers() {
         speakers = (try? store.speakers()) ?? []
+        let names = speakers.filter { !$0.isAnonymous }.map(\.name)
+        if names != speakerNames || glossaryCorrector == nil {
+            speakerNames = names
+            rebuildGlossary()
+        }
         speakerSampleCounts = (try? store.speakerSampleCounts(model: VoiceprintService.modelName)) ?? [:]
     }
 
@@ -2188,7 +2489,7 @@ final class TranscriptController: ObservableObject {
         case .finished(let chunkID, let state, let sentences):
             let store = store
             let linker = linker
-            let live = liveTranscriber
+            let tracks = audioRouter.tracks
             let settings = diarizationSettings
             let llm = llmSettings
             let meetingsSnapshot = day == DayTime.dayKey(for: Date()) ? dayMeetings : []
@@ -2198,7 +2499,7 @@ final class TranscriptController: ObservableObject {
                 var createdSummaries: [ConversationSummaryRecord] = []
                 var summaryErrors: [String] = []
                 if let chunk = try? store.chunk(id: chunkID) {
-                    live.discardFinalized(before: chunk.endMS)
+                    for track in tracks { track.discardFinalized(before: chunk.endMS) }
                     if state == .done, sentences > 0 {
                         switch settings.provider {
                         case .off:
@@ -2216,6 +2517,7 @@ final class TranscriptController: ObservableObject {
                             }
                             _ = try? store.reconcileOverlappingSegments(onDay: chunk.day)
                         }
+                        await self?.onChunkTranscribedForTranslation?(chunkID)
                         let chunkMeetings = meetingsSnapshot.isEmpty ? CalendarContext().meetings(onDay: chunk.day) : meetingsSnapshot
                         let outcome = await Self.runAutoLLMEnhancements(
                             chunk: chunk,
@@ -2229,7 +2531,7 @@ final class TranscriptController: ObservableObject {
                         summaryErrors = outcome.errors
                     }
                     _ = try? DayExporter.syncDay(chunk.day, from: store, speakerDiarization: settings.provider)
-                    await MainActor.run { [weak self] in
+                    await MainActor.run { [weak self, summaryErrors, createdSummaries] in
                         self?.rollToTodayIfNeeded()
                         self?.loadSpeakers()
                         self?.scheduleReload()
@@ -2344,3 +2646,132 @@ private final class AutoSummaryAttemptTracker: @unchecked Sendable {
         entries.removeAll()
     }
 }
+
+#if EARPIECE_HUD_TESTS
+// Run in an isolated test executable, without launching the app or starting audio capture.
+extension TranscriptController {
+    static func testSenseVoiceIntegration() throws {
+        let original = StorageLayout.applicationSupportDirectory
+        let root = URL(fileURLWithPath: "/tmp/earpiece-sv-ui/\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        StorageLayout.useRoot(root)
+        defer { StorageLayout.useRoot(original) }
+        let store = try Store(url: StorageLayout.databaseURL)
+        let speaker = SpeakerRecord(id: "sv-test", name: "王晔", updatedMS: 1)
+        try store.upsertSpeaker(speaker)
+        var settings = AppSettings()
+        settings.asrBackend = .appleSystem
+        let controller = TranscriptController(store: store, settings: settings) { _, _ in }
+        controller.updateWorkspaceGlossaryTerms(["VexDB"])
+        controller.updateQuickNotes(["CoreML"])
+        precondition(controller.glossaryCorrector == GlossaryCorrector(
+            terms: ["VexDB"], speakerNames: ["王晔"], quickNotes: ["CoreML"]
+        ))
+        controller.updateWorkspaceGlossaryTerms([])
+        precondition(controller.glossaryCorrector?.correct("vexdb coreml") == "vexdb CoreML")
+        try store.renameSpeaker(id: speaker.id, name: "磐维")
+        controller.loadSpeakers()
+        controller.updateQuickNotes([])
+        precondition(controller.glossaryCorrector == GlossaryCorrector(speakerNames: ["磐维"]))
+
+        controller.appleReadiness = .notAllowed
+        controller.senseVoiceModelStatus = .downloading(progress: 0)
+        let revision = controller.modelRevision
+        controller.updateDownloadProgress(0.5, revision: revision)
+        controller.updateDownloadProgress(0.2, revision: revision)
+        controller.updateDownloadProgress(1, revision: revision - 1)
+        precondition(controller.senseVoiceModelStatus == .downloading(progress: 0.5))
+        controller.setModelAvailability(bytes: 123)
+        controller.updateDownloadProgress(1, revision: revision)
+        precondition(controller.senseVoiceModelStatus == .ready(bytes: 123))
+        precondition(controller.readiness == .notAllowed)
+        settings.asrBackend = .autoSenseVoice
+        controller.applySettings(settings)
+        precondition(controller.readiness == .ready)
+        controller.setModelAvailability(bytes: nil)
+        precondition(controller.readiness == .notAllowed)
+        precondition(controller.audioRouter.tracks.allSatisfy { !$0.isActive })
+    }
+
+    static func testCopilotIntegration() async throws {
+        try testSenseVoiceIntegration()
+        let root = URL(fileURLWithPath: "/tmp/earpiece-w1-hud/\(UUID().uuidString)", isDirectory: true)
+        StorageLayout.useRoot(root)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let store = try Store(url: StorageLayout.databaseURL)
+        var settings = AppSettings()
+        settings.llm.enabled = false
+        settings.llm.baseURL = "http://localhost:11434/v1"
+        let controller = TranscriptController(store: store, settings: settings) { _, _ in }
+        controller.setPeerLanguageMode(.english)
+        precondition(controller.speechEngine.peerLocale == Locale(identifier: "en-US"))
+        precondition(controller.audioRouter.peerLiveTranscriber.locale == Locale(identifier: "en-US"))
+        controller.setPeerLanguageMode(.bilingualAuto)
+        precondition(controller.speechEngine.peerLocale == nil)
+        precondition(!controller.audioRouter.peerLiveTranscriber.isActive)
+
+        controller.isRecordingLive = true
+        let peer = LiveUtterance(startMS: 10, text: "Which version?", isFinal: true, track: .peer)
+        let me = LiveUtterance(startMS: 20, text: "第二版", isFinal: true, track: .me)
+        var callback: [LiveUtterance] = []
+        controller.onLiveTurnUpdate = { final, _ in callback = final }
+        controller.receive(track: .me, finalized: [me], volatile: nil)
+        controller.receive(track: .peer, finalized: [peer], volatile: nil)
+        precondition(callback == [peer, me])
+        controller.updateLiveTranslation(utteranceID: peer.id, translatedText: "哪个版本？")
+        let draft = LiveUtterance(startMS: 21, text: "OK", isFinal: false, track: .peer)
+        controller.receive(track: .peer, finalized: [peer], volatile: draft)
+        controller.receive(track: .me, finalized: [me], volatile: LiveUtterance(
+            startMS: 19, text: "嗯", isFinal: false, track: .me))
+        precondition(controller.liveUtterances.map(\.startMS) == [10, 19, 20, 21])
+        precondition(controller.live.volatile == draft)
+        let mapped = controller.live.finalized.map { CopilotCoordinator.turn($0) }
+        precondition(mapped.map(\.role) == [.peer, .me])
+        precondition(mapped.first?.translatedText == "哪个版本？")
+        precondition(mapped.first?.id == peer.id.uuidString)
+        controller.liveSnapshotWork?.cancel()
+
+        let day = "2026-01-01"
+        var chunk = ChunkRecord(startMS: 10, durationMS: 1000, day: day,
+                                filePath: root.appendingPathComponent("test.caf").path, byteCount: 0, deviceName: "Test")
+        try store.insertChunk(&chunk)
+        try store.saveDraftSegments([SegmentRecord(chunkID: chunk.id, startMS: 10, endMS: 20,
+                                                   day: day, text: peer.text, speakerLabel: "对方")], forChunkID: chunk.id)
+        let segment = try store.segments(chunkID: chunk.id)[0]
+        controller.persistSegmentTranslation(segmentID: segment.id, translatedText: "初稿", day: day)
+        let firstExport = controller.translationExports[day]
+        controller.persistSegmentTranslation(segmentID: segment.id, translatedText: "哪个版本？", day: day)
+        precondition(firstExport?.isCancelled == true)
+        await controller.translationExports[day]?.value
+        let directory = StorageLayout.dayDirectory(root: StorageLayout.transcriptsDirectory, day: day)
+        for name in [DayExporter.transcriptMarkdownName, DayExporter.transcriptJSONName] {
+            let file = directory.appendingPathComponent(name)
+            for _ in 0..<100 where !FileManager.default.fileExists(atPath: file.path) {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            let exported = try String(contentsOf: file, encoding: .utf8)
+            precondition(exported.contains("哪个版本？") && !exported.contains("初稿"))
+        }
+        let saved = try store.segments(chunkID: chunk.id)[0]
+        precondition(saved.text == peer.text && saved.translatedText == "哪个版本？")
+
+        let recorder = RecorderController(store: store, settingsStore: SettingsStore(store: store))
+        let coordinator = CopilotCoordinator(recorder: recorder, transcript: controller)
+        recorder.onSettingsChanged = { [weak coordinator] in coordinator?.applySettings($0) }
+        let profile = CopilotWorkspaceProfile(name: "Test")
+        coordinator.saveWorkspaceProfile(profile)
+        coordinator.pinConversationToActiveProfile(day: day, conversationStartMS: 10, title: "Test")
+        coordinator.pinConversationToActiveProfile(day: day, conversationStartMS: 10, title: "Test")
+        let profiles = try store.copilotWorkspaceProfiles()
+        precondition(profiles.count == 1 && profiles[0].pinnedMeetingKeys == ["2026-01-01#10"])
+        coordinator.deleteWorkspaceProfile(id: profile.id)
+        precondition(coordinator.activeProfileID == nil && coordinator.workspaceProfiles.isEmpty)
+
+        let panel = StealthCopilotPanel.makeStealthPanel(contentRect: NSRect(x: 0, y: 0, width: 420, height: 700))
+        precondition(panel.sharingType == .none && panel.canBecomeKey && !panel.canBecomeMain)
+        precondition(!panel.styleMask.contains(.titled) && panel.styleMask.contains(.nonactivatingPanel))
+        precondition(!panel.isVisible && panel.level == .floating)
+        try await coordinator.testOfflinePipeline(root: root, draft: draft, chunkID: chunk.id)
+    }
+}
+#endif

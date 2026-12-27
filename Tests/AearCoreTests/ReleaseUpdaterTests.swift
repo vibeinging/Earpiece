@@ -25,23 +25,24 @@ final class ReleaseUpdaterTests: XCTestCase {
     }
 
     func testParseLatestReleaseReturnsUpdateAvailableWithSHA256() throws {
+        XCTAssertEqual(ReleaseUpdateChecker.defaultRepository, "vibeinging/Earpiece")
         let json = """
         {
           "tag_name": "v0.2.0",
-          "name": "A-ear v0.2.0",
+          "name": "Earpiece v0.2.0",
           "body": "- 新增桌面悬浮待办\\n- 修复声纹路径",
-          "html_url": "https://github.com/vibeinging/A-ear/releases/tag/v0.2.0",
+          "html_url": "https://github.com/vibeinging/Earpiece/releases/tag/v0.2.0",
           "draft": false,
           "published_at": "2026-12-08T10:00:00Z",
           "assets": [
             {
-              "name": "A-ear-0.2.0.dmg",
-              "browser_download_url": "https://github.com/vibeinging/A-ear/releases/download/v0.2.0/A-ear-0.2.0.dmg",
+              "name": "Earpiece-0.2.0.dmg",
+              "browser_download_url": "https://github.com/vibeinging/Earpiece/releases/download/v0.2.0/Earpiece-0.2.0.dmg",
               "size": 11534336
             },
             {
-              "name": "A-ear-0.2.0.dmg.sha256",
-              "browser_download_url": "https://objects.githubusercontent.com/github-production-release-asset/A-ear-0.2.0.dmg.sha256",
+              "name": "Earpiece-0.2.0.dmg.sha256",
+              "browser_download_url": "https://objects.githubusercontent.com/github-production-release-asset/Earpiece-0.2.0.dmg.sha256",
               "size": 84
             }
           ]
@@ -54,7 +55,7 @@ final class ReleaseUpdaterTests: XCTestCase {
         }
         XCTAssertEqual(info.tagName, "v0.2.0")
         XCTAssertEqual(info.version, SemanticVersion(major: 0, minor: 2, patch: 0))
-        XCTAssertEqual(info.dmgAssetName, "A-ear-0.2.0.dmg")
+        XCTAssertEqual(info.dmgAssetName, "Earpiece-0.2.0.dmg")
         XCTAssertEqual(info.dmgByteCount, 11_534_336)
         XCTAssertNotNil(info.sha256DownloadURL)
         XCTAssertTrue(info.notes.contains("新增桌面悬浮待办"))
@@ -64,14 +65,14 @@ final class ReleaseUpdaterTests: XCTestCase {
         let json = """
         {
           "tag_name": "v0.1.0",
-          "name": "A-ear v0.1.0",
+          "name": "Earpiece v0.1.0",
           "body": "Initial release",
-          "html_url": "https://github.com/vibeinging/A-ear/releases/tag/v0.1.0",
+          "html_url": "https://github.com/vibeinging/Earpiece/releases/tag/v0.1.0",
           "draft": false,
           "assets": [
             {
-              "name": "A-ear-0.1.0.dmg",
-              "browser_download_url": "https://github.com/vibeinging/A-ear/releases/download/v0.1.0/A-ear-0.1.0.dmg",
+              "name": "Earpiece-0.1.0.dmg",
+              "browser_download_url": "https://github.com/vibeinging/Earpiece/releases/download/v0.1.0/Earpiece-0.1.0.dmg",
               "size": 11000000
             }
           ]
@@ -100,7 +101,7 @@ final class ReleaseUpdaterTests: XCTestCase {
         let draftJSON = """
         {
           "tag_name": "v0.2.0",
-          "html_url": "https://github.com/vibeinging/A-ear/releases/tag/v0.2.0",
+          "html_url": "https://github.com/vibeinging/Earpiece/releases/tag/v0.2.0",
           "draft": true,
           "assets": []
         }
@@ -110,12 +111,12 @@ final class ReleaseUpdaterTests: XCTestCase {
         let noDmgJSON = """
         {
           "tag_name": "v0.2.0",
-          "html_url": "https://github.com/vibeinging/A-ear/releases/tag/v0.2.0",
+          "html_url": "https://github.com/vibeinging/Earpiece/releases/tag/v0.2.0",
           "draft": false,
           "assets": [
             {
               "name": "notes.txt",
-              "browser_download_url": "https://github.com/vibeinging/A-ear/releases/download/v0.2.0/notes.txt",
+              "browser_download_url": "https://github.com/vibeinging/Earpiece/releases/download/v0.2.0/notes.txt",
               "size": 12
             }
           ]
@@ -128,12 +129,12 @@ final class ReleaseUpdaterTests: XCTestCase {
         let untrustedJSON = """
         {
           "tag_name": "v0.2.0",
-          "html_url": "https://github.com/vibeinging/A-ear/releases/tag/v0.2.0",
+          "html_url": "https://github.com/vibeinging/Earpiece/releases/tag/v0.2.0",
           "draft": false,
           "assets": [
             {
-              "name": "A-ear-0.2.0.dmg",
-              "browser_download_url": "https://evil.example.com/A-ear-0.2.0.dmg",
+              "name": "Earpiece-0.2.0.dmg",
+              "browser_download_url": "https://evil.example.com/Earpiece-0.2.0.dmg",
               "size": 100
             }
           ]
@@ -149,18 +150,18 @@ final class ReleaseUpdaterTests: XCTestCase {
         try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: tempDir) }
 
-        let fileURL = tempDir.appendingPathComponent("A-ear-0.2.0.dmg")
-        let payload = Data("hello a-ear release archive".utf8)
+        let fileURL = tempDir.appendingPathComponent("Earpiece-0.2.0.dmg")
+        let payload = Data("hello earpiece release archive".utf8)
         try payload.write(to: fileURL)
 
         let expectedHex = SHA256.hash(data: payload).map { String(format: "%02x", $0) }.joined()
-        let shasumLine = "\(expectedHex)  A-ear-0.2.0.dmg\n"
+        let shasumLine = "\(expectedHex)  Earpiece-0.2.0.dmg\n"
 
         XCTAssertTrue(try ReleaseUpdateChecker.verifySHA256(fileURL: fileURL, expectedText: shasumLine))
         XCTAssertTrue(try ReleaseUpdateChecker.verifySHA256(fileURL: fileURL, expectedText: expectedHex.uppercased()))
 
         let wrongHex = String(repeating: "0", count: 64)
-        XCTAssertFalse(try ReleaseUpdateChecker.verifySHA256(fileURL: fileURL, expectedText: "\(wrongHex)  A-ear-0.2.0.dmg"))
+        XCTAssertFalse(try ReleaseUpdateChecker.verifySHA256(fileURL: fileURL, expectedText: "\(wrongHex)  Earpiece-0.2.0.dmg"))
     }
 
     func testParseLatestReleaseSelectsDMGByArchitecture() throws {
@@ -168,28 +169,28 @@ final class ReleaseUpdaterTests: XCTestCase {
         let json = """
         {
           "tag_name": "v0.1.3",
-          "name": "A-ear v0.1.3",
-          "html_url": "https://github.com/vibeinging/A-ear/releases/tag/v0.1.3",
+          "name": "Earpiece v0.1.3",
+          "html_url": "https://github.com/vibeinging/Earpiece/releases/tag/v0.1.3",
           "draft": false,
           "assets": [
             {
-              "name": "A-ear-0.1.3-intel-x86_64.dmg",
-              "browser_download_url": "https://github.com/vibeinging/A-ear/releases/download/v0.1.3/A-ear-0.1.3-intel-x86_64.dmg",
+              "name": "Earpiece-0.1.3-intel-x86_64.dmg",
+              "browser_download_url": "https://github.com/vibeinging/Earpiece/releases/download/v0.1.3/Earpiece-0.1.3-intel-x86_64.dmg",
               "size": 8000000
             },
             {
-              "name": "A-ear-0.1.3-intel-x86_64.dmg.sha256",
-              "browser_download_url": "https://github.com/vibeinging/A-ear/releases/download/v0.1.3/A-ear-0.1.3-intel-x86_64.dmg.sha256",
+              "name": "Earpiece-0.1.3-intel-x86_64.dmg.sha256",
+              "browser_download_url": "https://github.com/vibeinging/Earpiece/releases/download/v0.1.3/Earpiece-0.1.3-intel-x86_64.dmg.sha256",
               "size": 95
             },
             {
-              "name": "A-ear-0.1.3.dmg",
-              "browser_download_url": "https://github.com/vibeinging/A-ear/releases/download/v0.1.3/A-ear-0.1.3.dmg",
+              "name": "Earpiece-0.1.3.dmg",
+              "browser_download_url": "https://github.com/vibeinging/Earpiece/releases/download/v0.1.3/Earpiece-0.1.3.dmg",
               "size": 12000000
             },
             {
-              "name": "A-ear-0.1.3.dmg.sha256",
-              "browser_download_url": "https://github.com/vibeinging/A-ear/releases/download/v0.1.3/A-ear-0.1.3.dmg.sha256",
+              "name": "Earpiece-0.1.3.dmg.sha256",
+              "browser_download_url": "https://github.com/vibeinging/Earpiece/releases/download/v0.1.3/Earpiece-0.1.3.dmg.sha256",
               "size": 82
             }
           ]
@@ -201,14 +202,14 @@ final class ReleaseUpdaterTests: XCTestCase {
         guard case .updateAvailable(let armInfo) = armResult else {
             return XCTFail("Expected updateAvailable for arm64")
         }
-        XCTAssertEqual(armInfo.dmgAssetName, "A-ear-0.1.3.dmg")
-        XCTAssertEqual(armInfo.sha256DownloadURL?.lastPathComponent, "A-ear-0.1.3.dmg.sha256")
+        XCTAssertEqual(armInfo.dmgAssetName, "Earpiece-0.1.3.dmg")
+        XCTAssertEqual(armInfo.sha256DownloadURL?.lastPathComponent, "Earpiece-0.1.3.dmg.sha256")
 
         let intelResult = try ReleaseUpdateChecker.parseLatestRelease(from: data, currentVersion: "0.1.2", preferredArchitecture: "x86_64")
         guard case .updateAvailable(let intelInfo) = intelResult else {
             return XCTFail("Expected updateAvailable for x86_64")
         }
-        XCTAssertEqual(intelInfo.dmgAssetName, "A-ear-0.1.3-intel-x86_64.dmg")
-        XCTAssertEqual(intelInfo.sha256DownloadURL?.lastPathComponent, "A-ear-0.1.3-intel-x86_64.dmg.sha256")
+        XCTAssertEqual(intelInfo.dmgAssetName, "Earpiece-0.1.3-intel-x86_64.dmg")
+        XCTAssertEqual(intelInfo.sha256DownloadURL?.lastPathComponent, "Earpiece-0.1.3-intel-x86_64.dmg.sha256")
     }
 }

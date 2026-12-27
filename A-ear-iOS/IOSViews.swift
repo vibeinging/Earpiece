@@ -2,7 +2,7 @@ import AearCore
 import SwiftUI
 import UIKit
 
-/// Visual tokens matching Mac A-ear (Cerulean interaction + Coral-Amber recording + pastel speaker pills).
+/// Visual tokens matching Mac 耳返 (Cerulean interaction + Coral-Amber recording + pastel speaker pills).
 private enum IOSTheme {
     static let cerulean = Color(red: 0.19, green: 0.51, blue: 0.96)
     static let ceruleanSoft = Color(red: 0.22, green: 0.56, blue: 0.98).opacity(0.14)
@@ -1003,7 +1003,7 @@ private struct IOSDeviceTab: View {
                         pairingInput = ""
                         pairingError = nil
                     } else {
-                        pairingError = "二维码不是有效的 A-ear 配对码。"
+                        pairingError = "二维码不是有效的耳返配对码。"
                     }
                 }
             }
@@ -1087,7 +1087,7 @@ private struct IOSDeviceTab: View {
                         .buttonStyle(.plain)
 
                         HStack(spacing: 8) {
-                            TextField("或粘贴 AEAR-XXXX-...", text: $pairingInput)
+                            TextField("或粘贴 EARP-XXXX-...", text: $pairingInput)
                                 .font(.system(size: 13, design: .monospaced))
                                 .textInputAutocapitalization(.characters)
                                 .autocorrectionDisabled()

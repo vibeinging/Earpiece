@@ -2,19 +2,19 @@ import AearCore
 import Foundation
 import Network
 
-/// Hardened local-network HTTPS-over-TLS-PSK server advertised via Bonjour (`_aear._tcp`) so only
+/// Hardened local-network HTTPS-over-TLS-PSK server advertised via Bonjour (`_earpiece._tcp`) so only
 /// the user's paired iPhone/Watch can offload audio chunks directly to this Mac over local Wi-Fi.
 ///
 /// Security controls:
 /// - Transport: TLS-PSK (`TLS_PSK_WITH_AES_256_GCM_SHA384`) mutual authentication & encryption.
-/// - Privacy: Bonjour advertises an anonymized fingerprint (`A-ear-XXXX`), never the Mac hostname.
+/// - Privacy: Bonjour advertises an anonymized fingerprint (`Earpiece-XXXX`), never the Mac hostname.
 /// - Auth & anti-replay: HMAC-SHA256 signature over metadata + SHA-256(body), ±120 s timestamp
 ///   window, and in-memory nonce replay cache.
 /// - DoS & injection defense: max 4 concurrent connections, 15 s connection timeout, 8 KB header
 ///   limit, 32 MB body limit, strict audio extension allowlist (`m4a`/`wav`/`caf`), and audio
 ///   container magic-byte validation.
 public final class LanSyncServer: @unchecked Sendable {
-    public static let bonjourType = "_aear._tcp"
+    public static let bonjourType = LanSecurity.bonjourType
 
     public struct IncomingChunk: Sendable {
         public var fileURL: URL
@@ -34,7 +34,7 @@ public final class LanSyncServer: @unchecked Sendable {
         }
     }
 
-    private let queue = DispatchQueue(label: "com.four.aear.lan-sync", qos: .utility)
+    private let queue = DispatchQueue(label: "com.four.earpiece.lan-sync", qos: .utility)
     private let destinationRoot: @Sendable (Int64) -> URL
     private let isRecordingProvider: @Sendable () -> Bool
     private let onChunk: @Sendable (IncomingChunk) -> Void

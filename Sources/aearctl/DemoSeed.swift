@@ -14,15 +14,20 @@ func demoSeed() -> Int32 {
     }
     let dataDir = URL(fileURLWithPath: path, isDirectory: true).standardizedFileURL
     let withAudio = arguments.flag("--audio")
-    let real = StorageLayout.applicationSupportDirectory.standardizedFileURL
-    guard dataDir.path != real.path else {
-        print("拒绝写入真实数据目录：\(real.path)")
+    let protectedRoots = [StorageLayout.applicationSupportDirectory, StorageLayout.legacyDefaultRoot]
+    let destination = dataDir.resolvingSymlinksInPath().path
+    guard !protectedRoots.contains(where: { $0.resolvingSymlinksInPath().path == destination }) else {
+        print("拒绝写入真实数据目录：\(dataDir.path)")
         return 2
     }
     do {
-        try? FileManager.default.removeItem(at: dataDir)
+        if FileManager.default.fileExists(atPath: destination),
+           try !FileManager.default.contentsOfDirectory(atPath: destination).isEmpty {
+            print("演示目录非空，请另选空目录。")
+            return 2
+        }
         try FileManager.default.createDirectory(at: dataDir, withIntermediateDirectories: true)
-        let store = try Store(url: dataDir.appendingPathComponent("aear.sqlite3"))
+        let store = try Store(url: dataDir.appendingPathComponent("earpiece.sqlite3"))
 
         var settings = AppSettings()
         settings.startRecordingAtLaunch = false
@@ -215,7 +220,7 @@ enum DemoScript {
     ]
 }
 
-/// One macOS voice per demo person, rendered at A-ear's own format (16 kHz mono).
+/// One macOS voice per demo person, rendered at Earpiece's own format (16 kHz mono).
 enum DemoVoice {
     static func voice(for speaker: String?) -> String {
         switch speaker {
@@ -228,7 +233,7 @@ enum DemoVoice {
     }
 
     static func speak(_ text: String, speaker: String?) -> [Float]? {
-        let temp = FileManager.default.temporaryDirectory.appendingPathComponent("aear-demo-\(UUID().uuidString).wav")
+        let temp = FileManager.default.temporaryDirectory.appendingPathComponent("earpiece-demo-\(UUID().uuidString).wav")
         defer { try? FileManager.default.removeItem(at: temp) }
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/say")
@@ -262,7 +267,7 @@ enum DemoVoice {
 func voiceprints() async -> Int32 {
     let dataDir = arguments.value("--data-dir").map { URL(fileURLWithPath: $0, isDirectory: true) } ?? StorageLayout.applicationSupportDirectory
     do {
-        let store = try Store(url: dataDir.appendingPathComponent("aear.sqlite3"))
+        let store = try Store(url: dataDir.appendingPathComponent("earpiece.sqlite3"))
         let linker = SpeakerLinker(store: store)
         let started = Date()
         let count = try await linker.makeMissingVoiceprints(limit: 1_000)
