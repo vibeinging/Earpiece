@@ -1,14 +1,16 @@
 import AearCore
+import AppKit
 import SwiftUI
 
-/// Dedicated Todo List workspace aggregating AI-extracted action items from conversations
-/// and user-created manual todos, with one-click audio replay and desktop floating overlay toggle.
+/// Pure Tahoe Spatial Glass borderless Todo List canvas (`todos()` in `dir-3.html`).
+/// Zero card-in-card borders: pure porcelain document rows divided by 1px hairlines.
 struct TodoListView: View {
+    @Environment(\.colorScheme) private var scheme
     let transcript: TranscriptController
     @ObservedObject var todoState: TodoUIState
     var onOpenRecords: () -> Void = {}
 
-    private enum Filter: String, CaseIterable {
+    private enum Filter: String, CaseIterable, Hashable {
         case open = "未完成"
         case all = "全部"
         case done = "已完成"
@@ -29,18 +31,33 @@ struct TodoListView: View {
 
     var body: some View {
         ZStack(alignment: .bottom) {
-            VStack(spacing: 0) {
-                headerBar
-                quickAddBar
-                    .padding(.horizontal, 24)
-                    .padding(.bottom, 12)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 0) {
+                    headerBar
 
-                if filteredTodos.isEmpty {
-                    emptyState
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else {
-                    ScrollView {
-                        VStack(spacing: 0) {
+                    // Filter segmented control + borderless quick-add input
+                    HStack(spacing: 14) {
+                        TahoeSegmentedControl(
+                            options: Filter.allCases.map { .init(value: $0, title: $0.rawValue) },
+                            selection: $filter,
+                            equalWidth: false
+                        )
+
+                        quickAddBar
+                    }
+                    .padding(.top, 16)
+
+                    Rectangle()
+                        .fill(AearTheme.hairline(scheme))
+                        .frame(height: 1)
+                        .padding(.top, 18)
+
+                    if filteredTodos.isEmpty {
+                        emptyState
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 64)
+                    } else {
+                        LazyVStack(alignment: .leading, spacing: 0) {
                             ForEach(Array(filteredTodos.enumerated()), id: \.element.id) { index, item in
                                 TodoListRowView(
                                     item: item,
@@ -57,23 +74,19 @@ struct TodoListView: View {
                                     }
                                 )
                                 if index < filteredTodos.count - 1 {
-                                    Divider().opacity(0.32).padding(.leading, 40)
+                                    Rectangle()
+                                        .fill(AearTheme.hairline(scheme))
+                                        .frame(height: 1)
                                 }
                             }
                         }
-                        .padding(.vertical, 4)
-                        .background(
-                            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                .fill(Color(nsColor: .controlBackgroundColor).opacity(0.85))
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                .strokeBorder(AearTheme.glassBorder, lineWidth: 1)
-                        )
-                        .padding(.horizontal, 24)
-                        .padding(.bottom, 96)
                     }
                 }
+                .frame(maxWidth: 880, alignment: .leading)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 38)
+                .padding(.top, 26)
+                .padding(.bottom, transcript.player.segment != nil ? 96 : 36)
             }
 
             PlaybackCapsule(player: transcript.player)
@@ -83,49 +96,23 @@ struct TodoListView: View {
     }
 
     private var headerBar: some View {
-        HStack(spacing: 12) {
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 8) {
+        HStack(alignment: .center, spacing: 12) {
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(spacing: 9) {
                     Text("待办清单")
-                        .font(AearFont.pageTitle)
+                        .font(AearFont.heroTitle)
                     if todoState.openCount > 0 {
-                        Text("\(todoState.openCount) 项待处理")
-                            .font(AearFont.metaMedium)
-                            .foregroundStyle(AearTheme.cerulean)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 3)
-                            .background(AearTheme.ceruleanSoft, in: Capsule())
+                        TahoeTagPill(text: "\(todoState.openCount) 条未完成", style: .blue)
+                    } else {
+                        TahoeTagPill(text: "已全部清空", style: .green, showDot: true)
                     }
                 }
-                Text("自动汇总 AI 从每日对话提取的待办，勾选状态与记录详情及桌面悬浮条实时同步。")
-                    .font(AearFont.meta)
-                    .foregroundStyle(.secondary)
+                Text("自动汇总每场会议的待办事项，与记录详情及屏幕顶部悬浮胶囊实时同步。")
+                    .font(.system(size: 13))
+                    .foregroundStyle(AearTheme.secondaryInk(scheme))
             }
 
-            Spacer()
-
-            // Filter pill group
-            HStack(spacing: 2) {
-                ForEach(Filter.allCases, id: \.self) { tab in
-                    Button {
-                        withAnimation(.easeInOut(duration: 0.14)) { filter = tab }
-                    } label: {
-                        Text(tab.rawValue)
-                            .font(AearFont.metaMedium)
-                            .foregroundStyle(filter == tab ? Color.white : Color.primary.opacity(0.75))
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 5)
-                            .background(
-                                filter == tab ? AearTheme.cerulean : Color.clear,
-                                in: Capsule()
-                            )
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-            .padding(3)
-            .background(Color.primary.opacity(0.055), in: Capsule())
-            .overlay(Capsule().strokeBorder(AearTheme.glassBorder, lineWidth: 1))
+            Spacer(minLength: 10)
 
             Button {
                 transcript.setFloatingTodoVisible(!todoState.isFloatingVisible)
@@ -134,63 +121,59 @@ struct TodoListView: View {
                     todoState.isFloatingVisible ? "关闭桌面悬浮" : "桌面悬浮待办",
                     systemImage: todoState.isFloatingVisible ? "pin.slash" : "rectangle.topthird.inset.filled"
                 )
-                .font(AearFont.calloutMedium)
-                .foregroundStyle(todoState.isFloatingVisible ? Color.white : AearTheme.cerulean)
+                .font(.system(size: 12.5, weight: .medium))
+                .foregroundStyle(todoState.isFloatingVisible ? Color.white : AearTheme.ceruleanInk(scheme))
                 .padding(.horizontal, 12)
-                .padding(.vertical, 7)
+                .padding(.vertical, 6)
                 .background(
-                    todoState.isFloatingVisible ? AearTheme.cerulean : AearTheme.ceruleanSoft,
+                    todoState.isFloatingVisible ? AearTheme.cerulean : AearTheme.ceruleanTintFill(scheme),
                     in: Capsule()
                 )
             }
             .buttonStyle(.plain)
-            .help("在屏幕最上方显示悬浮待办条（支持鼠标移入展开或图钉固定）")
+            .help("在屏幕顶部显示 Liquid Glass 悬浮待办胶囊")
 
             Button {
                 transcript.copyOpenTodosMarkdown()
                 copiedNotice = true
-                DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
-                    copiedNotice = false
-                }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { copiedNotice = false }
             } label: {
                 Label(copiedNotice ? "已复制" : "复制清单", systemImage: copiedNotice ? "checkmark" : "doc.on.doc")
-                    .font(AearFont.calloutMedium)
-                    .foregroundStyle(.primary)
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundStyle(copiedNotice ? AearTheme.pineGreenInk(scheme) : AearTheme.neutralPillInk(scheme))
                     .padding(.horizontal, 12)
-                    .padding(.vertical, 7)
-                    .background(Color.primary.opacity(0.055), in: Capsule())
-                    .overlay(Capsule().strokeBorder(AearTheme.glassBorder, lineWidth: 1))
+                    .padding(.vertical, 6)
+                    .background(
+                        copiedNotice ? AearTheme.pineGreenTintFill(scheme) : AearTheme.subtleFill(scheme),
+                        in: Capsule()
+                    )
             }
             .buttonStyle(.plain)
         }
-        .padding(.horizontal, 24)
-        .padding(.top, 20)
-        .padding(.bottom, 14)
     }
 
     private var quickAddBar: some View {
-        HStack(spacing: 10) {
-            Image(systemName: "plus.circle.fill")
-                .font(.system(size: 16))
+        HStack(spacing: 8) {
+            Image(systemName: "plus")
+                .font(.system(size: 12.5, weight: .semibold))
                 .foregroundStyle(AearTheme.cerulean)
             TextField("手动添加一条待办，按回车保存…", text: $newTaskText)
                 .textFieldStyle(.plain)
-                .font(AearFont.body)
+                .font(AearFont.callout)
                 .onSubmit(submitNewTodo)
             if !newTaskText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 Button("添加", action: submitNewTodo)
-                    .buttonStyle(.borderedProminent)
-                    .tint(AearTheme.cerulean)
-                    .controlSize(.small)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 4)
+                    .background(AearTheme.cerulean, in: Capsule())
+                    .buttonStyle(.plain)
             }
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
-        .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(AearTheme.glassBorder, lineWidth: 1)
-        )
+        .padding(.horizontal, 13)
+        .padding(.vertical, 7.5)
+        .background(AearTheme.subtleFill(scheme), in: Capsule())
     }
 
     private func submitNewTodo() {
@@ -202,19 +185,20 @@ struct TodoListView: View {
 
     private var emptyState: some View {
         VStack(spacing: 10) {
-            Image(systemName: filter == .done ? "checkmark.seal" : "checklist")
-                .font(.system(size: 34, weight: .light))
-                .foregroundStyle(AearTheme.cerulean.opacity(0.65))
+            Image(systemName: filter == .done ? "checkmark.seal" : "checkmark.circle")
+                .font(.system(size: 32, weight: .light))
+                .foregroundStyle(AearTheme.pineGreen.opacity(0.7))
             Text(filter == .open ? "目前没有未完成的待办" : "暂无待办记录")
                 .font(AearFont.bodyMedium)
-            Text("开启 AI 大模型后，每场对话结束会自动提取待办；你也可以在上方手动新增。")
+            Text("开启 AI 大模型后，每场会议结束会自动提取待办；也可以在上方随时手记。")
                 .font(AearFont.callout)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(AearTheme.secondaryInk(scheme))
         }
     }
 }
 
 private struct TodoListRowView: View {
+    @Environment(\.colorScheme) private var scheme
     let item: TodoEntry
     let transcript: TranscriptController
     let isExpanded: Bool
@@ -222,81 +206,80 @@ private struct TodoListRowView: View {
     let onJumpToConversation: (ConversationSummaryRecord) -> Void
 
     @State private var isHovered = false
+    @State private var copied = false
 
     var body: some View {
-        HStack(alignment: .top, spacing: 10) {
-            Button {
+        HStack(alignment: .top, spacing: 11) {
+            TahoeCheckbox(isChecked: item.isDone) {
                 withAnimation(.easeInOut(duration: 0.15)) {
                     transcript.toggleTodo(item)
                 }
-            } label: {
-                Image(systemName: item.isDone ? "checkmark.circle.fill" : "circle")
-                    .font(.system(size: 16))
-                    .foregroundStyle(item.isDone ? AearTheme.cerulean : Color.secondary.opacity(0.75))
-                    .padding(.top, 1)
             }
-            .buttonStyle(.plain)
+            .padding(.top, 3)
 
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(alignment: .firstTextBaseline, spacing: 6) {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(alignment: .firstTextBaseline, spacing: 7) {
                     if !item.owner.isEmpty && item.owner != "待定" {
-                        Text(item.owner)
-                            .font(AearFont.metaMedium)
-                            .foregroundStyle(item.isDone ? .secondary : AearTheme.cerulean)
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 2)
-                            .background(item.isDone ? Color.primary.opacity(0.05) : AearTheme.ceruleanSoft, in: Capsule())
+                        TahoeTagPill(
+                            text: item.isDone ? "已完成 · \(item.owner)" : item.owner,
+                            style: item.isDone ? .green : (item.owner == "我" ? .blue : .neutral)
+                        )
+                    } else if item.isDone {
+                        TahoeTagPill(text: "已完成", style: .green)
                     }
+
                     Text(item.task)
-                        .font(.system(size: 13.5, weight: item.isDone ? .regular : .medium))
-                        .foregroundStyle(item.isDone ? Color.primary.opacity(0.42) : Color.primary)
-                        .strikethrough(item.isDone, color: Color.primary.opacity(0.55))
+                        .font(.system(size: 14.5, weight: item.isDone ? .regular : .medium))
+                        .foregroundStyle(item.isDone ? AearTheme.secondaryInk(scheme) : .primary)
+                        .strikethrough(item.isDone, color: AearTheme.secondaryInk(scheme))
+                        .lineSpacing(3.5)
                         .fixedSize(horizontal: false, vertical: true)
                         .textSelection(.enabled)
                 }
 
-                HStack(spacing: 6) {
+                HStack(spacing: 8) {
                     Text(TranscriptController.shortDayLabel(for: item.day))
-                        .font(AearFont.meta)
-                        .foregroundStyle(Color.primary.opacity(item.isDone ? 0.32 : 0.5))
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(AearTheme.secondaryInk(scheme))
+
                     if let title = item.sourceTitle, !title.isEmpty {
                         Button(action: onToggleSummary) {
                             HStack(spacing: 3) {
-                                Text("· \(title)")
-                                    .font(AearFont.meta)
+                                Text("来源 · \(title)")
+                                    .font(.system(size: 12.5, weight: .medium))
                                     .lineLimit(1)
-                                Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
-                                    .font(.system(size: 8.5, weight: .semibold))
+                                Image(systemName: isExpanded ? "chevron.up" : "chevron.right")
+                                    .font(.system(size: 9, weight: .semibold))
                             }
-                            .foregroundStyle(AearTheme.cerulean.opacity(item.isDone ? 0.55 : 0.85))
+                            .foregroundStyle(AearTheme.ceruleanInk(scheme).opacity(item.isDone ? 0.65 : 1))
                         }
                         .buttonStyle(.plain)
-                        .help("点击展开/收起这场对话的 AI 总结")
+                        .help("点击展开或收起这场对话的 AI 总结")
                     } else if !item.isAI {
                         Text("· 手动添加")
-                            .font(AearFont.meta)
-                            .foregroundStyle(Color.primary.opacity(item.isDone ? 0.32 : 0.5))
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(AearTheme.secondaryInk(scheme))
                     }
                 }
 
                 if isExpanded, let summary = transcript.summary(for: item) {
-                    VStack(alignment: .leading, spacing: 6) {
+                    VStack(alignment: .leading, spacing: 7) {
                         if !summary.summary.isEmpty {
                             Text(summary.summary)
                                 .font(AearFont.callout)
-                                .foregroundStyle(Color.primary.opacity(0.85))
-                                .lineSpacing(3)
+                                .foregroundStyle(.primary.opacity(0.88))
+                                .lineSpacing(4)
                                 .fixedSize(horizontal: false, vertical: true)
                                 .textSelection(.enabled)
                         }
                         if !summary.keyPoints.isEmpty {
-                            VStack(alignment: .leading, spacing: 3) {
+                            VStack(alignment: .leading, spacing: 4) {
                                 ForEach(summary.keyPoints, id: \.self) { pt in
-                                    HStack(alignment: .top, spacing: 5) {
+                                    HStack(alignment: .top, spacing: 6) {
                                         Text("·").foregroundStyle(AearTheme.cerulean)
                                         Text(pt)
                                             .font(AearFont.meta)
-                                            .foregroundStyle(.secondary)
+                                            .foregroundStyle(AearTheme.secondaryInk(scheme))
                                             .fixedSize(horizontal: false, vertical: true)
                                     }
                                 }
@@ -304,60 +287,73 @@ private struct TodoListRowView: View {
                         }
                         HStack {
                             Spacer()
-                            Button("查看完整对话与原话") {
+                            Button("查看完整对话与原话 ›") {
                                 onJumpToConversation(summary)
                             }
-                            .font(AearFont.metaMedium)
-                            .foregroundStyle(AearTheme.cerulean)
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundStyle(AearTheme.ceruleanInk(scheme))
                             .buttonStyle(.plain)
                         }
                     }
-                    .padding(10)
+                    .padding(12)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(AearTheme.ceruleanSoft.opacity(0.35), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .background(AearTheme.subtleFill(scheme), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
                     .padding(.top, 4)
                 }
             }
 
             Spacer(minLength: 8)
 
-            if item.isAI {
-                Button {
-                    transcript.playTodoAudio(item)
-                } label: {
-                    HStack(spacing: 3) {
-                        Image(systemName: "play.fill")
-                            .font(.system(size: 8))
-                        Text(DayTime.clockString(forMS: item.timeMS))
-                            .font(AearFont.mono)
+            HStack(spacing: 6) {
+                if item.isAI {
+                    Button {
+                        transcript.playTodoAudio(item)
+                    } label: {
+                        HStack(spacing: 3) {
+                            Image(systemName: "play.fill").font(.system(size: 8))
+                            Text(DayTime.clockString(forMS: item.timeMS)).font(AearFont.mono)
+                        }
+                        .foregroundStyle(AearTheme.ceruleanInk(scheme))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(AearTheme.ceruleanTintFill(scheme), in: Capsule())
                     }
-                    .foregroundStyle(AearTheme.cerulean)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3)
-                    .background(AearTheme.ceruleanSoft, in: Capsule())
+                    .buttonStyle(.plain)
+                    .help("回听原话")
+                }
+
+                Button {
+                    let payload = item.owner.isEmpty || item.owner == "待定" ? item.task : "\(item.owner)：\(item.task)"
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(payload, forType: .string)
+                    copied = true
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) { copied = false }
+                } label: {
+                    Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(copied ? AearTheme.pineGreen : AearTheme.secondaryInk(scheme))
+                        .frame(width: 26, height: 26)
                 }
                 .buttonStyle(.plain)
-                .help("回听原话")
-            }
+                .opacity(isHovered || copied ? 1 : 0)
+                .help("复制待办")
 
-            Button {
-                withAnimation(.easeInOut(duration: 0.15)) {
-                    transcript.deleteTodo(item)
+                Button {
+                    withAnimation(.easeInOut(duration: 0.15)) {
+                        transcript.deleteTodo(item)
+                    }
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(AearTheme.secondaryInk(scheme))
+                        .frame(width: 26, height: 26)
                 }
-            } label: {
-                Image(systemName: "xmark")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(Color.primary.opacity(0.55))
-                    .frame(width: 24, height: 24)
-                    .background(Color.primary.opacity(0.05), in: Circle())
+                .buttonStyle(.plain)
+                .opacity(isHovered ? 1 : 0.25)
+                .help("删除此待办")
             }
-            .buttonStyle(.plain)
-            .opacity(isHovered ? 1 : 0.25)
-            .help("删除此待办")
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
-        .background(isHovered ? Color.primary.opacity(0.035) : Color.clear)
+        .padding(.vertical, 16)
         .contentShape(Rectangle())
         .onHover { hovering in
             if isHovered != hovering { isHovered = hovering }

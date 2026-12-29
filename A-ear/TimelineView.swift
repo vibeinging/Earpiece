@@ -14,25 +14,20 @@ fileprivate enum TimelineTaggingTarget: Identifiable {
     }
 }
 
-fileprivate enum DetailSelection: Equatable {
-    case live
-    case conversation(Int64)
-    case standaloneNotes
-}
-
-/// Apple Notes / Granola style split-view records workspace:
-/// Left column lists the day's substantive calls & conversations (newest first, noisy snippets
-/// collapsed at the bottom); right column presents an immersive summary, todos, and lazy-loaded transcript.
+/// Pure Tahoe Spatial Glass borderless document canvas (`#paper` in `dir-3.html`).
+/// Zero nested boxes: clean hairline-divided sections for Core Summary, Action Items, Notes,
+/// and 2-column Bilingual Transcript with one-click audio replay and semantic micro-capsules.
 struct TranscriptTimelineView: View {
-    let recorder: RecorderController
+    @Environment(\.colorScheme) private var scheme
+    @ObservedObject var recorder: RecorderController
     @ObservedObject var transcript: TranscriptController
     @ObservedObject var copilot: CopilotCoordinator
     @ObservedObject var updater: AppUpdateController
+    @Binding var selection: TimelineSelection?
+    @Binding var inlineFilter: String
     var openSettings: () -> Void
+    var openSearch: () -> Void = {}
 
-    @State private var inlineFilter = ""
-    @State private var selection: DetailSelection?
-    @State private var showNoiseSnippets = false
     @State private var taggingTarget: TimelineTaggingTarget?
     @State private var newSpeakerName = ""
     @State private var enrollingSpeaker: SpeakerRecord?
@@ -44,15 +39,61 @@ struct TranscriptTimelineView: View {
         VStack(spacing: 0) {
             topBanners
 
-            HStack(spacing: 0) {
-                leftListColumn
-                    .frame(width: 292)
-                    .frame(maxHeight: .infinity)
+            ZStack(alignment: .bottom) {
+                Group {
+                    switch selection {
+                    case .live:
+                        LiveDetailPane(
+                            recorder: recorder,
+                            live: transcript.live,
+                            transcript: transcript,
+                            copilot: copilot
+                        )
+                    case .standaloneNotes:
+                        StandaloneNotesDetailPane(notes: filteredStandaloneNotes, transcript: transcript)
+                    case .conversation(let startMS):
+                        if let meta = filteredItems.first(where: { $0.id == startMS }) {
+                            ConversationDetailPane(
+                                meta: meta,
+                                recorder: recorder,
+                                transcript: transcript,
+                                copilot: copilot,
+                                isRefining: transcript.refiningConversationIDs.contains(meta.id),
+                                isSummarizing: transcript.summarizingConversationIDs.contains(meta.id),
+                                nowPlayingID: transcript.nowPlayingID,
+                                isPlayerPlaying: transcript.player.isPlaying,
+                                isPlayerSingleSentence: transcript.player.isSingleSentence,
+                                speakers: transcript.speakers,
+                                hasSelfVoiceprint: transcript.hasSelfVoiceprint,
+                                userAliases: SelfMentionDetector.parseAliases(
+                                    recorder.settings.userNameAliases,
+                                    fallbackSelfSpeakerName: transcript.speakers.first(where: \.isSelf)?.name
+                                ),
+                                onTagTarget: { taggingTarget = $0 },
+                                onEnrollSelf: { enrollingSpeaker = transcript.ensureSelfSpeaker() }
+                            )
+                        } else {
+                            TimelineEmptyMessage(
+                                inlineFilter: inlineFilter,
+                                readiness: transcript.readiness,
+                                isToday: transcript.day == DayTime.dayKey(for: Date()),
+                                copilot: copilot
+                            )
+                        }
+                    case nil:
+                        TimelineEmptyMessage(
+                            inlineFilter: inlineFilter,
+                            readiness: transcript.readiness,
+                            isToday: transcript.day == DayTime.dayKey(for: Date()),
+                            copilot: copilot
+                        )
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-                Divider().opacity(0.35)
-
-                rightDetailColumn
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                PlaybackCapsule(player: transcript.player)
+                    .padding(.bottom, 18)
+                    .animation(.spring(response: 0.3, dampingFraction: 0.85), value: transcript.player.segment != nil)
             }
         }
         .onAppear {
@@ -81,43 +122,6 @@ struct TranscriptTimelineView: View {
         }
         .sheet(item: $enrollingSpeaker) { speaker in
             VoiceEnrollmentSheet(speaker: speaker, recorder: recorder, transcript: transcript)
-        }
-    }
-
-    // MARK: - Top Banners (Only rendered when needed)
-
-    @ViewBuilder
-    private var topBanners: some View {
-        VStack(spacing: 0) {
-            updateBannerView
-            if transcript.asrBackend == .autoSenseVoice,
-               transcript.senseVoiceModelStatus == .notDownloaded, !dismissedSenseVoicePrompt {
-                senseVoicePromptBanner
-            }
-            if transcript.readiness != .ready {
-                ReadinessBanner(transcript: transcript)
-            }
-            if let autoSummary = transcript.recentAutoSummaryBanner {
-                autoSummaryBanner(autoSummary)
-            }
-            if shouldShowSelfVoicePrompt {
-                selfVoicePromptBanner
-            }
-            if let banner = transcript.linkBanner {
-                linkBannerView(banner)
-            }
-            if let aiError = transcript.aiActionError {
-                aiErrorBanner(aiError)
-            }
-            if let problem = transcript.playbackProblem {
-                HStack(spacing: 8) {
-                    Image(systemName: "speaker.slash.fill").foregroundStyle(.orange)
-                    Text(problem).font(.callout).foregroundStyle(.orange)
-                    Spacer()
-                }
-                .padding(.horizontal, 20)
-                .padding(.vertical, 6)
-            }
         }
     }
 
@@ -162,10 +166,6 @@ struct TranscriptTimelineView: View {
         filteredItems.filter { !$0.isNoiseSnippet }
     }
 
-    private var filteredNoise: [ConversationItemMeta] {
-        filteredItems.filter { $0.isNoiseSnippet }
-    }
-
     private var filteredStandaloneNotes: [NoteRecord] {
         let query = inlineFilter.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !query.isEmpty else { return transcript.standaloneNotes }
@@ -207,247 +207,43 @@ struct TranscriptTimelineView: View {
         }
     }
 
-    // MARK: - Left Conversation List Column
+    // MARK: - Top Banners (Only rendered when needed)
 
-    private var leftListColumn: some View {
+    @ViewBuilder
+    private var topBanners: some View {
         VStack(spacing: 0) {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack(spacing: 6) {
-                    Text(transcript.dayTitle)
-                        .font(.system(size: 18, weight: .bold))
-                        .lineLimit(1)
-                    HStack(spacing: 2) {
-                        Button { transcript.shiftDay(-1) } label: {
-                            Image(systemName: "chevron.left")
-                                .font(.system(size: 11.5, weight: .semibold))
-                                .frame(width: 22, height: 22)
-                                .background(Color.primary.opacity(0.055), in: Circle())
-                        }
-                        .buttonStyle(.plain)
-                        .help("前一天")
-
-                        Button { transcript.shiftDay(1) } label: {
-                            Image(systemName: "chevron.right")
-                                .font(.system(size: 11.5, weight: .semibold))
-                                .frame(width: 22, height: 22)
-                                .background(Color.primary.opacity(0.055), in: Circle())
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(!transcript.canGoForward)
-                        .opacity(transcript.canGoForward ? 1 : 0.35)
-                        .help("后一天")
-                    }
-
-                    Spacer(minLength: 4)
-
-                    Button {
-                        transcript.openQuickNote()
-                    } label: {
-                        Image(systemName: "square.and.pencil")
-                            .font(.system(size: 13, weight: .medium))
-                            .foregroundStyle(.primary)
-                            .frame(width: 26, height: 26)
-                            .background(Color.primary.opacity(0.055), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-                    }
-                    .buttonStyle(.plain)
-                    .help("速记一条想法或要点（⌥⌘N）")
-                }
-
-                HStack(spacing: 6) {
-                    Text("\(filteredSubstantive.count) 场主要记录")
-                        .font(AearFont.meta)
-                        .foregroundStyle(.secondary)
-                    if !filteredNoise.isEmpty {
-                        Text("· \(filteredNoise.count) 零碎")
-                            .font(AearFont.meta)
-                            .foregroundStyle(.secondary)
-                    }
-                    if transcript.pending > 0 {
-                        Text("· 转写中 \(transcript.pending)")
-                            .font(AearFont.meta)
-                            .foregroundStyle(AearTheme.cerulean)
-                    }
-                    if transcript.failed > 0 {
-                        Button {
-                            transcript.retryFailed()
-                        } label: {
-                            Text("· \(transcript.failed) 失败（点此重试）")
-                                .font(AearFont.meta)
-                                .foregroundStyle(.orange)
-                        }
-                        .buttonStyle(.plain)
-                        .help("重新转写失败的录音分段")
-                    }
+            updateBannerView
+            if transcript.asrBackend == .autoSenseVoice,
+               transcript.senseVoiceModelStatus == .notDownloaded, !dismissedSenseVoicePrompt {
+                senseVoicePromptBanner
+            }
+            if transcript.readiness != .ready {
+                ReadinessBanner(transcript: transcript)
+            }
+            if let autoSummary = transcript.recentAutoSummaryBanner {
+                autoSummaryBanner(autoSummary)
+            }
+            if shouldShowSelfVoicePrompt {
+                selfVoicePromptBanner
+            }
+            if let banner = transcript.linkBanner {
+                linkBannerView(banner)
+            }
+            if let aiError = transcript.aiActionError {
+                aiErrorBanner(aiError)
+            }
+            if let problem = transcript.playbackProblem {
+                HStack(spacing: 8) {
+                    Image(systemName: "speaker.slash.fill").foregroundStyle(AearTheme.coralAmber)
+                    Text(problem).font(AearFont.callout).foregroundStyle(AearTheme.coralInk(scheme))
                     Spacer()
                 }
-
-                HStack(spacing: 6) {
-                    Image(systemName: "magnifyingglass")
-                        .font(.system(size: 12))
-                        .foregroundStyle(.secondary)
-                    TextField("筛选当天记录…", text: $inlineFilter)
-                        .textFieldStyle(.plain)
-                        .font(AearFont.callout)
-                    if !inlineFilter.isEmpty {
-                        Button { inlineFilter = "" } label: {
-                            Image(systemName: "xmark.circle.fill")
-                                .font(.system(size: 12))
-                                .foregroundStyle(.secondary)
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 6)
-                .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-            }
-            .padding(.horizontal, 14)
-            .padding(.top, 16)
-            .padding(.bottom, 10)
-
-            Divider().opacity(0.35)
-
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 6) {
-                    if isTodayUnfiltered {
-                        TodayLiveListGate(
-                            recorder: recorder,
-                            live: transcript.live,
-                            transcript: transcript,
-                            isSelected: selection == .live,
-                            onSelect: { selection = .live }
-                        )
-                    }
-
-                    ForEach(filteredSubstantive) { meta in
-                        ConversationListRow(
-                            meta: meta,
-                            isSelected: selection == .conversation(meta.id),
-                            onSelect: { selection = .conversation(meta.id) }
-                        )
-                    }
-
-                    if !filteredStandaloneNotes.isEmpty {
-                        Button {
-                            selection = .standaloneNotes
-                        } label: {
-                            HStack(spacing: 8) {
-                                Image(systemName: "pin.fill")
-                                    .font(.system(size: 11))
-                                    .foregroundStyle(Color(red: 0.90, green: 0.52, blue: 0.14))
-                                Text("我的速记")
-                                    .font(AearFont.calloutMedium)
-                                Spacer()
-                                Text("\(filteredStandaloneNotes.count)")
-                                    .font(AearFont.metaMedium)
-                                    .foregroundStyle(.secondary)
-                            }
-                            .padding(.horizontal, 11)
-                            .padding(.vertical, 9)
-                            .background(
-                                selection == .standaloneNotes ? AearTheme.ceruleanSoft : Color.primary.opacity(0.03),
-                                in: RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            )
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                    .strokeBorder(selection == .standaloneNotes ? AearTheme.cerulean.opacity(0.45) : Color.clear, lineWidth: 1)
-                            )
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                    }
-
-                    if !filteredNoise.isEmpty {
-                        DisclosureGroup(isExpanded: $showNoiseSnippets) {
-                            VStack(spacing: 4) {
-                                ForEach(filteredNoise) { meta in
-                                    ConversationListRow(
-                                        meta: meta,
-                                        compact: true,
-                                        isSelected: selection == .conversation(meta.id),
-                                        onSelect: { selection = .conversation(meta.id) }
-                                    )
-                                }
-                            }
-                            .padding(.top, 4)
-                        } label: {
-                            Text("零碎片段（\(filteredNoise.count)）")
-                                .font(AearFont.metaMedium)
-                                .foregroundStyle(.secondary)
-                        }
-                        .padding(.horizontal, 8)
-                        .padding(.top, 6)
-                    }
-                }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 10)
-            }
-            .overlay {
-                if filteredItems.isEmpty && filteredStandaloneNotes.isEmpty && (!isTodayUnfiltered || recorder.status != .recording) {
-                    VStack(spacing: 6) {
-                        Image(systemName: "waveform")
-                            .font(.system(size: 24, weight: .light))
-                            .foregroundStyle(.secondary.opacity(0.6))
-                        Text(inlineFilter.isEmpty ? "当天暂无记录" : "无匹配内容")
-                            .font(AearFont.meta)
-                            .foregroundStyle(.secondary)
-                    }
-                    .padding()
-                }
+                .padding(.horizontal, 38)
+                .padding(.vertical, 8)
+                .background(AearTheme.coralTintFill(scheme))
             }
         }
     }
-
-    // MARK: - Right Detail Column
-
-    private var rightDetailColumn: some View {
-        ZStack(alignment: .bottom) {
-            Group {
-                switch selection {
-                case .live:
-                    LiveDetailPane(live: transcript.live, transcript: transcript)
-                case .standaloneNotes:
-                    StandaloneNotesDetailPane(notes: filteredStandaloneNotes, transcript: transcript)
-                case .conversation(let startMS):
-                    if let meta = filteredItems.first(where: { $0.id == startMS }) {
-                        ConversationDetailPane(
-                            meta: meta,
-                            transcript: transcript,
-                            copilot: copilot,
-                            isRefining: transcript.refiningConversationIDs.contains(meta.id),
-                            isSummarizing: transcript.summarizingConversationIDs.contains(meta.id),
-                            nowPlayingID: transcript.nowPlayingID,
-                            isPlayerPlaying: transcript.player.isPlaying,
-                            isPlayerSingleSentence: transcript.player.isSingleSentence,
-                            speakers: transcript.speakers,
-                            hasSelfVoiceprint: transcript.hasSelfVoiceprint,
-                            onTagTarget: { taggingTarget = $0 },
-                            onEnrollSelf: { enrollingSpeaker = transcript.ensureSelfSpeaker() }
-                        )
-                    } else {
-                        TimelineEmptyMessage(
-                            inlineFilter: inlineFilter,
-                            readiness: transcript.readiness,
-                            isToday: transcript.day == DayTime.dayKey(for: Date())
-                        )
-                    }
-                case nil:
-                    TimelineEmptyMessage(
-                        inlineFilter: inlineFilter,
-                        readiness: transcript.readiness,
-                        isToday: transcript.day == DayTime.dayKey(for: Date())
-                    )
-                }
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-
-            PlaybackCapsule(player: transcript.player)
-                .padding(.bottom, 18)
-                .animation(.spring(response: 0.3, dampingFraction: 0.85), value: transcript.player.segment != nil)
-        }
-    }
-
-    // MARK: - Banners
 
     @ViewBuilder
     private var updateBannerView: some View {
@@ -460,7 +256,7 @@ struct TranscriptTimelineView: View {
                 ?? "点击一键下载、校验签名并自动重启升级。"
             HStack(spacing: 12) {
                 Image(systemName: "arrow.down.circle.fill")
-                    .font(.system(size: 16, weight: .semibold))
+                    .font(.system(size: 15, weight: .semibold))
                     .foregroundStyle(AearTheme.cerulean)
 
                 VStack(alignment: .leading, spacing: 2) {
@@ -493,21 +289,21 @@ struct TranscriptTimelineView: View {
                 .font(AearFont.meta)
                 .foregroundStyle(.secondary)
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 9)
-            .background(AearTheme.ceruleanSoft.opacity(0.65))
+            .padding(.horizontal, 38)
+            .padding(.vertical, 10)
+            .background(AearTheme.ceruleanTintFill(scheme).opacity(0.75))
 
         case .downloading(let release, let progress):
             HStack(spacing: 10) {
                 Image(systemName: "arrow.down.circle.fill").foregroundStyle(AearTheme.cerulean)
                 Text("正在下载 v\(release.version.description)…").font(AearFont.calloutMedium)
                 ProgressView(value: progress).frame(width: 140).tint(AearTheme.cerulean)
-                Text("\(Int((progress * 100).rounded()))%").font(AearFont.mono).foregroundStyle(AearTheme.cerulean)
+                Text("\(Int((progress * 100).rounded()))%").font(AearFont.mono).foregroundStyle(AearTheme.ceruleanInk(scheme))
                 Spacer()
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 8)
-            .background(AearTheme.ceruleanSoft.opacity(0.65))
+            .padding(.horizontal, 38)
+            .padding(.vertical, 9)
+            .background(AearTheme.ceruleanTintFill(scheme).opacity(0.75))
 
         case .installing(let release, let step):
             HStack(spacing: 10) {
@@ -517,21 +313,21 @@ struct TranscriptTimelineView: View {
                     .foregroundStyle(.secondary)
                 Spacer()
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 8)
-            .background(AearTheme.ceruleanSoft.opacity(0.65))
+            .padding(.horizontal, 38)
+            .padding(.vertical, 9)
+            .background(AearTheme.ceruleanTintFill(scheme).opacity(0.75))
 
         case .error(let message) where triggeredUpdateHere:
             HStack(spacing: 10) {
-                Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
-                Text(message).font(AearFont.meta).foregroundStyle(.orange).lineLimit(2)
+                Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(AearTheme.coralAmber)
+                Text(message).font(AearFont.meta).foregroundStyle(AearTheme.coralInk(scheme)).lineLimit(2)
                 Spacer()
                 Button("重试") { updater.checkNow() }.buttonStyle(.bordered).controlSize(.small)
                 Button("关闭") { triggeredUpdateHere = false }.buttonStyle(.plain).font(AearFont.meta)
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 8)
-            .background(Color.orange.opacity(0.1))
+            .padding(.horizontal, 38)
+            .padding(.vertical, 9)
+            .background(AearTheme.coralTintFill(scheme))
 
         default:
             EmptyView()
@@ -554,21 +350,22 @@ struct TranscriptTimelineView: View {
             Button("立即下载") { transcript.downloadSenseVoiceModel() }
                 .controlSize(.small)
                 .buttonStyle(.borderedProminent)
+                .tint(AearTheme.cerulean)
             Button { dismissedSenseVoicePrompt = true } label: {
                 Image(systemName: "xmark").foregroundStyle(.secondary)
             }
             .buttonStyle(.plain)
             .accessibilityLabel("关闭 SenseVoice 下载提示")
         }
-        .padding(.horizontal, 20)
-        .padding(.vertical, 8)
-        .background(AearTheme.ceruleanSoft)
+        .padding(.horizontal, 38)
+        .padding(.vertical, 9)
+        .background(AearTheme.ceruleanTintFill(scheme).opacity(0.65))
     }
 
     private var selfVoicePromptBanner: some View {
         HStack(spacing: 10) {
             Image(systemName: "waveform.badge.mic")
-                .font(.system(size: 14, weight: .semibold))
+                .font(.system(size: 13.5, weight: .semibold))
                 .foregroundStyle(AearTheme.cerulean)
             Text("还没记住你的声音：念 8 秒示例句创建本机声纹，之后自动标出所有「我」说的话。")
                 .font(AearFont.meta)
@@ -589,9 +386,9 @@ struct TranscriptTimelineView: View {
             .font(AearFont.meta)
             .foregroundStyle(.secondary)
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 8)
-        .background(AearTheme.ceruleanSoft.opacity(0.5))
+        .padding(.horizontal, 38)
+        .padding(.vertical, 9)
+        .background(AearTheme.ceruleanTintFill(scheme).opacity(0.55))
     }
 
     private func autoSummaryBanner(_ summary: ConversationSummaryRecord) -> some View {
@@ -616,14 +413,14 @@ struct TranscriptTimelineView: View {
             .buttonStyle(.bordered)
             .controlSize(.small)
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 8)
-        .background(AearTheme.ceruleanSoft.opacity(0.55))
+        .padding(.horizontal, 38)
+        .padding(.vertical, 9)
+        .background(AearTheme.ceruleanTintFill(scheme).opacity(0.65))
     }
 
     private func aiErrorBanner(_ message: String) -> some View {
         HStack(spacing: 10) {
-            Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+            Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(AearTheme.coralAmber)
             Text(message).font(AearFont.callout).lineLimit(2)
             Spacer()
             Button("去配置") {
@@ -637,9 +434,9 @@ struct TranscriptTimelineView: View {
             }
             .buttonStyle(.plain)
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 8)
-        .background(Color.orange.opacity(0.1))
+        .padding(.horizontal, 38)
+        .padding(.vertical, 9)
+        .background(AearTheme.coralTintFill(scheme))
     }
 
     private func linkBannerView(_ banner: TranscriptController.LinkBanner) -> some View {
@@ -653,9 +450,9 @@ struct TranscriptTimelineView: View {
             }
             .buttonStyle(.plain)
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 8)
-        .background(AearTheme.ceruleanSoft.opacity(0.5))
+        .padding(.horizontal, 38)
+        .padding(.vertical, 9)
+        .background(AearTheme.ceruleanTintFill(scheme).opacity(0.55))
     }
 
     // MARK: - Speaker Creation Sheet
@@ -693,162 +490,14 @@ struct TranscriptTimelineView: View {
     }
 }
 
-// MARK: - Left Column Rows
-
-private struct TodayLiveListGate: View {
-    @ObservedObject var recorder: RecorderController
-    @ObservedObject var live: LiveTranscriptState
-    let transcript: TranscriptController
-    let isSelected: Bool
-    let onSelect: () -> Void
-
-    var body: some View {
-        if recorder.status == .recording || !live.isEmpty {
-            LiveSidebarRow(
-                live: live,
-                transcript: transcript,
-                isRecording: recorder.status == .recording,
-                isSelected: isSelected,
-                onSelect: onSelect
-            )
-        }
-    }
-}
-
-private struct LiveSidebarRow: View {
-    @ObservedObject var live: LiveTranscriptState
-    let transcript: TranscriptController
-    let isRecording: Bool
-    let isSelected: Bool
-    let onSelect: () -> Void
-
-    var body: some View {
-        Button(action: onSelect) {
-            VStack(alignment: .leading, spacing: 5) {
-                HStack(spacing: 6) {
-                    Circle()
-                        .fill(isRecording ? AearTheme.coralAmber : AearTheme.cerulean)
-                        .frame(width: 7, height: 7)
-                    Text(isRecording ? "正在录制 · 实时字幕" : "刚结束的实时片段")
-                        .font(AearFont.calloutMedium)
-                        .foregroundStyle(.primary)
-                    Spacer()
-                }
-                if let last = live.utterances.last {
-                    Text(last.text)
-                        .font(AearFont.meta)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(2)
-                        .multilineTextAlignment(.leading)
-                } else {
-                    Text("开口后 1–2 秒内将在此实时显示")
-                        .font(AearFont.meta)
-                        .foregroundStyle(.secondary)
-                }
-            }
-            .padding(.horizontal, 11)
-            .padding(.vertical, 9)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(
-                isSelected ? AearTheme.ceruleanSoft : AearTheme.coralAmberSoft.opacity(0.5),
-                in: RoundedRectangle(cornerRadius: 10, style: .continuous)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .strokeBorder(isSelected ? AearTheme.cerulean.opacity(0.5) : AearTheme.coralAmber.opacity(0.25), lineWidth: 1)
-            )
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .onAppear { transcript.beginLiveCaptionDemand() }
-        .onDisappear { transcript.endLiveCaptionDemand() }
-    }
-}
-
-private struct ConversationListRow: View {
-    let meta: ConversationItemMeta
-    var compact: Bool = false
-    let isSelected: Bool
-    let onSelect: () -> Void
-
-    var body: some View {
-        Button(action: onSelect) {
-            VStack(alignment: .leading, spacing: compact ? 3 : 5) {
-                HStack(alignment: .firstTextBaseline, spacing: 6) {
-                    Text(meta.displayTitle)
-                        .font(compact ? AearFont.callout : AearFont.calloutMedium)
-                        .foregroundStyle(.primary)
-                        .lineLimit(1)
-                    Spacer(minLength: 4)
-                    Text(DayTime.durationString(ms: meta.conversation.durationMS))
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
-                        .monospacedDigit()
-                }
-
-                HStack(spacing: 5) {
-                    Text(String(DayTime.clockString(forMS: meta.conversation.startMS).prefix(5)))
-                        .font(.system(size: 11.5, design: .monospaced))
-                        .foregroundStyle(.secondary)
-
-                    if meta.isDualTrackCall {
-                        miniTag("双轨通话", tint: AearTheme.cerulean)
-                    } else if meta.meeting != nil {
-                        miniTag("日历", tint: AearTheme.cerulean)
-                    }
-
-                    if let summary = meta.summary {
-                        let openCount = summary.actionItems.filter { !$0.isDone }.count
-                        if openCount > 0 {
-                            miniTag("\(openCount) 待办", tint: AearTheme.coralAmber)
-                        } else {
-                            miniTag("纪要", tint: Color(red: 0.16, green: 0.68, blue: 0.56))
-                        }
-                    }
-
-                    Spacer()
-                }
-
-                if !compact && !meta.previewText.isEmpty {
-                    Text(meta.previewText)
-                        .font(AearFont.meta)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(2)
-                        .multilineTextAlignment(.leading)
-                }
-            }
-            .padding(.horizontal, 11)
-            .padding(.vertical, compact ? 7 : 10)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(
-                isSelected ? AearTheme.ceruleanSoft : Color.primary.opacity(0.025),
-                in: RoundedRectangle(cornerRadius: 10, style: .continuous)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .strokeBorder(isSelected ? AearTheme.cerulean.opacity(0.45) : Color.primary.opacity(0.05), lineWidth: 1)
-            )
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-    }
-
-    private func miniTag(_ title: String, tint: Color) -> some View {
-        Text(title)
-            .font(.system(size: 10.5, weight: .medium))
-            .foregroundStyle(tint)
-            .padding(.horizontal, 6)
-            .padding(.vertical, 1)
-            .background(tint.opacity(0.12), in: Capsule())
-    }
-}
-
-// MARK: - Right Detail Panes
+// MARK: - Borderless Pure Porcelain Document Pane
 
 private struct ConversationDetailPane: View {
+    @Environment(\.colorScheme) private var scheme
     let meta: ConversationItemMeta
+    @ObservedObject var recorder: RecorderController
     let transcript: TranscriptController
-    let copilot: CopilotCoordinator
+    @ObservedObject var copilot: CopilotCoordinator
     let isRefining: Bool
     let isSummarizing: Bool
     let nowPlayingID: Int64?
@@ -856,6 +505,7 @@ private struct ConversationDetailPane: View {
     let isPlayerSingleSentence: Bool
     let speakers: [SpeakerRecord]
     let hasSelfVoiceprint: Bool
+    let userAliases: [String]
     let onTagTarget: (TimelineTaggingTarget) -> Void
     let onEnrollSelf: () -> Void
 
@@ -865,124 +515,140 @@ private struct ConversationDetailPane: View {
     @State private var annotationDraft = ""
     @State private var isTranscriptExpanded = true
 
+    private var conversationDay: String {
+        meta.conversation.segments.first?.day ?? transcript.day
+    }
+
+    private var isPinnedToPrep: Bool {
+        copilot.isConversationPinned(day: conversationDay, conversationStartMS: meta.conversation.startMS)
+    }
+
+    private var hasTranslation: Bool {
+        meta.conversation.segments.contains {
+            ($0.translatedText?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+        }
+    }
+
     var body: some View {
         let attendees = meta.meeting?.attendees ?? []
-        VStack(spacing: 0) {
-            detailHeader(attendees: attendees)
-            Divider().opacity(0.35)
+        ScrollViewReader { proxy in
+            ScrollView {
+                VStack(alignment: .leading, spacing: 0) {
+                    // 1. Minimal Tahoe top tools bar (comfortably below hiddenTitleBar drag zone)
+                    toolsBar(attendees: attendees)
 
-            ScrollViewReader { proxy in
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 14) {
-                        if let summary = meta.summary {
-                            summaryCard(summary)
-                        } else if !meta.isNoiseSnippet {
-                            summarizePromptBar
-                        }
+                    // 2. Hero Title + Semantic Metadata Row
+                    VStack(alignment: .leading, spacing: 9) {
+                        Text(meta.displayTitle)
+                            .font(AearFont.heroTitle)
+                            .foregroundStyle(.primary)
+                            .lineLimit(2)
+                            .fixedSize(horizontal: false, vertical: true)
 
-                        if !meta.notes.isEmpty || isAnnotating {
-                            notesSection
-                        }
+                        HStack(spacing: 8) {
+                            Text(subtitleLine)
+                                .font(.system(size: 13))
+                                .foregroundStyle(AearTheme.secondaryInk(scheme))
+                                .monospacedDigit()
 
-                        transcriptHeader
-
-                        if isTranscriptExpanded {
-                            ForEach(meta.conversation.segments) { segment in
-                                TimelineSentenceRow(
-                                    segment: segment,
-                                    transcript: transcript,
-                                    conversation: meta.conversation,
-                                    attendees: attendees,
-                                    speakers: speakers,
-                                    hasSelfVoiceprint: hasSelfVoiceprint,
-                                    isPlaying: nowPlayingID == segment.id,
-                                    isPlayerPlaying: isPlayerPlaying,
-                                    isPlayerSingleSentence: isPlayerSingleSentence,
-                                    onTagSegment: { onTagTarget(.segment(segment)) },
-                                    onEnrollSelf: onEnrollSelf
-                                )
+                            if transcript.readiness == .ready {
+                                TahoeTagPill(text: "本地就绪", style: .green, showDot: true)
+                            }
+                            if meta.isDualTrackCall {
+                                TahoeTagPill(text: "双轨通话", style: .blue)
+                            }
+                            if hasTranslation {
+                                TahoeTagPill(text: "含英文同传", style: .neutral)
+                            }
+                            if meta.isAmbientBystander {
+                                TahoeTagPill(text: "旁听", style: .neutral)
+                                    .help("未检测到「我」发言，已自动跳过 AI 总结与待办提取")
                             }
                         }
                     }
-                    .padding(.horizontal, 26)
-                    .padding(.top, 18)
-                    .padding(.bottom, transcript.player.segment != nil ? 92 : 28)
-                }
-                .onChange(of: nowPlayingID) { _, id in
-                    guard let id, isPlayerPlaying, isTranscriptExpanded else { return }
-                    withAnimation(.easeInOut(duration: 0.2)) {
-                        proxy.scrollTo(id, anchor: .center)
+                    .padding(.top, 4)
+
+                    // 3. Borderless Section: Core Summary (核心结论)
+                    if let summary = meta.summary {
+                        summarySection(summary)
+                        if !summary.actionItems.isEmpty {
+                            actionItemsSection(summary)
+                        }
+                    } else if !meta.isNoiseSnippet {
+                        summarizePromptSection
                     }
+
+                    // 4. Optional Borderless Section: My Notes (我的要点)
+                    if !meta.notes.isEmpty || isAnnotating {
+                        notesSection
+                    }
+
+                    // 5. Borderless Section: Transcript (原话逐字稿)
+                    transcriptSection(attendees: attendees)
+                }
+                .frame(maxWidth: 880, alignment: .leading)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 38)
+                .padding(.top, 22)
+                .padding(.bottom, transcript.player.segment != nil ? 96 : 36)
+            }
+            .onChange(of: nowPlayingID) { _, id in
+                guard let id, isPlayerPlaying, isTranscriptExpanded else { return }
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    proxy.scrollTo(id, anchor: .center)
                 }
             }
         }
     }
 
-    private func detailHeader(attendees: [String]) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(alignment: .center, spacing: 12) {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(meta.displayTitle)
-                        .font(.system(size: 20, weight: .bold))
-                        .lineLimit(1)
+    // MARK: - Top Minimal Tools Bar
 
-                    HStack(spacing: 8) {
-                        Text("\(shortTime(meta.conversation.startMS)) – \(shortTime(meta.conversation.endMS))")
-                            .font(AearFont.meta)
-                            .foregroundStyle(.secondary)
-                            .monospacedDigit()
-                        Text("· \(DayTime.durationString(ms: meta.conversation.durationMS))")
-                            .font(AearFont.meta)
-                            .foregroundStyle(.secondary)
-                        if meta.isDualTrackCall {
-                            Text("双轨通话")
-                                .font(.system(size: 11, weight: .medium))
-                                .foregroundStyle(AearTheme.cerulean)
-                                .padding(.horizontal, 7)
-                                .padding(.vertical, 2)
-                                .background(AearTheme.ceruleanSoft, in: Capsule())
-                        }
-                        if let source = meta.sourceBadge {
-                            Label(source.label, systemImage: source.symbol)
-                                .font(.system(size: 11, weight: .medium))
-                                .foregroundStyle(AearTheme.cerulean)
-                                .padding(.horizontal, 7)
-                                .padding(.vertical, 2)
-                                .background(AearTheme.ceruleanSoft, in: Capsule())
-                                .help(source.help)
-                        }
-                        if meta.isAmbientBystander {
-                            Text("旁听")
-                                .font(.system(size: 11))
-                                .foregroundStyle(.secondary)
-                                .padding(.horizontal, 7)
-                                .padding(.vertical, 2)
-                                .background(Color.primary.opacity(0.06), in: Capsule())
-                                .help("未检测到「我」发言，已自动跳过 AI 总结与待办提取")
-                        }
-                    }
-                }
-
-                Spacer(minLength: 10)
-
-                Button("加入备战") {
-                    copilot.pinConversationToActiveProfile(
-                        day: meta.conversation.segments.first?.day ?? transcript.day,
-                        conversationStartMS: meta.conversation.startMS,
-                        title: meta.displayTitle
-                    )
-                }
-                .controlSize(.small)
-                .help("把这场对话加入副驾当前的备战预设")
-            }
-            detailActions(attendees: attendees)
-        }
-        .padding(.horizontal, 26)
-        .padding(.vertical, 14)
-    }
-
-    private func detailActions(attendees: [String]) -> some View {
+    private func toolsBar(attendees: [String]) -> some View {
         HStack(spacing: 8) {
+            HStack(spacing: 7) {
+                if recorder.status == .recording {
+                    RecordingDot(status: .recording, size: 7)
+                    Text(recorder.activeMeeting.map { "\($0.app.displayName) · 双轨分声道录制中" } ?? "正在录制 · 离线转写中")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(AearTheme.secondaryInk(scheme))
+                } else {
+                    Circle()
+                        .fill(AearTheme.pineGreen)
+                        .frame(width: 7, height: 7)
+                    Text(recorder.status == .standby ? "静默监听通话中 · 本地就绪" : "本机离线记录")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(AearTheme.secondaryInk(scheme))
+                }
+            }
+
+            Spacer(minLength: 10)
+
+            // Primary Tahoe pill action: 加入备战
+            Button {
+                copilot.togglePinConversationToActiveProfile(
+                    day: conversationDay,
+                    conversationStartMS: meta.conversation.startMS,
+                    title: meta.displayTitle
+                )
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: isPinnedToPrep ? "checkmark" : "sparkles")
+                        .font(.system(size: 11.5, weight: .semibold))
+                    Text(isPinnedToPrep ? "已加入备战" : "加入备战")
+                        .font(.system(size: 12.5, weight: .medium))
+                }
+                .foregroundStyle(isPinnedToPrep ? AearTheme.pineGreenInk(scheme) : AearTheme.neutralPillInk(scheme))
+                .padding(.horizontal, 11)
+                .padding(.vertical, 5.5)
+                .background(
+                    isPinnedToPrep ? AearTheme.pineGreenTintFill(scheme) : AearTheme.subtleFill(scheme),
+                    in: Capsule()
+                )
+            }
+            .buttonStyle(.plain)
+            .help(isPinnedToPrep ? "已关联到当前会前备战预设，点击移出" : "把这场会议加入副驾的会前备战知识库")
+
+            // Generate / Regenerate AI summary pill
             Button {
                 transcript.summarizeConversation(meta.conversation)
             } label: {
@@ -990,21 +656,25 @@ private struct ConversationDetailPane: View {
                     if isSummarizing {
                         ProgressView().controlSize(.mini)
                     } else {
-                        Image(systemName: "sparkles")
-                            .font(.system(size: 12, weight: .semibold))
+                        Image(systemName: "wand.and.stars")
+                            .font(.system(size: 11.5, weight: .semibold))
                     }
                     Text(meta.summary == nil ? "AI 纪要" : "重生成")
-                        .font(AearFont.metaMedium)
+                        .font(.system(size: 12.5, weight: .medium))
                 }
-                .foregroundStyle(meta.summary == nil ? Color.white : AearTheme.cerulean)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
-                .background(meta.summary == nil ? AearTheme.cerulean : AearTheme.ceruleanSoft, in: Capsule())
+                .foregroundStyle(meta.summary == nil ? Color.white : AearTheme.ceruleanInk(scheme))
+                .padding(.horizontal, 11)
+                .padding(.vertical, 5.5)
+                .background(
+                    meta.summary == nil ? AearTheme.cerulean : AearTheme.ceruleanTintFill(scheme),
+                    in: Capsule()
+                )
             }
             .buttonStyle(.plain)
             .disabled(isSummarizing)
-            .help("AI 生成纪要、要点与待办")
+            .help("AI 生成核心结论与待办")
 
+            // Quick note button
             Button {
                 if isAnnotating {
                     isAnnotating = false
@@ -1013,15 +683,16 @@ private struct ConversationDetailPane: View {
                     isAnnotating = true
                 }
             } label: {
-                Label("记要点", systemImage: "square.and.pencil")
-                    .font(AearFont.metaMedium)
-                    .foregroundStyle(isAnnotating ? AearTheme.cerulean : .primary)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
-                    .background(Color.primary.opacity(0.055), in: Capsule())
+                Image(systemName: "square.and.pencil")
+                    .font(.system(size: 13.5, weight: .medium))
+                    .foregroundStyle(isAnnotating ? AearTheme.cerulean : AearTheme.secondaryInk(scheme))
+                    .frame(width: 30, height: 30)
+                    .background(isAnnotating ? AearTheme.ceruleanTintFill(scheme) : Color.clear, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
             }
             .buttonStyle(.plain)
+            .help("给本场记录添加要点批注")
 
+            // Copy full content icon button
             Button {
                 let payload = meta.summary != nil
                     ? transcript.formatFullConversationMarkdown(meta)
@@ -1030,22 +701,37 @@ private struct ConversationDetailPane: View {
                 copied = true
                 DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) { copied = false }
             } label: {
-                Label(copied ? "已复制" : (meta.summary != nil ? "复制全文" : "复制原话"), systemImage: copied ? "checkmark" : "doc.on.doc")
-                    .font(AearFont.metaMedium)
-                    .foregroundStyle(copied ? AearTheme.cerulean : .primary)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
-                    .background(Color.primary.opacity(0.055), in: Capsule())
+                Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                    .font(.system(size: 13.5, weight: .medium))
+                    .foregroundStyle(copied ? AearTheme.pineGreen : AearTheme.secondaryInk(scheme))
+                    .frame(width: 30, height: 30)
             }
             .buttonStyle(.plain)
-            .help(meta.summary != nil ? "复制完整 AI 纪要与原话逐字稿" : "复制本场原话逐字稿")
+            .help(meta.summary != nil ? "复制完整 AI 纪要与原话" : "复制本场原话逐字稿")
 
+            // Stealth Copilot HUD quick toggle icon (⌥⌘E)
+            Button {
+                copilot.toggleHUD()
+            } label: {
+                Image(systemName: "waveform")
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundStyle(copilot.isHUDVisible ? AearTheme.cerulean : AearTheme.secondaryInk(scheme))
+                    .frame(width: 30, height: 30)
+                    .background(
+                        copilot.isHUDVisible ? AearTheme.ceruleanTintFill(scheme) : Color.clear,
+                        in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    )
+            }
+            .buttonStyle(.plain)
+            .help(copilot.isHUDVisible ? "隐藏防投屏耳返（⌥⌘E）" : "显示防投屏耳返（⌥⌘E）")
+
+            // Overflow actions menu
             Menu {
                 if let summary = meta.summary {
                     Button {
                         copyText(TranscriptController.formatSummaryText(
                             title: meta.displayTitle,
-                            day: meta.conversation.segments.first?.day ?? transcript.day,
+                            day: conversationDay,
                             startMS: meta.conversation.startMS,
                             endMS: meta.conversation.endMS,
                             summary: summary,
@@ -1096,59 +782,73 @@ private struct ConversationDetailPane: View {
                 }
             } label: {
                 Image(systemName: "ellipsis")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(.secondary)
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundStyle(AearTheme.secondaryInk(scheme))
                     .frame(width: 28, height: 28)
-                    .background(Color.primary.opacity(0.055), in: Circle())
             }
             .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
             .fixedSize()
         }
+        .padding(.bottom, 16)
     }
 
-    private var summarizePromptBar: some View {
-        HStack(spacing: 10) {
-            Image(systemName: "sparkles")
-                .font(.system(size: 13, weight: .semibold))
-                .foregroundStyle(AearTheme.cerulean)
-            Text("还没有为这场记录生成 AI 纪要与待办")
-                .font(AearFont.callout)
-                .foregroundStyle(.secondary)
-            Spacer()
-            Button(isSummarizing ? "正在生成…" : "立即生成") {
-                transcript.summarizeConversation(meta.conversation)
-            }
-            .buttonStyle(.borderedProminent)
-            .tint(AearTheme.cerulean)
-            .controlSize(.small)
-            .disabled(isSummarizing)
+    private var subtitleLine: String {
+        var parts: [String] = []
+        if let source = meta.sourceBadge {
+            parts.append(source.label)
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
-        .background(AearTheme.cerulean.opacity(0.05), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(AearTheme.cerulean.opacity(0.16), lineWidth: 1)
-        )
+        parts.append("\(shortTime(meta.conversation.startMS)) – \(shortTime(meta.conversation.endMS))")
+        parts.append(DayTime.durationString(ms: meta.conversation.durationMS))
+        return parts.joined(separator: " · ")
     }
 
-    private func summaryCard(_ summary: ConversationSummaryRecord) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 6) {
+    // MARK: - Section 1: Core Summary (Borderless)
+
+    private var summarizePromptSection: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            sectionDivider
+            HStack(spacing: 10) {
                 Image(systemName: "sparkles")
-                    .font(.system(size: 12, weight: .semibold))
+                    .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(AearTheme.cerulean)
-                Text("AI 纪要")
-                    .font(AearFont.calloutMedium)
-                    .foregroundStyle(.primary)
-                Text("· \(summary.model)")
-                    .font(AearFont.meta)
-                    .foregroundStyle(.secondary)
+                Text("还没有为这场记录提取核心结论与待办")
+                    .font(AearFont.callout)
+                    .foregroundStyle(AearTheme.secondaryInk(scheme))
                 Spacer()
+                Button {
+                    transcript.summarizeConversation(meta.conversation)
+                } label: {
+                    Text(isSummarizing ? "正在生成…" : "立即生成")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 5)
+                        .background(AearTheme.cerulean, in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .disabled(isSummarizing)
+            }
+            .padding(.top, 16)
+        }
+    }
+
+    private func summarySection(_ summary: ConversationSummaryRecord) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            sectionDivider
+
+            HStack(spacing: 8) {
+                Text("核心结论")
+                    .font(AearFont.sectionTitle)
+                Text(summary.model)
+                    .font(AearFont.meta)
+                    .foregroundStyle(AearTheme.secondaryInk(scheme).opacity(0.75))
+                Spacer()
+
                 Button {
                     copyText(TranscriptController.formatSummaryText(
                         title: meta.displayTitle,
-                        day: meta.conversation.segments.first?.day ?? transcript.day,
+                        day: conversationDay,
                         startMS: meta.conversation.startMS,
                         endMS: meta.conversation.endMS,
                         summary: summary,
@@ -1158,126 +858,132 @@ private struct ConversationDetailPane: View {
                     DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) { copiedSummary = false }
                 } label: {
                     Label(copiedSummary ? "已复制纪要" : "复制纪要", systemImage: copiedSummary ? "checkmark" : "doc.on.doc")
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundStyle(AearTheme.cerulean)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 3)
-                        .background(AearTheme.ceruleanSoft, in: Capsule())
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(copiedSummary ? AearTheme.pineGreenInk(scheme) : AearTheme.ceruleanInk(scheme))
                 }
                 .buttonStyle(.plain)
-                .help("一键复制结构化纪要、要点与待办，可直接粘贴发群")
-
-                Button {
-                    transcript.summarizeConversation(meta.conversation)
-                } label: {
-                    Image(systemName: "arrow.clockwise")
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(.secondary)
-                }
-                .buttonStyle(.plain)
-                .help("重新生成 AI 纪要")
+                .help("一键复制结构化纪要，适合发群")
 
                 Button {
                     transcript.deleteConversationSummary(for: meta.conversation)
                 } label: {
                     Image(systemName: "xmark")
                         .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(AearTheme.secondaryInk(scheme))
                 }
                 .buttonStyle(.plain)
                 .help("移除这条 AI 纪要")
             }
+            .padding(.top, 16)
 
             if !summary.summary.isEmpty {
                 Text(summary.summary)
                     .font(AearFont.body)
-                    .foregroundStyle(.primary.opacity(0.94))
-                    .lineSpacing(3)
+                    .foregroundStyle(.primary)
+                    .lineSpacing(5)
                     .textSelection(.enabled)
             }
 
             if !summary.keyPoints.isEmpty {
-                VStack(alignment: .leading, spacing: 4) {
+                VStack(alignment: .leading, spacing: 6) {
                     ForEach(summary.keyPoints, id: \.self) { point in
-                        HStack(alignment: .firstTextBaseline, spacing: 6) {
-                            Text("•")
-                                .font(AearFont.callout)
-                                .foregroundStyle(AearTheme.cerulean)
+                        HStack(alignment: .firstTextBaseline, spacing: 8) {
+                            Circle()
+                                .fill(AearTheme.cerulean.opacity(0.65))
+                                .frame(width: 4.5, height: 4.5)
+                                .offset(y: -2)
                             Text(point)
                                 .font(AearFont.callout)
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(AearTheme.secondaryInk(scheme))
+                                .lineSpacing(4)
                                 .textSelection(.enabled)
                         }
                     }
                 }
+                .padding(.top, 2)
             }
+        }
+    }
 
-            if !summary.actionItems.isEmpty {
-                Divider().opacity(0.3)
-                VStack(alignment: .leading, spacing: 6) {
-                    ForEach(summary.actionItems) { item in
-                        HStack(alignment: .firstTextBaseline, spacing: 8) {
-                            Button {
+    // MARK: - Section 2: Action Items (Borderless Hairline Section)
+
+    private func actionItemsSection(_ summary: ConversationSummaryRecord) -> some View {
+        let openCount = summary.actionItems.filter { !$0.isDone }.count
+        return VStack(alignment: .leading, spacing: 10) {
+            sectionDivider
+
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text("待办")
+                    .font(AearFont.sectionTitle)
+                Text(openCount > 0 ? "\(openCount) 条未完成" : "已全部完成")
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundStyle(openCount > 0 ? AearTheme.secondaryInk(scheme) : AearTheme.pineGreenInk(scheme))
+            }
+            .padding(.top, 16)
+
+            VStack(alignment: .leading, spacing: 9) {
+                ForEach(summary.actionItems) { item in
+                    HStack(alignment: .top, spacing: 10) {
+                        TahoeCheckbox(isChecked: item.isDone) {
+                            withAnimation(.easeInOut(duration: 0.14)) {
                                 transcript.toggleActionItem(in: summary, item: item)
+                            }
+                        }
+                        .padding(.top, 2)
+
+                        TahoeTagPill(
+                            text: item.isDone ? "已完成 · \(item.owner)" : item.owner,
+                            style: item.isDone ? .green : (item.owner == "我" ? .blue : .neutral)
+                        )
+                        .padding(.top, 1)
+
+                        Text(item.task)
+                            .font(AearFont.callout)
+                            .foregroundStyle(item.isDone ? AearTheme.secondaryInk(scheme) : .primary)
+                            .strikethrough(item.isDone, color: AearTheme.secondaryInk(scheme))
+                            .lineSpacing(3.5)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .textSelection(.enabled)
+
+                        Spacer(minLength: 8)
+
+                        if let ms = item.timeMS {
+                            Button {
+                                transcript.jumpToTimeMS(ms, segmentID: item.segmentID, in: meta.conversation)
                             } label: {
-                                Image(systemName: item.isDone ? "checkmark.circle.fill" : "circle")
-                                    .font(.system(size: 14))
-                                    .foregroundStyle(item.isDone ? AearTheme.cerulean : Color.secondary.opacity(0.75))
+                                HStack(spacing: 3) {
+                                    Image(systemName: "play.fill").font(.system(size: 8))
+                                    Text(DayTime.clockString(forMS: ms)).font(AearFont.mono)
+                                }
+                                .foregroundStyle(AearTheme.ceruleanInk(scheme))
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2.5)
+                                .background(AearTheme.ceruleanTintFill(scheme), in: Capsule())
                             }
                             .buttonStyle(.plain)
-                            .help(item.isDone ? "标记为未完成" : "标记为已完成")
-
-                            Text(item.owner)
-                                .font(AearFont.metaMedium)
-                                .foregroundStyle(item.isDone ? .secondary : AearTheme.cerulean)
-                                .padding(.horizontal, 7)
-                                .padding(.vertical, 2)
-                                .background(item.isDone ? Color.primary.opacity(0.05) : AearTheme.ceruleanSoft, in: Capsule())
-
-                            Text(item.task)
-                                .font(AearFont.callout)
-                                .foregroundStyle(item.isDone ? .secondary : .primary)
-                                .strikethrough(item.isDone, color: .secondary)
-                                .textSelection(.enabled)
-
-                            Spacer(minLength: 6)
-
-                            if let ms = item.timeMS {
-                                Button {
-                                    transcript.jumpToTimeMS(ms, segmentID: item.segmentID, in: meta.conversation)
-                                } label: {
-                                    HStack(spacing: 3) {
-                                        Image(systemName: "play.fill").font(.system(size: 8))
-                                        Text(DayTime.clockString(forMS: ms)).font(AearFont.mono)
-                                    }
-                                    .foregroundStyle(AearTheme.cerulean)
-                                    .padding(.horizontal, 7)
-                                    .padding(.vertical, 2)
-                                    .background(AearTheme.cerulean.opacity(0.10), in: Capsule())
-                                }
-                                .buttonStyle(.plain)
-                                .help("点击回听此处原音")
-                            }
+                            .help("点击回听此处原音")
                         }
                     }
                 }
             }
         }
-        .padding(16)
-        .background(AearTheme.cerulean.opacity(0.055), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .strokeBorder(AearTheme.cerulean.opacity(0.18), lineWidth: 1)
-        )
     }
 
+    // MARK: - Section 3: My Notes
+
     private var notesSection: some View {
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: 8) {
+            sectionDivider
+
+            Text("要点批注")
+                .font(AearFont.sectionTitle)
+                .padding(.top, 16)
+
             ForEach(meta.notes) { note in
-                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
                     Image(systemName: "pin.fill")
                         .font(.system(size: 10))
-                        .foregroundStyle(Color(red: 0.90, green: 0.52, blue: 0.14))
+                        .foregroundStyle(AearTheme.coralAmber)
                     Text(note.text)
                         .font(AearFont.callout)
                         .textSelection(.enabled)
@@ -1286,20 +992,24 @@ private struct ConversationDetailPane: View {
                         transcript.deleteNote(note)
                     } label: {
                         Image(systemName: "xmark")
-                            .font(.system(size: 10))
-                            .foregroundStyle(.secondary)
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(AearTheme.secondaryInk(scheme))
                     }
                     .buttonStyle(.plain)
                 }
-                .padding(.horizontal, 11)
-                .padding(.vertical, 7)
-                .background(Color(red: 0.97, green: 0.72, blue: 0.24).opacity(0.10), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(AearTheme.coralTintFill(scheme).opacity(0.65), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
             }
 
             if isAnnotating {
                 HStack(spacing: 8) {
-                    TextField("输入本场会议要点 / 结论 / 待办…", text: $annotationDraft)
-                        .textFieldStyle(.roundedBorder)
+                    TextField("输入本场会议要点 / 结论 / 备忘…", text: $annotationDraft)
+                        .textFieldStyle(.plain)
+                        .font(AearFont.callout)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .background(AearTheme.subtleFill(scheme), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                         .onSubmit { saveAnnotation() }
                     Button("保存", action: saveAnnotation)
                         .buttonStyle(.borderedProminent)
@@ -1311,28 +1021,66 @@ private struct ConversationDetailPane: View {
         }
     }
 
-    private var transcriptHeader: some View {
-        Button {
-            withAnimation(.easeInOut(duration: 0.16)) {
-                isTranscriptExpanded.toggle()
+    // MARK: - Section 4: Two-Column Bilingual Transcript
+
+    private func transcriptSection(attendees: [String]) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            sectionDivider
+
+            Button {
+                withAnimation(.easeInOut(duration: 0.16)) {
+                    isTranscriptExpanded.toggle()
+                }
+            } label: {
+                HStack(spacing: 7) {
+                    Text("原话逐字稿")
+                        .font(AearFont.sectionTitle)
+                        .foregroundStyle(.primary)
+                    Text("\(meta.conversation.segments.count) 句")
+                        .font(AearFont.meta)
+                        .foregroundStyle(AearTheme.secondaryInk(scheme))
+                    Image(systemName: isTranscriptExpanded ? "chevron.down" : "chevron.right")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(AearTheme.secondaryInk(scheme))
+                    Spacer()
+                    Label("点击时间回听原声", systemImage: "waveform")
+                        .font(.system(size: 12))
+                        .foregroundStyle(AearTheme.secondaryInk(scheme))
+                }
+                .padding(.top, 16)
+                .contentShape(Rectangle())
             }
-        } label: {
-            HStack(spacing: 6) {
-                Text("原话逐字稿 · \(meta.conversation.segments.count) 句")
-                    .font(AearFont.metaMedium)
-                    .foregroundStyle(.secondary)
-                Image(systemName: isTranscriptExpanded ? "chevron.down" : "chevron.right")
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(.secondary)
-                Spacer()
-                Text("点击任意句从此处连续播放")
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary.opacity(0.75))
+            .buttonStyle(.plain)
+
+            if isTranscriptExpanded {
+                LazyVStack(alignment: .leading, spacing: 6) {
+                    ForEach(meta.conversation.segments) { segment in
+                        TimelineSentenceRow(
+                            segment: segment,
+                            transcript: transcript,
+                            conversation: meta.conversation,
+                            attendees: attendees,
+                            speakers: speakers,
+                            hasSelfVoiceprint: hasSelfVoiceprint,
+                            userAliases: userAliases,
+                            isPlaying: nowPlayingID == segment.id,
+                            isPlayerPlaying: isPlayerPlaying,
+                            isPlayerSingleSentence: isPlayerSingleSentence,
+                            onTagSegment: { onTagTarget(.segment(segment)) },
+                            onEnrollSelf: onEnrollSelf
+                        )
+                    }
+                }
+                .padding(.top, 2)
             }
-            .padding(.top, 4)
-            .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+    }
+
+    private var sectionDivider: some View {
+        Rectangle()
+            .fill(AearTheme.hairline(scheme))
+            .frame(height: 1)
+            .padding(.top, 18)
     }
 
     private func saveAnnotation() {
@@ -1351,7 +1099,7 @@ private struct ConversationDetailPane: View {
     }
 
     private func exportMarkdown(_ meta: ConversationItemMeta) {
-        let dayKey = meta.conversation.segments.first?.day ?? transcript.day
+        let dayKey = conversationDay
         let sanitizedTitle = meta.displayTitle
             .replacingOccurrences(of: "/", with: "-")
             .replacingOccurrences(of: ":", with: "-")
@@ -1366,111 +1114,134 @@ private struct ConversationDetailPane: View {
     }
 }
 
+// MARK: - Live & Standalone Notes & Empty Panes
+
 private struct LiveDetailPane: View {
+    @Environment(\.colorScheme) private var scheme
+    @ObservedObject var recorder: RecorderController
     @ObservedObject var live: LiveTranscriptState
     let transcript: TranscriptController
+    @ObservedObject var copilot: CopilotCoordinator
     @State private var copied = false
 
     var body: some View {
-        VStack(spacing: 0) {
-            HStack {
-                HStack(spacing: 8) {
-                    Circle().fill(AearTheme.coralAmber).frame(width: 9, height: 9)
+        ScrollView {
+            VStack(alignment: .leading, spacing: 0) {
+                HStack(spacing: 10) {
+                    RecordingDot(status: recorder.status, size: 8)
                     Text("实时转写中")
-                        .font(.system(size: 20, weight: .bold))
-                    Text("· 封块或挂断后自动精校并生成纪要")
-                        .font(AearFont.meta)
-                        .foregroundStyle(.secondary)
-                }
-                Spacer()
-                Button {
-                    let count = transcript.copyRecent(minutes: 5)
-                    copied = count > 0
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) { copied = false }
-                } label: {
-                    Label(copied ? "已复制" : "复制近 5 分钟", systemImage: copied ? "checkmark" : "doc.on.doc")
-                        .font(AearFont.metaMedium)
-                        .foregroundStyle(AearTheme.cerulean)
-                        .padding(.horizontal, 11)
-                        .padding(.vertical, 6)
-                        .background(AearTheme.ceruleanSoft, in: Capsule())
-                }
-                .buttonStyle(.plain)
-            }
-            .padding(.horizontal, 26)
-            .padding(.vertical, 16)
+                        .font(AearFont.heroTitle)
+                    TahoeTagPill(text: "实时双语", style: .orange)
+                    Spacer()
 
-            Divider().opacity(0.35)
+                    Button {
+                        let count = transcript.copyRecent(minutes: 5)
+                        copied = count > 0
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) { copied = false }
+                    } label: {
+                        Label(copied ? "已复制" : "复制近 5 分钟", systemImage: copied ? "checkmark" : "doc.on.doc")
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundStyle(AearTheme.ceruleanInk(scheme))
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 6)
+                            .background(AearTheme.ceruleanTintFill(scheme), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
 
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 8) {
+                    Button {
+                        copilot.toggleHUD()
+                    } label: {
+                        Label(copilot.isHUDVisible ? "隐藏耳返" : "打开耳返副驾", systemImage: "waveform")
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 6)
+                            .background(AearTheme.cerulean, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                Text("封块或挂断后自动精校并生成结构化纪要与待办。")
+                    .font(.system(size: 13))
+                    .foregroundStyle(AearTheme.secondaryInk(scheme))
+                    .padding(.top, 6)
+
+                Rectangle()
+                    .fill(AearTheme.hairline(scheme))
+                    .frame(height: 1)
+                    .padding(.vertical, 18)
+
+                LazyVStack(alignment: .leading, spacing: 10) {
                     if live.isEmpty {
                         Text("正在监听麦克风 / 通话声音，开口后 1–2 秒内会逐句显示在这里…")
                             .font(AearFont.body)
-                            .foregroundStyle(.secondary)
-                            .padding(.top, 24)
+                            .foregroundStyle(AearTheme.secondaryInk(scheme))
+                            .padding(.top, 12)
                     } else {
                         ForEach(live.utterances) { item in
                             HStack(alignment: .firstTextBaseline, spacing: 12) {
                                 Text(DayTime.clockString(forMS: item.startMS))
                                     .font(AearFont.mono)
-                                    .foregroundStyle(item.isFinal ? Color.secondary : AearTheme.cerulean)
-                                    .frame(width: 74, alignment: .leading)
+                                    .foregroundStyle(item.isFinal ? AearTheme.secondaryInk(scheme) : AearTheme.ceruleanInk(scheme))
+                                    .frame(width: 72, alignment: .leading)
                                 Text(item.text)
                                     .font(AearFont.body)
-                                    .foregroundStyle(item.isFinal ? Color.primary : AearTheme.cerulean)
+                                    .foregroundStyle(item.isFinal ? Color.primary : AearTheme.ceruleanInk(scheme))
                                     .textSelection(.enabled)
                                     .frame(maxWidth: .infinity, alignment: .leading)
                             }
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 6)
+                            .padding(.vertical, 4)
                         }
                     }
                 }
-                .padding(.horizontal, 26)
-                .padding(.vertical, 18)
             }
+            .frame(maxWidth: 880, alignment: .leading)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 38)
+            .padding(.top, 26)
+            .padding(.bottom, 36)
         }
     }
 }
 
 private struct StandaloneNotesDetailPane: View {
+    @Environment(\.colorScheme) private var scheme
     let notes: [NoteRecord]
     let transcript: TranscriptController
 
     var body: some View {
-        VStack(spacing: 0) {
-            HStack {
-                HStack(spacing: 8) {
-                    Image(systemName: "square.and.pencil")
-                        .font(.system(size: 16, weight: .semibold))
-                        .foregroundStyle(Color(red: 0.90, green: 0.52, blue: 0.14))
+        ScrollView {
+            VStack(alignment: .leading, spacing: 0) {
+                HStack(spacing: 10) {
                     Text("我的速记")
-                        .font(.system(size: 20, weight: .bold))
-                    Text("· \(notes.count) 条")
-                        .font(AearFont.meta)
-                        .foregroundStyle(.secondary)
+                        .font(AearFont.heroTitle)
+                    TahoeTagPill(text: "\(notes.count) 条", style: .neutral)
+                    Spacer()
+                    Button {
+                        transcript.openQuickNote()
+                    } label: {
+                        Label("记一条", systemImage: "square.and.pencil")
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .background(AearTheme.cerulean, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
                 }
-                Spacer()
-                Button("记一条") {
-                    transcript.openQuickNote()
-                }
-                .buttonStyle(.borderedProminent)
-                .tint(AearTheme.cerulean)
-                .controlSize(.small)
-            }
-            .padding(.horizontal, 26)
-            .padding(.vertical, 16)
 
-            Divider().opacity(0.35)
+                Rectangle()
+                    .fill(AearTheme.hairline(scheme))
+                    .frame(height: 1)
+                    .padding(.vertical, 18)
 
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 8) {
-                    ForEach(notes) { note in
-                        HStack(alignment: .firstTextBaseline, spacing: 10) {
+                LazyVStack(alignment: .leading, spacing: 0) {
+                    ForEach(Array(notes.enumerated()), id: \.element.id) { index, note in
+                        HStack(alignment: .firstTextBaseline, spacing: 12) {
                             Text(DayTime.clockString(forMS: note.createdMS))
                                 .font(AearFont.mono)
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(AearTheme.secondaryInk(scheme))
+                                .frame(width: 72, alignment: .leading)
                             Text(note.text)
                                 .font(AearFont.body)
                                 .textSelection(.enabled)
@@ -1480,59 +1251,82 @@ private struct StandaloneNotesDetailPane: View {
                             } label: {
                                 Image(systemName: "trash")
                                     .font(.system(size: 12))
-                                    .foregroundStyle(.secondary)
+                                    .foregroundStyle(AearTheme.secondaryInk(scheme))
                             }
                             .buttonStyle(.plain)
                         }
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 9)
-                        .background(Color(red: 0.97, green: 0.72, blue: 0.24).opacity(0.10), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .padding(.vertical, 12)
+
+                        if index < notes.count - 1 {
+                            Rectangle().fill(AearTheme.hairline(scheme)).frame(height: 1)
+                        }
                     }
                 }
-                .padding(.horizontal, 26)
-                .padding(.vertical, 18)
             }
+            .frame(maxWidth: 880, alignment: .leading)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 38)
+            .padding(.top, 26)
+            .padding(.bottom, 36)
         }
     }
 }
 
 private struct TimelineEmptyMessage: View {
+    @Environment(\.colorScheme) private var scheme
     let inlineFilter: String
     let readiness: TranscriptController.Readiness
     let isToday: Bool
+    @ObservedObject var copilot: CopilotCoordinator
 
     var body: some View {
-        VStack(spacing: 10) {
-            Image(systemName: inlineFilter.isEmpty ? "waveform.and.magnifyingglass" : "magnifyingglass")
-                .font(.system(size: 34, weight: .light))
+        VStack(spacing: 12) {
+            Image(systemName: inlineFilter.isEmpty ? "waveform" : "magnifyingglass")
+                .font(.system(size: 32, weight: .light))
                 .foregroundStyle(AearTheme.cerulean.opacity(0.6))
             if !inlineFilter.isEmpty {
                 Text("当天没有包含「\(inlineFilter)」的内容")
                     .font(AearFont.body)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(AearTheme.secondaryInk(scheme))
             } else if readiness == .ready {
                 Text(isToday ? "接入通话或开始录音后，纪要与原话会按场次出现在这里" : "这一天没有转写文字")
                     .font(AearFont.body)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(AearTheme.secondaryInk(scheme))
+                if isToday {
+                    Button {
+                        copilot.toggleHUD()
+                    } label: {
+                        Label(copilot.isHUDVisible ? "防投屏耳返已开启" : "打开防投屏耳返（⌥⌘E）", systemImage: "eye.slash")
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(AearTheme.ceruleanInk(scheme))
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 7)
+                            .background(AearTheme.ceruleanTintFill(scheme), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .padding(.top, 4)
+                }
             } else {
                 Text("录音先存着，中文语音识别就绪后会自动转写")
                     .font(AearFont.body)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(AearTheme.secondaryInk(scheme))
             }
         }
         .padding()
     }
 }
 
-// MARK: - Transcript Sentence Row
+// MARK: - Two-Column Transcript Sentence Row (`.speech` in `dir-3.html`)
 
 private struct TimelineSentenceRow: View {
+    @Environment(\.colorScheme) private var scheme
     let segment: SegmentRecord
     let transcript: TranscriptController
     let conversation: Conversation
     let attendees: [String]
     let speakers: [SpeakerRecord]
     let hasSelfVoiceprint: Bool
+    let userAliases: [String]
     let isPlaying: Bool
     let isPlayerPlaying: Bool
     let isPlayerSingleSentence: Bool
@@ -1541,58 +1335,110 @@ private struct TimelineSentenceRow: View {
 
     @State private var isHovered = false
 
+    private var isSelfSegment: Bool {
+        segment.speakerID == "spk_self" || segment.displaySpeaker == "我"
+    }
+
+    private var hasTranslation: Bool {
+        !(segment.translatedText?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+    }
+
+    private var mentionsMe: Bool {
+        guard !isSelfSegment, !userAliases.isEmpty else { return false }
+        return SelfMentionDetector.mentionsSelf(in: segment.displayText, aliases: userAliases) != nil
+    }
+
+    private var looksLikeQuestionToMe: Bool {
+        guard !isSelfSegment else { return false }
+        let text = segment.displayText
+        return mentionsMe && (text.contains("？") || text.contains("?") || text.contains("吗") || text.contains("吧"))
+    }
+
     var body: some View {
-        HStack(alignment: .firstTextBaseline, spacing: 12) {
-            Text(DayTime.clockString(forMS: segment.startMS))
-                .font(AearFont.mono)
-                .foregroundStyle(isPlaying ? AearTheme.cerulean : .secondary)
-                .frame(width: 72, alignment: .leading)
+        HStack(alignment: .top, spacing: 10) {
+            // Left column: 72pt monospace timestamp
+            Button {
+                transcript.play(segment)
+            } label: {
+                Text(DayTime.clockString(forMS: segment.startMS))
+                    .font(AearFont.mono)
+                    .foregroundStyle(isPlaying ? AearTheme.ceruleanInk(scheme) : AearTheme.secondaryInk(scheme))
+                    .monospacedDigit()
+                    .frame(width: 72, alignment: .leading)
+                    .padding(.top, 2)
+            }
+            .buttonStyle(.plain)
+            .help("从这句开始连续播放")
 
-            speakerChip
+            // Right column: speaker + semantic tags header + speech text + optional translation
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 6) {
+                    speakerHeaderControl
 
-            HStack(alignment: .firstTextBaseline, spacing: 6) {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(segment.displayText)
-                        .font(AearFont.body)
-                        .foregroundStyle(.primary)
-                    if let translation = segment.translatedText?.trimmingCharacters(in: .whitespacesAndNewlines),
-                       !translation.isEmpty {
-                        Text(translation)
-                            .font(AearFont.callout)
-                            .foregroundStyle(.secondary)
-                            .accessibilityLabel("中文译文，\(translation)")
+                    if segment.speakerSource == .auto && segment.displaySpeaker != nil {
+                        Text("声纹自动认出")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(AearTheme.secondaryInk(scheme).opacity(0.85))
+                    }
+
+                    if looksLikeQuestionToMe {
+                        TahoeTagPill(text: "问你的", style: .blue)
+                    }
+                    if mentionsMe {
+                        TahoeTagPill(text: "点名我", style: .orange)
+                    }
+                    if hasTranslation {
+                        TahoeTagPill(text: "EN 同传", style: .neutral)
+                    }
+                    if segment.isAIRefined {
+                        Image(systemName: "sparkles")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(AearTheme.cerulean.opacity(0.75))
+                            .help("AI 已融合纠错 · 原始转写：\(segment.text)")
+                    }
+
+                    Spacer(minLength: 4)
+
+                    if isHovered || (isPlaying && isPlayerSingleSentence) {
+                        Button {
+                            transcript.play(segment, onlyThis: true)
+                        } label: {
+                            Image(systemName: isPlaying && isPlayerSingleSentence && isPlayerPlaying
+                                  ? "speaker.wave.2.fill" : "play.circle")
+                                .font(.system(size: 14, weight: .medium))
+                                .foregroundStyle(AearTheme.cerulean)
+                        }
+                        .buttonStyle(.plain)
+                        .help("单独听这一句")
                     }
                 }
-                .multilineTextAlignment(.leading)
-                if segment.isAIRefined {
-                    Image(systemName: "sparkles")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(AearTheme.cerulean.opacity(0.75))
-                        .help("AI 已融合纠错 · 原始转写：\(segment.text)")
+
+                Text(segment.displayText)
+                    .font(.system(size: 14.5))
+                    .foregroundStyle(.primary)
+                    .lineSpacing(4)
+                    .multilineTextAlignment(.leading)
+                    .textSelection(.enabled)
+
+                if let translation = segment.translatedText?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !translation.isEmpty {
+                    Text(translation)
+                        .font(AearFont.callout)
+                        .foregroundStyle(AearTheme.secondaryInk(scheme))
+                        .lineSpacing(3.5)
+                        .multilineTextAlignment(.leading)
+                        .textSelection(.enabled)
+                        .accessibilityLabel("中文译文，\(translation)")
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-
-            if isHovered || (isPlaying && isPlayerSingleSentence) {
-                Button {
-                    transcript.play(segment, onlyThis: true)
-                } label: {
-                    Image(systemName: isPlaying && isPlayerSingleSentence && isPlayerPlaying
-                          ? "speaker.wave.2.fill" : "play.circle")
-                        .font(.system(size: 15, weight: .medium))
-                        .foregroundStyle(AearTheme.cerulean)
-                        .frame(width: 24, height: 20)
-                }
-                .buttonStyle(.plain)
-                .help("单独听这一句")
-            } else {
-                Color.clear.frame(width: 24, height: 20)
-            }
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 7)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
         .background(
-            isPlaying ? AearTheme.ceruleanSoft : (isHovered ? Color.primary.opacity(0.04) : Color.clear),
+            isPlaying
+                ? AearTheme.ceruleanTintFill(scheme).opacity(0.8)
+                : (isHovered ? AearTheme.subtleFill(scheme).opacity(0.75) : Color.clear),
             in: RoundedRectangle(cornerRadius: 10, style: .continuous)
         )
         .contentShape(Rectangle())
@@ -1625,7 +1471,7 @@ private struct TimelineSentenceRow: View {
     }
 
     @ViewBuilder
-    private var speakerChip: some View {
+    private var speakerHeaderControl: some View {
         if let speaker = segment.displaySpeaker {
             Menu {
                 if segment.speakerSource == .auto {
@@ -1634,25 +1480,23 @@ private struct TimelineSentenceRow: View {
                 }
                 segmentSpeakerMenuItems
             } label: {
-                SpeakerPill(
-                    speakerID: segment.speakerID,
-                    label: speaker,
-                    isAuto: segment.speakerSource == .auto,
-                    score: segment.speakerScore
-                )
+                Text(speaker)
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(isSelfSegment ? AearTheme.ceruleanInk(scheme) : Color.primary)
             }
             .menuStyle(.button)
             .buttonStyle(.plain)
             .menuIndicator(.hidden)
             .fixedSize()
+            .help(segment.speakerSource == .auto ? "声纹自动认出，点击确认或修改说话人" : "点击修改说话人")
         } else if let suggested = segment.suggestedSpeaker {
             HStack(spacing: 4) {
                 Menu {
                     segmentSpeakerMenuItems
                 } label: {
                     Text("\(suggested)?")
-                        .font(AearFont.metaMedium)
-                        .foregroundStyle(.secondary)
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(AearTheme.secondaryInk(scheme))
                 }
                 .menuStyle(.button)
                 .buttonStyle(.plain)
@@ -1663,9 +1507,9 @@ private struct TimelineSentenceRow: View {
                 } label: {
                     Image(systemName: "checkmark")
                         .font(.system(size: 9, weight: .bold))
-                        .foregroundStyle(AearTheme.cerulean)
+                        .foregroundStyle(AearTheme.pineGreenInk(scheme))
                         .frame(width: 16, height: 16)
-                        .background(AearTheme.ceruleanSoft, in: Circle())
+                        .background(AearTheme.pineGreenTintFill(scheme), in: Circle())
                 }
                 .buttonStyle(.plain)
                 .help("确认是「\(suggested)」")
@@ -1685,29 +1529,23 @@ private struct TimelineSentenceRow: View {
             .padding(.leading, 8)
             .padding(.trailing, 4)
             .padding(.vertical, 2)
-            .background(Color.primary.opacity(0.04), in: Capsule())
-            .overlay(Capsule().strokeBorder(Color.primary.opacity(0.12), style: StrokeStyle(lineWidth: 0.8, dash: [3, 2])))
+            .background(AearTheme.neutralPillFill(scheme), in: Capsule())
             .fixedSize()
-            .help(segment.speakerScore.map { "声纹猜测是「\(suggested)」（相似度 \(Int(($0 * 100).rounded()))%）" } ?? "声纹猜测是「\(suggested)」")
         } else if isHovered || isPlaying {
             Menu {
                 segmentSpeakerMenuItems
             } label: {
-                Label("标注", systemImage: "person.crop.circle.badge.plus")
-                    .font(AearFont.metaMedium)
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3)
-                    .background(Color.primary.opacity(0.05), in: Capsule())
+                Label("标注说话人", systemImage: "person.crop.circle.badge.plus")
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(AearTheme.secondaryInk(scheme))
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background(AearTheme.neutralPillFill(scheme), in: Capsule())
             }
             .menuStyle(.button)
             .buttonStyle(.plain)
             .menuIndicator(.hidden)
             .fixedSize()
-            .frame(minWidth: 62, alignment: .leading)
-            .help("标注这句是谁说的")
-        } else {
-            Color.clear.frame(width: 62, height: 20)
         }
     }
 
@@ -1730,21 +1568,6 @@ private struct TimelineSentenceRow: View {
     private func copyText(_ text: String) {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(text, forType: .string)
-    }
-
-    private func exportMarkdown(_ meta: ConversationItemMeta) {
-        let dayKey = meta.conversation.segments.first?.day ?? transcript.day
-        let sanitizedTitle = meta.displayTitle
-            .replacingOccurrences(of: "/", with: "-")
-            .replacingOccurrences(of: ":", with: "-")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        let panel = NSSavePanel()
-        panel.canCreateDirectories = true
-        panel.nameFieldStringValue = "\(dayKey)-\(sanitizedTitle.isEmpty ? "会议纪要" : sanitizedTitle).md"
-        panel.prompt = "导出"
-        guard panel.runModal() == .OK, let url = panel.url else { return }
-        let content = transcript.formatFullConversationMarkdown(meta)
-        try? content.write(to: url, atomically: true, encoding: .utf8)
     }
 }
 
@@ -1798,6 +1621,7 @@ private struct SpeakerMenuItems: View {
 
 /// Compact banner shown only when speech recognition needs attention.
 struct ReadinessBanner: View {
+    @Environment(\.colorScheme) private var scheme
     @ObservedObject var transcript: TranscriptController
 
     var body: some View {
@@ -1839,9 +1663,9 @@ struct ReadinessBanner: View {
             Spacer()
             actions()
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 8)
-        .background(AearTheme.ceruleanSoft.opacity(0.45))
+        .padding(.horizontal, 38)
+        .padding(.vertical, 9)
+        .background(AearTheme.ceruleanTintFill(scheme).opacity(0.65))
     }
 
     static func openSpeechSettings() {

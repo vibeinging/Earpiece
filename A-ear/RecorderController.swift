@@ -712,6 +712,14 @@ final class RecorderController: ObservableObject {
 
     private func finishedLaunch(initial: AppSettings, recovered: Int, repaired: ChunkIndexRepair.Outcome) {
         refreshInputDevices()
+        if verification.dataDirectory == nil, initial.startAtLogin, !LoginItem.isEnabled {
+            do {
+                try LoginItem.setEnabled(true)
+                log(.loginItem, "已同步注册开机自启登录项")
+            } catch {
+                log(.loginItem, "开机自启同步失败：\(error.localizedDescription)")
+            }
+        }
         if recovered > 0 { log(.recovered, "补压了 \(recovered) 块上次没写完的录音") }
         if !repaired.added.isEmpty { log(.recovered, "索引补上了 \(repaired.added.count) 块录音") }
         if !repaired.missing.isEmpty { log(.error, "\(repaired.missing.count) 块录音的文件找不到了（可能被手动删除）") }

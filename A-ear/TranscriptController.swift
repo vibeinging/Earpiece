@@ -219,6 +219,7 @@ final class TranscriptController: ObservableObject {
 
     private var workspaceTerms: [String] = []
     private var speakerNames: [String] = []
+    private var meetingParticipantNames: [String] = []
     private var quickNotes: [String] = []
     private var glossaryCorrector: GlossaryCorrector?
 
@@ -234,6 +235,7 @@ final class TranscriptController: ObservableObject {
     @Published private(set) var dayMeetings: [CalendarMeeting] = []
     @Published private(set) var calendarAuthorized = false
     private let calendarContext = CalendarContext()
+    private var todayCache: (day: String, meetings: [CalendarMeeting])?
     private var quickNotePanel: QuickNotePanelController?
     private var quickNoteHotkey: GlobalHotkey?
     @Published private(set) var daySummaries: [DaySummary] = []
@@ -325,6 +327,7 @@ final class TranscriptController: ObservableObject {
     let speechEngine: SpeechEngine
     private let audioRouter = LiveAudioRouter()
     private var trackLines: [LiveUtterance.SpeakerTrack: [LiveUtterance]] = [:]
+    var onSpeakerLibraryChanged: (@MainActor () -> Void)?
     var onLiveTurnUpdate: (@MainActor (_ finalized: [LiveUtterance], _ volatile: LiveUtterance?) -> Void)?
     var onChunkTranscribedForTranslation: (@MainActor (_ chunkID: Int64) -> Void)?
     var currentSettingsLLM: LLMSettings { llmSettings }
@@ -662,7 +665,13 @@ final class TranscriptController: ObservableObject {
                 if self.dayNotes != dayNotes { self.dayNotes = dayNotes }
                 self.updateQuickNotes(noteTexts)
                 if self.daySummariesMap != summariesMap { self.daySummariesMap = summariesMap }
-                if self.calendarAuthorized != calendarAuthorized { self.calendarAuthorized = calendarAuthorized }
+                if self.calendarAuthorized != calendarAuthorized {
+                    self.todayCache = nil
+                    self.calendarAuthorized = calendarAuthorized
+                }
+                if calendarAuthorized, targetDay == DayTime.dayKey(forMS: DayTime.nowMS()) {
+                    self.todayCache = (targetDay, dayMeetings)
+                }
                 if self.dayMeetings != dayMeetings { self.dayMeetings = dayMeetings }
                 if self.conversations != convs { self.conversations = convs }
                 if self.conversationItems != items { self.conversationItems = items }
@@ -1060,11 +1069,24 @@ final class TranscriptController: ObservableObject {
         Task { @MainActor [weak self] in
             guard let self else { return }
             let granted = await self.calendarContext.requestAccess()
+            self.todayCache = nil
             self.calendarAuthorized = granted
             if granted {
                 self.dayMeetings = self.calendarContext.meetings(onDay: self.day)
             }
         }
+    }
+
+    func todayCalendarMeetings() -> [CalendarMeeting] {
+        guard calendarContext.isAuthorized else {
+            todayCache = nil
+            return []
+        }
+        let today = DayTime.dayKey(forMS: DayTime.nowMS())
+        if let todayCache, todayCache.day == today { return todayCache.meetings }
+        let meetings = calendarContext.meetings(onDay: today)
+        todayCache = (today, meetings)
+        return meetings
     }
 
     func calendarMeeting(for conversation: Conversation) -> CalendarMeeting? {
@@ -2023,9 +2045,31 @@ final class TranscriptController: ObservableObject {
         rebuildGlossary()
     }
 
+    func updateMeetingParticipantNames(_ names: [String]) {
+        guard names != meetingParticipantNames else { return }
+        meetingParticipantNames = names
+        rebuildGlossary()
+    }
+
+    func liveAudioSamples16k(track: LiveUtterance.SpeakerTrack, from startMS: Int64, to endMS: Int64) -> [Float] {
+        let source: LiveTranscriber
+        switch track {
+        case .peer: source = audioRouter.peerLiveTranscriber
+        case .me: source = audioRouter.meLiveTranscriber
+        case .mixed: source = audioRouter.liveTranscriber
+        }
+        return source.audioSamples16k(from: startMS, to: endMS)
+    }
+
+    func refreshSpeakersFromStore() {
+        loadSpeakers()
+    }
+
     private func rebuildGlossary() {
+        var seen = Set<String>()
+        let names = (speakerNames + meetingParticipantNames).filter { seen.insert($0.lowercased()).inserted }
         updateGlossaryCorrector(GlossaryCorrector(
-            terms: workspaceTerms, speakerNames: speakerNames, quickNotes: quickNotes
+            terms: workspaceTerms, speakerNames: names, quickNotes: quickNotes
         ))
     }
 
@@ -2122,6 +2166,7 @@ final class TranscriptController: ObservableObject {
             rebuildGlossary()
         }
         speakerSampleCounts = (try? store.speakerSampleCounts(model: VoiceprintService.modelName)) ?? [:]
+        onSpeakerLibraryChanged?()
     }
 
     func refreshVoiceprintModelStatus() {
@@ -2354,6 +2399,7 @@ final class TranscriptController: ObservableObject {
         let linker = linker
         Task {
             _ = try? await linker.reject(segment)
+            loadSpeakers()
             reload()
             syncDayTranscriptFile(segment.day)
         }
@@ -2365,6 +2411,7 @@ final class TranscriptController: ObservableObject {
         let linker = linker
         Task {
             try? await linker.undo(banner.outcome)
+            loadSpeakers()
             reload()
             syncDayTranscriptFile(day)
         }
@@ -2394,6 +2441,7 @@ final class TranscriptController: ObservableObject {
             for segment in conversation.segments {
                 lastOutcome = try? await linker.label(segment, as: speaker)
             }
+            loadSpeakers()
             reload()
             if let day = conversation.segments.first?.day {
                 syncDayTranscriptFile(day)
@@ -2669,9 +2717,18 @@ extension TranscriptController {
         ))
         controller.updateWorkspaceGlossaryTerms([])
         precondition(controller.glossaryCorrector?.correct("vexdb coreml") == "vexdb CoreML")
-        try store.renameSpeaker(id: speaker.id, name: "磐维")
-        controller.loadSpeakers()
+        var libraryChanges = 0
+        controller.onSpeakerLibraryChanged = { libraryChanges += 1 }
+        controller.renameSpeaker(speaker, to: "磐维")
+        precondition(libraryChanges == 1)
+        controller.onSpeakerLibraryChanged = nil
         controller.updateQuickNotes([])
+        controller.updateMeetingParticipantNames(["磐维", "Alice", "alice"])
+        precondition(controller.glossaryCorrector == GlossaryCorrector(speakerNames: ["磐维", "Alice"]))
+        controller.updateMeetingParticipantNames([])
+        for track in [LiveUtterance.SpeakerTrack.me, .peer, .mixed] {
+            precondition(controller.liveAudioSamples16k(track: track, from: 0, to: 1000).isEmpty)
+        }
         precondition(controller.glossaryCorrector == GlossaryCorrector(speakerNames: ["磐维"]))
 
         controller.appleReadiness = .notAllowed
@@ -2694,6 +2751,7 @@ extension TranscriptController {
     }
 
     static func testCopilotIntegration() async throws {
+        try await MeetingWindowInspector.testPollingLifecycle()
         try testSenseVoiceIntegration()
         let root = URL(fileURLWithPath: "/tmp/earpiece-w1-hud/\(UUID().uuidString)", isDirectory: true)
         StorageLayout.useRoot(root)

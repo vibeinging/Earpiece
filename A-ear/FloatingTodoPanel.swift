@@ -16,9 +16,9 @@ private final class FloatingTodoOverlayState: ObservableObject {
     @Published var isExpanded = false
 }
 
-/// Manages the top-of-screen floating Todo List overlay supporting two modes:
-/// 1. Hover mode: docks as a slim translucent capsule under the menu bar and expands smoothly on hover.
-/// 2. Pinned mode: stays expanded as a draggable frosted-glass card floating on screen.
+/// Manages the top-of-screen Liquid Glass floating Todo List overlay (`#pill` + `#pending` in `dir-3.html`):
+/// 1. Hover mode: docks as a slim optical glass capsule (`耳返待办 · N`) under the menu bar and expands on hover.
+/// 2. Pinned mode: stays expanded as a draggable Liquid Glass card floating on screen.
 @MainActor
 final class FloatingTodoPanelController {
     private let transcript: TranscriptController
@@ -28,8 +28,8 @@ final class FloatingTodoPanelController {
     private var collapseWork: DispatchWorkItem?
     private var shrinkFrameWork: DispatchWorkItem?
 
-    private let collapsedSize = NSSize(width: 176, height: 30)
-    private let expandedSize = NSSize(width: 392, height: 400)
+    private let collapsedSize = NSSize(width: 174, height: 38)
+    private let expandedSize = NSSize(width: 396, height: 416)
 
     init(transcript: TranscriptController) {
         self.transcript = transcript
@@ -151,10 +151,9 @@ final class FloatingTodoPanelController {
         let targetOrigin: NSPoint
         if recenterTop || win.frame.width == 0 {
             let x = visible.midX - targetSize.width / 2
-            let y = visible.maxY - targetSize.height - 6
+            let y = visible.maxY - targetSize.height - 8
             targetOrigin = NSPoint(x: round(x), y: round(y))
         } else {
-            // Keep top-center anchored while switching between pill and card.
             let midX = win.frame.midX
             let topY = win.frame.maxY
             let rawX = midX - targetSize.width / 2
@@ -168,6 +167,7 @@ final class FloatingTodoPanelController {
 }
 
 private struct FloatingTodoPanelContent: View {
+    @Environment(\.colorScheme) private var scheme
     let transcript: TranscriptController
     @ObservedObject var todoState: TodoUIState
     @ObservedObject var state: FloatingTodoOverlayState
@@ -175,7 +175,7 @@ private struct FloatingTodoPanelContent: View {
     let expandedSize: NSSize
     let onHoverChanged: (Bool, Bool) -> Void
 
-    private enum Tab: Equatable {
+    private enum Tab: Hashable {
         case open
         case done
     }
@@ -191,17 +191,9 @@ private struct FloatingTodoPanelContent: View {
         return todoState.todos.first { $0.id == id }
     }
 
-    private var openTodos: [TodoEntry] {
-        todoState.openTodos
-    }
-
-    private var doneTodos: [TodoEntry] {
-        todoState.doneTodos
-    }
-
-    private var visibleTodos: [TodoEntry] {
-        activeTab == .open ? openTodos : doneTodos
-    }
+    private var openTodos: [TodoEntry] { todoState.openTodos }
+    private var doneTodos: [TodoEntry] { todoState.doneTodos }
+    private var visibleTodos: [TodoEntry] { activeTab == .open ? openTodos : doneTodos }
 
     var body: some View {
         ZStack(alignment: .top) {
@@ -226,22 +218,21 @@ private struct FloatingTodoPanelContent: View {
     }
 
     private var collapsedPill: some View {
-        HStack(spacing: 7) {
-            Circle()
-                .fill(openTodos.isEmpty ? Color(red: 0.16, green: 0.68, blue: 0.56) : AearTheme.cerulean)
-                .frame(width: 7, height: 7)
-            Text(openTodos.isEmpty ? "A-ear 待办 · 已清空" : "A-ear 待办 · \(openTodos.count)")
-                .font(AearFont.metaMedium)
+        HStack(spacing: 8) {
+            Image(systemName: "checkmark.circle")
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundStyle(openTodos.isEmpty ? AearTheme.pineGreen : AearTheme.cerulean)
+            Text(openTodos.isEmpty ? "耳返待办 · 已清空" : "耳返待办 · \(openTodos.count)")
+                .font(.system(size: 13.5, weight: .semibold))
                 .foregroundStyle(.primary)
                 .monospacedDigit()
             Image(systemName: "chevron.down")
-                .font(.system(size: 9, weight: .semibold))
-                .foregroundStyle(.secondary)
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(AearTheme.secondaryInk(scheme))
         }
-        .padding(.horizontal, 12)
+        .padding(.horizontal, 14)
         .frame(width: collapsedSize.width, height: collapsedSize.height)
-        .background(Color(nsColor: .windowBackgroundColor).opacity(0.97), in: Capsule())
-        .overlay(Capsule().strokeBorder(AearTheme.cerulean.opacity(0.35), lineWidth: 1))
+        .tahoeLiquidGlassCapsule()
     }
 
     private var expandedCard: some View {
@@ -252,35 +243,22 @@ private struct FloatingTodoPanelContent: View {
                 listCard
             }
         }
-        .padding(14)
+        .padding(16)
         .frame(width: expandedSize.width, height: expandedSize.height)
-        .background(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .fill(Color(nsColor: .windowBackgroundColor).opacity(0.98))
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .strokeBorder(Color.primary.opacity(0.14), lineWidth: 1)
-        )
+        .tahoeLiquidGlass(cornerRadius: 22)
     }
 
     private var listCard: some View {
         VStack(alignment: .leading, spacing: 10) {
             // Top bar
             HStack(spacing: 8) {
-                Image(systemName: "checklist")
-                    .font(.system(size: 13, weight: .semibold))
+                Image(systemName: "checkmark.circle")
+                    .font(.system(size: 14, weight: .semibold))
                     .foregroundStyle(AearTheme.cerulean)
-                Text("A-ear 待办")
-                    .font(AearFont.calloutMedium)
+                Text("耳返待办")
+                    .font(.system(size: 15, weight: .semibold))
                 if !openTodos.isEmpty {
-                    Text("\(openTodos.count)")
-                        .font(AearFont.metaMedium)
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 1)
-                        .background(AearTheme.cerulean, in: Capsule())
-                        .monospacedDigit()
+                    TahoeTagPill(text: "\(openTodos.count)", style: .blue)
                 }
 
                 Spacer()
@@ -288,40 +266,40 @@ private struct FloatingTodoPanelContent: View {
                 windowControls
             }
 
-            // Quick add row
-            HStack(spacing: 6) {
+            // Soft borderless quick-add bar
+            HStack(spacing: 7) {
                 Image(systemName: "plus")
-                    .font(.system(size: 11, weight: .semibold))
+                    .font(.system(size: 11.5, weight: .semibold))
                     .foregroundStyle(AearTheme.cerulean)
                 TextField("快速记一条待办，回车添加…", text: $newTask)
                     .textFieldStyle(.plain)
-                    .font(AearFont.callout)
+                    .font(.system(size: 13.5))
                     .focused($inputFocused)
                     .onSubmit(submitQuickTodo)
                 if !newTask.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     Button("添加", action: submitQuickTodo)
-                        .font(AearFont.metaMedium)
+                        .font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(.white)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 3)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 3.5)
                         .background(AearTheme.cerulean, in: Capsule())
                         .buttonStyle(.plain)
                 }
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 6)
-            .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .padding(.horizontal, 11)
+            .padding(.vertical, 7)
+            .background(AearTheme.subtleFill(scheme), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
 
             // Todo list
             if visibleTodos.isEmpty {
-                VStack(spacing: 6) {
+                VStack(spacing: 7) {
                     Spacer()
                     Image(systemName: activeTab == .open ? "checkmark.seal" : "tray")
                         .font(.system(size: 24, weight: .light))
-                        .foregroundStyle(AearTheme.cerulean.opacity(0.65))
+                        .foregroundStyle(AearTheme.pineGreen.opacity(0.75))
                     Text(activeTab == .open ? "待办已全部清空" : "还没有已完成的待办")
                         .font(AearFont.callout)
-                        .foregroundStyle(Color.primary.opacity(0.55))
+                        .foregroundStyle(AearTheme.secondaryInk(scheme))
                     Spacer()
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -341,40 +319,45 @@ private struct FloatingTodoPanelContent: View {
                                 }
                             )
                             if index < visibleTodos.count - 1 {
-                                Divider().opacity(0.22).padding(.leading, 30)
+                                Rectangle()
+                                    .fill(AearTheme.hairline(scheme))
+                                    .frame(height: 1)
+                                    .padding(.leading, 30)
                             }
                         }
                     }
                     .padding(.top, 2)
                     .padding(.bottom, 12)
                 }
-                .mask(
-                    VStack(spacing: 0) {
-                        Color.black
-                        LinearGradient(colors: [.black, .clear], startPoint: .top, endPoint: .bottom)
-                            .frame(height: 16)
-                    }
-                )
             }
 
-            // Pinned bottom bar for instant 1-click switching between Open & Completed
-            Divider().opacity(0.28)
+            Rectangle()
+                .fill(AearTheme.hairline(scheme))
+                .frame(height: 1)
 
-            HStack(spacing: 6) {
-                footerTabButton(title: "待办", count: openTodos.count, tab: .open)
-                footerTabButton(title: "已完成", count: doneTodos.count, tab: .done)
+            HStack(spacing: 8) {
+                TahoeSegmentedControl(
+                    options: [
+                        .init(value: Tab.open, title: "待办 \(openTodos.count)"),
+                        .init(value: Tab.done, title: "已完成 \(doneTodos.count)"),
+                    ],
+                    selection: $activeTab,
+                    compact: true,
+                    equalWidth: false
+                )
+
                 Spacer()
+
                 if activeTab == .done && !doneTodos.isEmpty {
-                    Text("点圆圈可恢复")
+                    Text("点勾选框可恢复")
                         .font(.system(size: 11))
-                        .foregroundStyle(Color.primary.opacity(0.42))
+                        .foregroundStyle(AearTheme.secondaryInk(scheme))
                 } else if activeTab == .open && !openTodos.isEmpty {
-                    Text("点击待办看对话总结")
+                    Text("点待办看纪要")
                         .font(.system(size: 11))
-                        .foregroundStyle(Color.primary.opacity(0.42))
+                        .foregroundStyle(AearTheme.secondaryInk(scheme))
                 }
             }
-            .padding(.top, 2)
         }
     }
 
@@ -387,90 +370,63 @@ private struct FloatingTodoPanelContent: View {
                     Image(systemName: todoState.isFloatingPinned ? "pin.fill" : "pin")
                         .font(.system(size: 10, weight: .semibold))
                     Text(todoState.isFloatingPinned ? "已固定" : "固定")
-                        .font(AearFont.metaMedium)
+                        .font(.system(size: 11.5, weight: .medium))
                 }
-                .foregroundStyle(todoState.isFloatingPinned ? Color.white : Color.primary.opacity(0.82))
+                .foregroundStyle(todoState.isFloatingPinned ? Color.white : AearTheme.secondaryInk(scheme))
                 .padding(.horizontal, 8)
                 .padding(.vertical, 4)
                 .background(
-                    todoState.isFloatingPinned ? AearTheme.cerulean : Color.primary.opacity(0.08),
+                    todoState.isFloatingPinned ? AearTheme.cerulean : AearTheme.neutralPillFill(scheme),
                     in: Capsule()
-                )
-                .overlay(
-                    Capsule().strokeBorder(
-                        todoState.isFloatingPinned ? Color.clear : Color.primary.opacity(0.12),
-                        lineWidth: 0.8
-                    )
                 )
             }
             .buttonStyle(.plain)
-            .help(todoState.isFloatingPinned ? "点击切回顶部 Hover 自动收起模式" : "点击固定显示在桌面（支持拖动位置）")
+            .help(todoState.isFloatingPinned ? "切回顶部悬停展开模式" : "固定显示在桌面（支持拖动）")
 
             Button {
                 transcript.setFloatingTodoVisible(false)
             } label: {
-                HStack(spacing: 3) {
-                    Image(systemName: "eye.slash")
-                        .font(.system(size: 10, weight: .semibold))
-                    Text("隐藏")
-                        .font(AearFont.metaMedium)
-                }
-                .foregroundStyle(Color.primary.opacity(0.82))
-                .padding(.horizontal, 8)
-                .padding(.vertical, 4)
-                .background(Color.primary.opacity(0.08), in: Capsule())
-                .overlay(Capsule().strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.8))
+                Image(systemName: "xmark")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(AearTheme.secondaryInk(scheme))
+                    .frame(width: 24, height: 24)
+                    .background(AearTheme.neutralPillFill(scheme), in: Circle())
             }
             .buttonStyle(.plain)
-            .help("彻底隐藏桌面悬浮待办（可随时从菜单栏或待办清单重新开启）")
+            .help("隐藏桌面悬浮待办")
         }
     }
 
     private func detailCard(item: TodoEntry, summary: ConversationSummaryRecord) -> some View {
         VStack(alignment: .leading, spacing: 10) {
-            // Back bar
             HStack(spacing: 8) {
                 Button {
                     withAnimation(.easeInOut(duration: 0.16)) {
                         selectedTodoID = nil
                     }
                 } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "chevron.left")
-                            .font(.system(size: 11, weight: .semibold))
-                        Text("返回待办")
-                            .font(AearFont.calloutMedium)
-                    }
-                    .foregroundStyle(AearTheme.cerulean)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .background(AearTheme.ceruleanSoft, in: Capsule())
+                    Label("返回待办", systemImage: "chevron.left")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(AearTheme.ceruleanInk(scheme))
                 }
                 .buttonStyle(.plain)
 
                 Spacer()
-
                 windowControls
             }
 
-            // Current todo highlight
-            HStack(alignment: .top, spacing: 8) {
-                Button {
+            HStack(alignment: .top, spacing: 9) {
+                TahoeCheckbox(isChecked: item.isDone) {
                     withAnimation(.easeInOut(duration: 0.15)) {
                         transcript.toggleTodo(item)
                     }
-                } label: {
-                    Image(systemName: item.isDone ? "checkmark.circle.fill" : "circle")
-                        .font(.system(size: 15))
-                        .foregroundStyle(item.isDone ? AearTheme.cerulean : Color.primary.opacity(0.45))
-                        .padding(.top, 1)
                 }
-                .buttonStyle(.plain)
+                .padding(.top, 1)
 
                 Text(item.task)
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(item.isDone ? Color.primary.opacity(0.45) : Color.primary)
-                    .strikethrough(item.isDone, color: Color.primary.opacity(0.55))
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundStyle(item.isDone ? AearTheme.secondaryInk(scheme) : .primary)
+                    .strikethrough(item.isDone, color: AearTheme.secondaryInk(scheme))
                     .fixedSize(horizontal: false, vertical: true)
 
                 Spacer(minLength: 4)
@@ -479,46 +435,38 @@ private struct FloatingTodoPanelContent: View {
                     transcript.playTodoAudio(item)
                 } label: {
                     HStack(spacing: 3) {
-                        Image(systemName: "play.fill")
-                            .font(.system(size: 8))
-                        Text(DayTime.clockString(forMS: item.timeMS))
-                            .font(.system(size: 10.5, design: .monospaced))
+                        Image(systemName: "play.fill").font(.system(size: 8))
+                        Text(DayTime.clockString(forMS: item.timeMS)).font(.system(size: 11, design: .monospaced))
                     }
-                    .foregroundStyle(AearTheme.cerulean)
+                    .foregroundStyle(AearTheme.ceruleanInk(scheme))
                     .padding(.horizontal, 7)
                     .padding(.vertical, 3)
-                    .background(AearTheme.ceruleanSoft, in: Capsule())
+                    .background(AearTheme.ceruleanTintFill(scheme), in: Capsule())
                 }
                 .buttonStyle(.plain)
                 .help("回听原话")
             }
-            .padding(10)
-            .background(AearTheme.ceruleanSoft.opacity(0.45), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .padding(11)
+            .background(AearTheme.subtleFill(scheme), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
 
-            // Scrollable conversation summary & key points
             ScrollView(.vertical, showsIndicators: false) {
                 VStack(alignment: .leading, spacing: 10) {
                     VStack(alignment: .leading, spacing: 3) {
-                        HStack(spacing: 5) {
-                            Image(systemName: "sparkles")
-                                .font(.system(size: 11, weight: .semibold))
-                                .foregroundStyle(AearTheme.cerulean)
-                            Text(summary.title)
-                                .font(.system(size: 13.5, weight: .semibold))
-                                .foregroundStyle(.primary)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
+                        Text(summary.title)
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(.primary)
+                            .fixedSize(horizontal: false, vertical: true)
                         Text("\(TranscriptController.shortDayLabel(for: summary.day)) · \(shortClock(summary.conversationStartMS)) – \(shortClock(summary.conversationEndMS))")
-                            .font(.system(size: 11))
-                            .foregroundStyle(Color.primary.opacity(0.5))
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(AearTheme.secondaryInk(scheme))
                             .monospacedDigit()
                     }
 
                     if !summary.summary.isEmpty {
                         Text(summary.summary)
-                            .font(.system(size: 12.5))
-                            .foregroundStyle(Color.primary.opacity(0.88))
-                            .lineSpacing(3.5)
+                            .font(.system(size: 13))
+                            .foregroundStyle(.primary.opacity(0.9))
+                            .lineSpacing(4)
                             .fixedSize(horizontal: false, vertical: true)
                             .textSelection(.enabled)
                     }
@@ -526,17 +474,17 @@ private struct FloatingTodoPanelContent: View {
                     if !summary.keyPoints.isEmpty {
                         VStack(alignment: .leading, spacing: 5) {
                             Text("核心要点")
-                                .font(.system(size: 11.5, weight: .semibold))
-                                .foregroundStyle(Color.primary.opacity(0.55))
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(AearTheme.secondaryInk(scheme))
                             ForEach(summary.keyPoints, id: \.self) { point in
                                 HStack(alignment: .top, spacing: 6) {
                                     Text("·")
                                         .font(.system(size: 13, weight: .bold))
                                         .foregroundStyle(AearTheme.cerulean)
                                     Text(point)
-                                        .font(.system(size: 12))
-                                        .foregroundStyle(Color.primary.opacity(0.82))
-                                        .lineSpacing(2.5)
+                                        .font(.system(size: 12.5))
+                                        .foregroundStyle(AearTheme.secondaryInk(scheme))
+                                        .lineSpacing(3)
                                         .fixedSize(horizontal: false, vertical: true)
                                         .textSelection(.enabled)
                                 }
@@ -554,36 +502,6 @@ private struct FloatingTodoPanelContent: View {
         String(DayTime.clockString(forMS: ms).prefix(5))
     }
 
-    private func footerTabButton(title: String, count: Int, tab: Tab) -> some View {
-        let selected = activeTab == tab
-        return Button {
-            withAnimation(.easeInOut(duration: 0.15)) {
-                activeTab = tab
-            }
-        } label: {
-            HStack(spacing: 4) {
-                Text(title)
-                    .font(.system(size: 11.5, weight: selected ? .semibold : .medium))
-                Text("\(count)")
-                    .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
-                    .padding(.horizontal, 5)
-                    .padding(.vertical, 1)
-                    .background(
-                        selected ? Color.white.opacity(0.22) : Color.primary.opacity(0.08),
-                        in: Capsule()
-                    )
-            }
-            .foregroundStyle(selected ? Color.white : Color.primary.opacity(0.72))
-            .padding(.horizontal, 9)
-            .padding(.vertical, 4)
-            .background(
-                selected ? AearTheme.cerulean : Color.primary.opacity(0.06),
-                in: Capsule()
-            )
-        }
-        .buttonStyle(.plain)
-    }
-
     private func compactSubtitle(for item: TodoEntry) -> String? {
         var parts: [String] = []
         if !item.owner.isEmpty && item.owner != "待定" {
@@ -592,8 +510,7 @@ private struct FloatingTodoPanelContent: View {
         if let title = item.sourceTitle, !title.isEmpty {
             parts.append(title)
         }
-        if parts.isEmpty { return nil }
-        return parts.joined(separator: " · ")
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
 
     private func submitQuickTodo() {
@@ -605,6 +522,7 @@ private struct FloatingTodoPanelContent: View {
 }
 
 private struct FloatingTodoRowView: View {
+    @Environment(\.colorScheme) private var scheme
     let item: TodoEntry
     let transcript: TranscriptController
     let subtitle: String?
@@ -614,24 +532,19 @@ private struct FloatingTodoRowView: View {
 
     var body: some View {
         HStack(alignment: .top, spacing: 9) {
-            Button {
+            TahoeCheckbox(isChecked: item.isDone) {
                 withAnimation(.easeInOut(duration: 0.16)) {
                     transcript.toggleTodo(item)
                 }
-            } label: {
-                Image(systemName: item.isDone ? "checkmark.circle.fill" : "circle")
-                    .font(.system(size: 15, weight: .regular))
-                    .foregroundStyle(item.isDone ? AearTheme.cerulean : Color.primary.opacity(0.35))
-                    .padding(.top, 1)
             }
-            .buttonStyle(.plain)
+            .padding(.top, 2)
 
             Button(action: onSelectSummary) {
-                VStack(alignment: .leading, spacing: 2) {
+                VStack(alignment: .leading, spacing: 3) {
                     Text(item.task)
-                        .font(.system(size: 13, weight: item.isDone ? .regular : .medium))
-                        .foregroundStyle(item.isDone ? Color.primary.opacity(0.42) : Color.primary)
-                        .strikethrough(item.isDone, color: Color.primary.opacity(0.55))
+                        .font(.system(size: 13.5, weight: item.isDone ? .regular : .medium))
+                        .foregroundStyle(item.isDone ? AearTheme.secondaryInk(scheme) : .primary)
+                        .strikethrough(item.isDone, color: AearTheme.secondaryInk(scheme))
                         .lineLimit(2)
                         .fixedSize(horizontal: false, vertical: true)
                         .multilineTextAlignment(.leading)
@@ -639,13 +552,13 @@ private struct FloatingTodoRowView: View {
                     if let subtitle {
                         HStack(spacing: 3) {
                             Text(subtitle)
-                                .font(.system(size: 11))
-                                .foregroundStyle(Color.primary.opacity(item.isDone ? 0.32 : 0.52))
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(AearTheme.secondaryInk(scheme).opacity(item.isDone ? 0.6 : 0.9))
                                 .lineLimit(1)
                             if item.isAI && isHovered {
                                 Image(systemName: "chevron.right")
                                     .font(.system(size: 8.5, weight: .semibold))
-                                    .foregroundStyle(AearTheme.cerulean.opacity(0.8))
+                                    .foregroundStyle(AearTheme.cerulean)
                             }
                         }
                     }
@@ -666,9 +579,9 @@ private struct FloatingTodoRowView: View {
                         } label: {
                             Image(systemName: "play.fill")
                                 .font(.system(size: 9))
-                                .foregroundStyle(AearTheme.cerulean)
+                                .foregroundStyle(AearTheme.ceruleanInk(scheme))
                                 .frame(width: 22, height: 22)
-                                .background(AearTheme.ceruleanSoft, in: Circle())
+                                .background(AearTheme.ceruleanTintFill(scheme), in: Circle())
                         }
                         .buttonStyle(.plain)
                         .help("回听原话（\(DayTime.clockString(forMS: item.timeMS))）")
@@ -681,20 +594,20 @@ private struct FloatingTodoRowView: View {
                     } label: {
                         Image(systemName: "xmark")
                             .font(.system(size: 9, weight: .semibold))
-                            .foregroundStyle(Color.primary.opacity(0.65))
+                            .foregroundStyle(AearTheme.secondaryInk(scheme))
                             .frame(width: 22, height: 22)
-                            .background(Color.primary.opacity(0.08), in: Circle())
+                            .background(AearTheme.neutralPillFill(scheme), in: Circle())
                     }
                     .buttonStyle(.plain)
-                    .help("移除这条不需要的待办")
+                    .help("移除这条待办")
                 }
             }
         }
         .padding(.horizontal, 6)
-        .padding(.vertical, 8)
+        .padding(.vertical, 9)
         .background(
-            isHovered ? Color.primary.opacity(0.05) : Color.clear,
-            in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+            isHovered ? AearTheme.subtleFill(scheme) : Color.clear,
+            in: RoundedRectangle(cornerRadius: 9, style: .continuous)
         )
         .contentShape(Rectangle())
         .onHover { hovering in

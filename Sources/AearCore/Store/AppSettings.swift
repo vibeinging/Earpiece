@@ -217,6 +217,8 @@ public struct AppSettings: Equatable, Sendable {
     /// Fresh installations only. Upgrades require an explicit opt-in below.
     public var copilotEnabled: Bool = true
     public var copilotAutoPopupInCall: Bool = true
+    public var userNameAliases: String = ""
+    public var autoLearnMeetingVoiceprints: Bool = true
     public var peerLanguageMode: PeerLanguageMode = .bilingualAuto
     public var asrBackend: LocalASRBackend = .autoSenseVoice
     public var activeWorkspaceProfileID: String? = nil
@@ -230,6 +232,7 @@ public struct AppSettings: Equatable, Sendable {
 extension AppSettings: Codable {
     private enum CodingKeys: String, CodingKey {
         case asrBackend
+        case userNameAliases, autoLearnMeetingVoiceprints
         case copilotEnabled, copilotAutoPopupInCall, peerLanguageMode, activeWorkspaceProfileID, userRoleBrief
         case startRecordingAtLaunch, storageLocation, retention, stagingLimitBytes, diskGuard, chunkSeconds
         case startAtLogin, hotkey, deleteSilentAudio, recordingSchedule, pauseOnScreenLock, inputDeviceUID, inputDeviceName, customSkillMarkdown, diarization, recordingMode, systemAudioMode, lanSyncEnabled, iCloudInboxEnabled, hasCompletedOnboarding, llm
@@ -265,6 +268,8 @@ extension AppSettings: Codable {
         // Existing model credentials do not imply consent to send live speech.
         copilotEnabled = read(.copilotEnabled, false)
         copilotAutoPopupInCall = read(.copilotAutoPopupInCall, true)
+        userNameAliases = read(.userNameAliases, "")
+        autoLearnMeetingVoiceprints = read(.autoLearnMeetingVoiceprints, true)
         peerLanguageMode = read(.peerLanguageMode, .bilingualAuto)
         asrBackend = read(.asrBackend, .autoSenseVoice)
         activeWorkspaceProfileID = try? values.decode(String.self, forKey: .activeWorkspaceProfileID)

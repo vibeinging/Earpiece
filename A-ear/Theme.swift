@@ -2,55 +2,150 @@ import AearAudio
 import AearCore
 import SwiftUI
 
-/// Comfortable macOS Chinese typography scale (avoiding tiny 10-12pt system defaults).
+/// Comfortable macOS Chinese typography scale anchored to Pure Tahoe Spatial Glass (`dir-3`).
 enum AearFont {
-    static let pageTitle = Font.system(size: 24, weight: .bold)
-    static let cardTitle = Font.system(size: 16.5, weight: .semibold)
+    static let heroTitle = Font.system(size: 25, weight: .bold)
+    static let pageTitle = Font.system(size: 23, weight: .bold)
+    static let sectionTitle = Font.system(size: 17, weight: .semibold)
+    static let cardTitle = Font.system(size: 16, weight: .semibold)
     static let body = Font.system(size: 15)
     static let bodyMedium = Font.system(size: 15, weight: .medium)
     static let bodySemibold = Font.system(size: 15, weight: .semibold)
     static let callout = Font.system(size: 14)
     static let calloutMedium = Font.system(size: 14, weight: .medium)
-    static let meta = Font.system(size: 13)
-    static let metaMedium = Font.system(size: 13, weight: .medium)
-    static let mono = Font.system(size: 13.5, design: .monospaced)
-    static let timer = Font.system(size: 17, weight: .semibold, design: .monospaced)
+    static let meta = Font.system(size: 12.5)
+    static let metaMedium = Font.system(size: 12.5, weight: .medium)
+    static let micro = Font.system(size: 11.5, weight: .medium)
+    static let mono = Font.system(size: 12.5, design: .monospaced)
+    static let timer = Font.system(size: 16, weight: .semibold, design: .monospaced)
 }
 
-/// Visual tokens and shared Liquid Glass components anchored in Logo C
-/// (pearlescent glass surfaces + cerulean-blue interaction + warm coral-amber recording accent).
+/// Visual tokens and shared Pure Tahoe Spatial Glass primitives:
+/// - Porcelain white document canvas + Cloud-Mist sidebar (zero card-in-card walls)
+/// - Three restrained semantic colors answering "what does this mean to me?"
+///   (Sky Blue = interactive / self / copyable, Coral Amber = recording / mentioned / mismatch, Pine Green = ready / done)
+/// - True optical Liquid Glass reserved strictly for floating desktop panels.
 enum AearTheme {
-    /// Primary interactive cerulean blue.
-    static let cerulean = Color(red: 0.19, green: 0.51, blue: 0.96)
-    /// Soft cerulean tint for selected rows and active playing highlight.
-    static let ceruleanSoft = Color(red: 0.22, green: 0.56, blue: 0.98).opacity(0.14)
-    /// Warm coral-amber accent for active microphone / recording pulse.
-    static let coralAmber = Color(red: 0.97, green: 0.45, blue: 0.26)
-    static let coralAmberSoft = Color(red: 0.97, green: 0.45, blue: 0.26).opacity(0.16)
-    /// Subtle specular border for glass cards.
-    static let glassBorder = Color.primary.opacity(0.09)
-    static let glassHighlight = Color.white.opacity(0.55)
+    /// Sky Blue (#2468F2): primary interactive focus, "我", copyable reply scripts, citations.
+    static let cerulean = Color(red: 0.141, green: 0.408, blue: 0.949)
+    static let ceruleanSoft = Color(red: 0.141, green: 0.408, blue: 0.949).opacity(0.11)
 
-    /// Deterministic calm pastel tint for a speaker pill ("我" always gets cerulean),
+    /// Coral Amber (#E8642C): active recording pulse, "点名我", "事实出入".
+    static let coralAmber = Color(red: 0.910, green: 0.392, blue: 0.173)
+    static let coralAmberSoft = Color(red: 0.910, green: 0.392, blue: 0.173).opacity(0.12)
+
+    /// Pine Turquoise Green (#12806A): local engine ready, completed todos, authorized state.
+    static let pineGreen = Color(red: 0.071, green: 0.502, blue: 0.416)
+    static let pineGreenSoft = Color(red: 0.071, green: 0.502, blue: 0.416).opacity(0.12)
+
+    /// Subtle borders and highlights.
+    static let glassBorder = Color.primary.opacity(0.08)
+    static let glassHighlight = Color.white.opacity(0.65)
+
+    // MARK: - Adaptive Semantic Inks & Surfaces
+
+    static func ceruleanInk(_ scheme: ColorScheme) -> Color {
+        scheme == .dark
+            ? Color(red: 0.541, green: 0.706, blue: 1.0)
+            : Color(red: 0.082, green: 0.337, blue: 0.796)
+    }
+
+    static func ceruleanTintFill(_ scheme: ColorScheme) -> Color {
+        scheme == .dark
+            ? cerulean.opacity(0.22)
+            : Color(red: 0.918, green: 0.949, blue: 1.0)
+    }
+
+    static func coralInk(_ scheme: ColorScheme) -> Color {
+        scheme == .dark
+            ? Color(red: 1.0, green: 0.690, blue: 0.533)
+            : Color(red: 0.647, green: 0.251, blue: 0.055)
+    }
+
+    static func coralTintFill(_ scheme: ColorScheme) -> Color {
+        scheme == .dark
+            ? coralAmber.opacity(0.22)
+            : Color(red: 1.0, green: 0.941, blue: 0.902)
+    }
+
+    static func pineGreenInk(_ scheme: ColorScheme) -> Color {
+        scheme == .dark
+            ? Color(red: 0.431, green: 0.906, blue: 0.784)
+            : Color(red: 0.035, green: 0.412, blue: 0.325)
+    }
+
+    static func pineGreenTintFill(_ scheme: ColorScheme) -> Color {
+        scheme == .dark
+            ? pineGreen.opacity(0.22)
+            : Color(red: 0.886, green: 0.965, blue: 0.937)
+    }
+
+    static func neutralPillFill(_ scheme: ColorScheme) -> Color {
+        scheme == .dark
+            ? Color.white.opacity(0.08)
+            : Color(red: 0.929, green: 0.941, blue: 0.961)
+    }
+
+    static func neutralPillInk(_ scheme: ColorScheme) -> Color {
+        scheme == .dark
+            ? Color.white.opacity(0.72)
+            : Color(red: 0.345, green: 0.388, blue: 0.455)
+    }
+
+    static func canvasBackground(_ scheme: ColorScheme) -> Color {
+        scheme == .dark
+            ? Color(red: 0.078, green: 0.090, blue: 0.114)
+            : Color.white
+    }
+
+    static func sidebarBackground(_ scheme: ColorScheme) -> Color {
+        scheme == .dark
+            ? Color(red: 0.102, green: 0.118, blue: 0.149)
+            : Color(red: 0.961, green: 0.969, blue: 0.980)
+    }
+
+    static func sidebarSelection(_ scheme: ColorScheme) -> Color {
+        scheme == .dark
+            ? Color.white.opacity(0.095)
+            : Color(red: 0.898, green: 0.918, blue: 0.945)
+    }
+
+    static func hairline(_ scheme: ColorScheme) -> Color {
+        scheme == .dark
+            ? Color.white.opacity(0.08)
+            : Color(red: 0.922, green: 0.933, blue: 0.953)
+    }
+
+    static func subtleFill(_ scheme: ColorScheme) -> Color {
+        scheme == .dark
+            ? Color.white.opacity(0.05)
+            : Color(red: 0.961, green: 0.969, blue: 0.980)
+    }
+
+    static func secondaryInk(_ scheme: ColorScheme) -> Color {
+        scheme == .dark
+            ? Color.white.opacity(0.60)
+            : Color(red: 0.345, green: 0.388, blue: 0.455)
+    }
+
+    /// Deterministic calm pastel tint for a speaker pill ("我" always gets Sky Blue),
     /// adapted for crisp contrast in both Light and Dark mode.
     static func speakerColors(id: String?, label: String, colorScheme: ColorScheme = .light) -> (background: Color, foreground: Color) {
         let dark = colorScheme == .dark
         if id == "spk_self" || label == "我" {
-            return dark
-                ? (Color(red: 0.22, green: 0.56, blue: 0.98).opacity(0.28), Color(red: 0.62, green: 0.84, blue: 1.0))
-                : (Color(red: 0.22, green: 0.56, blue: 0.98).opacity(0.18), Color(red: 0.10, green: 0.36, blue: 0.72))
+            return (ceruleanTintFill(colorScheme), ceruleanInk(colorScheme))
         }
         let lightPalette: [(Color, Color)] = [
-            (Color(red: 0.97, green: 0.54, blue: 0.24).opacity(0.20), Color(red: 0.68, green: 0.31, blue: 0.06)),
-            (Color(red: 0.16, green: 0.68, blue: 0.56).opacity(0.18), Color(red: 0.08, green: 0.44, blue: 0.36)),
-            (Color(red: 0.55, green: 0.38, blue: 0.92).opacity(0.18), Color(red: 0.36, green: 0.21, blue: 0.68)),
-            (Color(red: 0.88, green: 0.36, blue: 0.56).opacity(0.18), Color(red: 0.60, green: 0.18, blue: 0.36)),
+            (Color(red: 0.929, green: 0.941, blue: 0.961), Color(red: 0.255, green: 0.310, blue: 0.392)),
+            (Color(red: 0.886, green: 0.965, blue: 0.937), Color(red: 0.035, green: 0.412, blue: 0.325)),
+            (Color(red: 1.0, green: 0.941, blue: 0.902), Color(red: 0.647, green: 0.251, blue: 0.055)),
+            (Color(red: 0.945, green: 0.925, blue: 0.996), Color(red: 0.36, green: 0.21, blue: 0.68)),
         ]
         let darkPalette: [(Color, Color)] = [
-            (Color(red: 0.97, green: 0.54, blue: 0.24).opacity(0.26), Color(red: 1.0, green: 0.78, blue: 0.56)),
-            (Color(red: 0.16, green: 0.72, blue: 0.60).opacity(0.26), Color(red: 0.56, green: 0.94, blue: 0.84)),
-            (Color(red: 0.62, green: 0.46, blue: 0.96).opacity(0.28), Color(red: 0.82, green: 0.74, blue: 1.0)),
-            (Color(red: 0.92, green: 0.42, blue: 0.62).opacity(0.26), Color(red: 1.0, green: 0.72, blue: 0.84)),
+            (Color.white.opacity(0.10), Color.white.opacity(0.84)),
+            (pineGreen.opacity(0.24), Color(red: 0.56, green: 0.94, blue: 0.84)),
+            (coralAmber.opacity(0.24), Color(red: 1.0, green: 0.78, blue: 0.56)),
+            (Color(red: 0.62, green: 0.46, blue: 0.96).opacity(0.26), Color(red: 0.82, green: 0.74, blue: 1.0)),
         ]
         let palette = dark ? darkPalette : lightPalette
         let key = id ?? label
@@ -59,8 +154,221 @@ enum AearTheme {
     }
 }
 
-/// Clean elevated card container (crisp white in Light Mode, subtle surface in Dark Mode).
-/// Scrolling cards avoid heavy per-card drop shadows by default to keep WindowServer compositing fast.
+// MARK: - Pure Tahoe Spatial Glass Shared Primitives
+
+enum TahoeTagStyle {
+    case blue
+    case orange
+    case green
+    case neutral
+}
+
+/// Restrained semantic micro-capsule matching `.tag` in `dir-3.html`.
+struct TahoeTagPill: View {
+    @Environment(\.colorScheme) private var scheme
+    let text: String
+    var style: TahoeTagStyle = .neutral
+    var symbol: String? = nil
+    var showDot: Bool = false
+
+    var body: some View {
+        HStack(spacing: 4) {
+            if showDot {
+                Circle()
+                    .fill(dotColor)
+                    .frame(width: 6, height: 6)
+            } else if let symbol {
+                Image(systemName: symbol)
+                    .font(.system(size: 10.5, weight: .semibold))
+            }
+            Text(text)
+                .font(.system(size: 11.5, weight: .medium))
+                .lineLimit(1)
+        }
+        .foregroundStyle(foreground)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 2.5)
+        .background(background, in: Capsule())
+    }
+
+    private var foreground: Color {
+        switch style {
+        case .blue: return AearTheme.ceruleanInk(scheme)
+        case .orange: return AearTheme.coralInk(scheme)
+        case .green: return AearTheme.pineGreenInk(scheme)
+        case .neutral: return AearTheme.neutralPillInk(scheme)
+        }
+    }
+
+    private var background: Color {
+        switch style {
+        case .blue: return AearTheme.ceruleanTintFill(scheme)
+        case .orange: return AearTheme.coralTintFill(scheme)
+        case .green: return AearTheme.pineGreenTintFill(scheme)
+        case .neutral: return AearTheme.neutralPillFill(scheme)
+        }
+    }
+
+    private var dotColor: Color {
+        switch style {
+        case .blue: return AearTheme.cerulean
+        case .orange: return AearTheme.coralAmber
+        case .green: return AearTheme.pineGreen
+        case .neutral: return AearTheme.secondaryInk(scheme)
+        }
+    }
+}
+
+/// Pill segmented control matching `.segment` in `dir-3.html` (translucent track + crisp elevated thumb).
+struct TahoeSegmentedControl<Value: Hashable>: View {
+    @Environment(\.colorScheme) private var scheme
+    struct Option: Identifiable {
+        let value: Value
+        let title: String
+        var symbol: String? = nil
+        var showDot: Bool = false
+        var id: Value { value }
+    }
+
+    let options: [Option]
+    @Binding var selection: Value
+    var compact: Bool = false
+    var equalWidth: Bool = true
+    var onSelect: ((Value) -> Void)? = nil
+
+    var body: some View {
+        HStack(spacing: 2) {
+            ForEach(options) { option in
+                let active = selection == option.value
+                Button {
+                    withAnimation(.spring(response: 0.22, dampingFraction: 0.86)) {
+                        if let onSelect {
+                            onSelect(option.value)
+                        } else {
+                            selection = option.value
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 5) {
+                        if let symbol = option.symbol {
+                            Image(systemName: symbol)
+                                .font(.system(size: compact ? 11 : 12, weight: .semibold))
+                        }
+                        Text(option.title)
+                            .font(.system(size: compact ? 12 : 13, weight: active ? .semibold : .medium))
+                            .lineLimit(1)
+                        if option.showDot {
+                            Circle()
+                                .fill(AearTheme.cerulean)
+                                .frame(width: 6, height: 6)
+                        }
+                    }
+                    .foregroundStyle(active ? Color.primary : AearTheme.secondaryInk(scheme))
+                    .padding(.horizontal, compact ? 10 : 13)
+                    .padding(.vertical, compact ? 4.5 : 5.5)
+                    .frame(maxWidth: equalWidth ? .infinity : nil)
+                    .background {
+                        if active {
+                            Capsule()
+                                .fill(scheme == .dark ? Color.white.opacity(0.14) : Color.white)
+                                .shadow(
+                                    color: Color(red: 0.09, green: 0.17, blue: 0.27).opacity(scheme == .dark ? 0.30 : 0.12),
+                                    radius: 3, x: 0, y: 1
+                                )
+                        }
+                    }
+                    .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(3)
+        .background(
+            scheme == .dark
+                ? Color.white.opacity(0.06)
+                : Color(red: 0.149, green: 0.220, blue: 0.318).opacity(0.065),
+            in: Capsule()
+        )
+    }
+}
+
+/// Rounded square checkbox matching `dir-3.html` (`17×17pt`, pine-green `#12806A` when checked).
+struct TahoeCheckbox: View {
+    @Environment(\.colorScheme) private var scheme
+    let isChecked: Bool
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 5.5, style: .continuous)
+                    .fill(isChecked ? AearTheme.pineGreen : Color.clear)
+                    .frame(width: 17, height: 17)
+                RoundedRectangle(cornerRadius: 5.5, style: .continuous)
+                    .strokeBorder(
+                        isChecked
+                            ? AearTheme.pineGreen
+                            : (scheme == .dark ? Color.white.opacity(0.32) : Color(red: 0.592, green: 0.639, blue: 0.710)),
+                        lineWidth: 1.5
+                    )
+                    .frame(width: 17, height: 17)
+                if isChecked {
+                    Image(systemName: "checkmark")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(.white)
+                }
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+/// True optical Liquid Glass modifier reserved strictly for floating desktop panels
+/// (`StealthCopilotPanel`, `FloatingTodoPanel`, `QuickNotePanel`, `PlaybackCapsule`).
+struct TahoeLiquidGlassModifier: ViewModifier {
+    @Environment(\.colorScheme) private var scheme
+    let cornerRadius: CGFloat
+    var isCapsule: Bool = false
+
+    func body(content: Content) -> some View {
+        let borderGradient = LinearGradient(
+            colors: scheme == .dark
+                ? [Color.white.opacity(0.22), Color.white.opacity(0.08)]
+                : [Color.white.opacity(0.95), Color(red: 0.18, green: 0.27, blue: 0.42).opacity(0.12)],
+            startPoint: .top,
+            endPoint: .bottom
+        )
+        let veil = scheme == .dark
+            ? Color(red: 0.105, green: 0.122, blue: 0.155).opacity(0.84)
+            : Color.white.opacity(0.80)
+        if isCapsule {
+            content
+                .background(.ultraThinMaterial, in: Capsule())
+                .background(veil, in: Capsule())
+                .overlay(Capsule().strokeBorder(borderGradient, lineWidth: 1))
+        } else {
+            let rect = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+            content
+                .background(.ultraThinMaterial, in: rect)
+                .background(veil, in: rect)
+                .overlay(rect.strokeBorder(borderGradient, lineWidth: 1))
+        }
+    }
+}
+
+extension View {
+    func tahoeLiquidGlass(cornerRadius: CGFloat = 24) -> some View {
+        modifier(TahoeLiquidGlassModifier(cornerRadius: cornerRadius, isCapsule: false))
+    }
+
+    func tahoeLiquidGlassCapsule() -> some View {
+        modifier(TahoeLiquidGlassModifier(cornerRadius: 0, isCapsule: true))
+    }
+}
+
+/// Quiet mist surface block for grouped form controls (Settings / Onboarding / Modals).
+/// Reading canvases (`TimelineView`, `TodoListView`) stay borderless without nested boxes.
 struct GlassCard<Content: View>: View {
     @Environment(\.colorScheme) private var scheme
     var cornerRadius: CGFloat = 14
@@ -73,19 +381,19 @@ struct GlassCard<Content: View>: View {
             .padding(padding)
             .background(
                 scheme == .dark
-                    ? Color.white.opacity(0.055)
-                    : Color(nsColor: .controlBackgroundColor),
+                    ? Color.white.opacity(0.045)
+                    : Color(red: 0.969, green: 0.976, blue: 0.988),
                 in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
             )
             .overlay(
                 RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                     .strokeBorder(
-                        Color.primary.opacity(scheme == .dark ? 0.10 : 0.07),
+                        AearTheme.hairline(scheme),
                         lineWidth: 1
                     )
             )
             .shadow(
-                color: elevated ? Color.black.opacity(scheme == .dark ? 0.22 : 0.05) : .clear,
+                color: elevated ? Color(red: 0.15, green: 0.23, blue: 0.35).opacity(scheme == .dark ? 0.24 : 0.06) : .clear,
                 radius: elevated ? 10 : 0,
                 x: 0,
                 y: elevated ? 2 : 0
@@ -111,15 +419,15 @@ struct SpeakerPill: View {
                     .font(.system(size: 9, weight: .semibold))
             }
             Text(label)
-                .font(AearFont.metaMedium)
+                .font(.system(size: 12, weight: .semibold))
         }
-        .foregroundStyle(isAuto ? style.foreground.opacity(0.85) : style.foreground)
-        .padding(.horizontal, 9)
-        .padding(.vertical, 3)
-        .background(isAuto ? style.background.opacity(0.55) : style.background, in: Capsule())
+        .foregroundStyle(isAuto ? style.foreground.opacity(0.88) : style.foreground)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 2.5)
+        .background(isAuto ? style.background.opacity(0.65) : style.background, in: Capsule())
         .overlay(
             Capsule().strokeBorder(
-                isAuto ? style.foreground.opacity(0.32) : Color.clear,
+                isAuto ? style.foreground.opacity(0.28) : Color.clear,
                 style: StrokeStyle(lineWidth: 0.8, dash: [3, 2])
             )
         )
@@ -138,30 +446,30 @@ struct SpeakerPill: View {
 /// Glowing status dot (pulses softly while recording).
 struct RecordingDot: View {
     let status: RecorderController.Status
-    var size: CGFloat = 11
+    var size: CGFloat = 9
 
     var body: some View {
         ZStack {
             if status == .recording {
                 Circle()
-                    .fill(AearTheme.coralAmber.opacity(0.28))
-                    .frame(width: size * 2.1, height: size * 2.1)
+                    .fill(AearTheme.coralAmber.opacity(0.22))
+                    .frame(width: size * 2.0, height: size * 2.0)
             } else if status == .standby {
                 Circle()
-                    .fill(AearTheme.cerulean.opacity(0.20))
-                    .frame(width: size * 2.1, height: size * 2.1)
+                    .fill(AearTheme.pineGreen.opacity(0.18))
+                    .frame(width: size * 2.0, height: size * 2.0)
             }
             Circle()
                 .fill(dotColor)
                 .frame(width: size, height: size)
         }
-        .frame(width: size * 2.1, height: size * 2.1)
+        .frame(width: size * 2.0, height: size * 2.0)
     }
 
     private var dotColor: Color {
         switch status {
         case .recording: return AearTheme.coralAmber
-        case .standby: return AearTheme.cerulean
+        case .standby: return AearTheme.pineGreen
         case .idle: return .secondary.opacity(0.45)
         case .paused, .failed: return .orange
         }
@@ -228,6 +536,7 @@ struct ObservedLiveWaveform: View {
 /// Live dual-track call banner showing real-time mic ("我") and system audio ("对方") levels
 /// rendered via single-pass `Canvas` without triggering parent view redraws.
 struct DualTrackCallMeterBanner: View {
+    @Environment(\.colorScheme) private var scheme
     @ObservedObject var meter: AudioMeterState
     let title: String
     var isMicMuted: Bool = false
@@ -240,10 +549,10 @@ struct DualTrackCallMeterBanner: View {
             HStack(spacing: 6) {
                 Image(systemName: "headphones")
                     .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(AearTheme.cerulean)
+                    .foregroundStyle(AearTheme.ceruleanInk(scheme))
                 Text(title)
                     .font(AearFont.metaMedium)
-                    .foregroundStyle(AearTheme.cerulean)
+                    .foregroundStyle(AearTheme.ceruleanInk(scheme))
                     .lineLimit(1)
                     .truncationMode(.tail)
                 Spacer(minLength: 4)
@@ -255,11 +564,11 @@ struct DualTrackCallMeterBanner: View {
                             Text(isMicMuted ? (isHardwareMuted ? "硬件闭麦" : "仅电脑声") : "闭麦听会")
                                 .font(.system(size: 10, weight: .semibold))
                         }
-                        .foregroundStyle(isMicMuted ? Color.white : AearTheme.cerulean)
+                        .foregroundStyle(isMicMuted ? Color.white : AearTheme.ceruleanInk(scheme))
                         .padding(.horizontal, 7)
                         .padding(.vertical, 3)
                         .background(
-                            isMicMuted ? AearTheme.coralAmber : AearTheme.cerulean.opacity(0.13),
+                            isMicMuted ? AearTheme.coralAmber : AearTheme.cerulean.opacity(0.12),
                             in: Capsule()
                         )
                     }
@@ -276,8 +585,8 @@ struct DualTrackCallMeterBanner: View {
             }
 
             HStack(spacing: 10) {
-                trackMeter(label: isMicMuted ? "闭麦" : "我", level: isMicMuted ? 0 : meter.currentLevel, tint: AearTheme.coralAmber)
-                trackMeter(label: "对方", level: meter.systemLevel, tint: AearTheme.cerulean)
+                trackMeter(label: isMicMuted ? "闭麦" : "左轨·我", level: isMicMuted ? 0 : meter.currentLevel, tint: AearTheme.pineGreen)
+                trackMeter(label: "右轨·对方", level: meter.systemLevel, tint: AearTheme.cerulean)
             }
 
             if !meter.hasSystemAudioSignal {
@@ -288,14 +597,14 @@ struct DualTrackCallMeterBanner: View {
                     Spacer()
                     Button("检查权限", action: onOpenPrivacy)
                         .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(AearTheme.cerulean)
+                        .foregroundStyle(AearTheme.ceruleanInk(scheme))
                         .buttonStyle(.plain)
                 }
             }
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 8)
-        .background(AearTheme.ceruleanSoft, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .background(AearTheme.ceruleanTintFill(scheme).opacity(0.75), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
         .onAppear { meter.beginObserving() }
         .onDisappear { meter.endObserving() }
     }
@@ -303,7 +612,7 @@ struct DualTrackCallMeterBanner: View {
     private func trackMeter(label: String, level: Float, tint: Color) -> some View {
         HStack(spacing: 5) {
             Text(label)
-                .font(.system(size: 11, weight: .semibold))
+                .font(.system(size: 10.5, weight: .medium))
                 .foregroundStyle(.secondary)
             Canvas { context, size in
                 let bars = 10
@@ -319,7 +628,7 @@ struct DualTrackCallMeterBanner: View {
                     )
                 }
             }
-            .frame(height: 6)
+            .frame(height: 5)
         }
         .frame(maxWidth: .infinity)
     }
@@ -346,17 +655,17 @@ struct InputLevelMeter: View {
                 context.fill(Path(roundedRect: rect, cornerRadius: size.height / 2), with: .color(color))
             }
         }
-        .frame(height: 8)
+        .frame(height: 7)
     }
 
     private func barColor(for index: Int) -> Color {
         if index >= segments - 4 { return AearTheme.coralAmber }
         if index >= segments - 9 { return Color.orange.opacity(0.85) }
-        return AearTheme.cerulean
+        return AearTheme.pineGreen
     }
 }
 
-/// Shared native dropdown menu for picking the recording microphone directly inside A-ear.
+/// Shared native dropdown menu for picking the recording microphone directly inside Earpiece.
 struct InputDeviceMenu<Label: View>: View {
     @ObservedObject var controller: RecorderController
     @ViewBuilder var label: () -> Label

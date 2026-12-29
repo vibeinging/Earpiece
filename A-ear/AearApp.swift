@@ -1,6 +1,21 @@
 import AearAudio
 import AearCore
+import AppKit
 import SwiftUI
+
+@MainActor
+private final class EarpieceAppDelegate: NSObject, NSApplicationDelegate {
+    static var openMainWindow: (@MainActor () -> Void)?
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if !flag {
+            Self.openMainWindow?()
+        } else {
+            sender.activate(ignoringOtherApps: true)
+        }
+        return true
+    }
+}
 
 @main
 enum AearApp {
@@ -95,6 +110,10 @@ private enum AearAppBootstrap {
     ) {
         guard !didCheckOnboarding else { return }
         didCheckOnboarding = true
+        EarpieceAppDelegate.openMainWindow = {
+            NSApp.activate(ignoringOtherApps: true)
+            openWindow(id: AearApp.mainWindowID)
+        }
         if controller.needsOnboarding {
             NSApp.activate(ignoringOtherApps: true)
             openWindow(id: AearApp.onboardingWindowID)
@@ -118,6 +137,7 @@ private enum AearAppBootstrap {
 
 @available(macOS 15.0, *)
 private struct AearModernApp: App {
+    @NSApplicationDelegateAdaptor(EarpieceAppDelegate.self) private var appDelegate
     @Environment(\.openWindow) private var openWindow
     @Environment(\.dismissWindow) private var dismissWindow
     @StateObject private var controller: RecorderController
@@ -166,7 +186,7 @@ private struct AearModernApp: App {
             MainWindow(section: $section, recorder: controller, transcript: transcript, copilot: copilot, updater: updater)
         }
         .windowStyle(.hiddenTitleBar)
-        .defaultSize(width: 960, height: 640)
+        .defaultSize(width: 1080, height: 720)
         .defaultLaunchBehavior(.suppressed)
 
         Window("欢迎使用耳返 Earpiece", id: AearApp.onboardingWindowID) {
@@ -182,6 +202,7 @@ private struct AearModernApp: App {
 }
 
 private struct AearLegacyApp: App {
+    @NSApplicationDelegateAdaptor(EarpieceAppDelegate.self) private var appDelegate
     @Environment(\.openWindow) private var openWindow
     @Environment(\.dismissWindow) private var dismissWindow
     @StateObject private var controller: RecorderController
@@ -230,7 +251,7 @@ private struct AearLegacyApp: App {
             MainWindow(section: $section, recorder: controller, transcript: transcript, copilot: copilot, updater: updater)
         }
         .windowStyle(.hiddenTitleBar)
-        .defaultSize(width: 960, height: 640)
+        .defaultSize(width: 1080, height: 720)
 
         Window("欢迎使用耳返 Earpiece", id: AearApp.onboardingWindowID) {
             OnboardingView(recorder: controller, transcript: transcript) {

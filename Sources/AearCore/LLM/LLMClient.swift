@@ -778,12 +778,397 @@ extension LLMClient {
 
 public protocol LLMStreamingTransport: Sendable {
     func stream(_ request: URLRequest) async throws -> AsyncThrowingStream<String, Error>
+    func streamEvents(_ request: URLRequest) async throws -> AsyncThrowingStream<LLMStreamEvent, Error>
+}
+
+public extension LLMStreamingTransport {
+    func streamEvents(_ request: URLRequest) async throws -> AsyncThrowingStream<LLMStreamEvent, Error> {
+        let textStream = try await stream(request)
+        return AsyncThrowingStream { continuation in
+            let task = Task {
+                do {
+                    for try await delta in textStream {
+                        try Task.checkCancellation()
+                        continuation.yield(.textDelta(delta))
+                    }
+                    continuation.yield(.finish(reason: "stop"))
+                    continuation.finish()
+                } catch {
+                    continuation.finish(throwing: error)
+                }
+            }
+            continuation.onTermination = { _ in task.cancel() }
+        }
+    }
+}
+
+public enum JSONValue: Codable, Equatable, Sendable {
+    case null
+    case bool(Bool)
+    case int(Int64)
+    case double(Double)
+    case string(String)
+    case array([JSONValue])
+    case object([String: JSONValue])
+
+    public var stringValue: String? {
+        if case .string(let s) = self { return s }
+        return nil
+    }
+
+    public var intValue: Int? {
+        switch self {
+        case .int(let v): return Int(v)
+        case .double(let d) where d.isFinite && d.rounded() == d: return Int(d)
+        case .string(let s): return Int(s.trimmingCharacters(in: .whitespacesAndNewlines))
+        default: return nil
+        }
+    }
+
+    public var boolValue: Bool? {
+        switch self {
+        case .bool(let b): return b
+        case .string(let s):
+            switch s.lowercased() {
+            case "true", "1": return true
+            case "false", "0": return false
+            default: return nil
+            }
+        default: return nil
+        }
+    }
+
+    public var arrayValue: [JSONValue]? {
+        if case .array(let a) = self { return a }
+        return nil
+    }
+
+    public var objectValue: [String: JSONValue]? {
+        if case .object(let o) = self { return o }
+        return nil
+    }
+
+    public static func decodeObject(from jsonString: String) -> [String: JSONValue]? {
+        let trimmed = jsonString.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty { return [:] }
+        guard let data = trimmed.data(using: .utf8),
+              let value = try? JSONDecoder().decode(JSONValue.self, from: data),
+              case .object(let dict) = value else {
+            return nil
+        }
+        return dict
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        if container.decodeNil() {
+            self = .null
+        } else if let b = try? container.decode(Bool.self) {
+            self = .bool(b)
+        } else if let i = try? container.decode(Int64.self) {
+            self = .int(i)
+        } else if let d = try? container.decode(Double.self) {
+            self = .double(d)
+        } else if let s = try? container.decode(String.self) {
+            self = .string(s)
+        } else if let a = try? container.decode([JSONValue].self) {
+            self = .array(a)
+        } else if let o = try? container.decode([String: JSONValue].self) {
+            self = .object(o)
+        } else {
+            throw DecodingError.dataCorruptedError(in: container, debugDescription: "Unsupported JSONValue")
+        }
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        switch self {
+        case .null: try container.encodeNil()
+        case .bool(let b): try container.encode(b)
+        case .int(let i): try container.encode(i)
+        case .double(let d): try container.encode(d)
+        case .string(let s): try container.encode(s)
+        case .array(let a): try container.encode(a)
+        case .object(let o): try container.encode(o)
+        }
+    }
+}
+
+public struct LLMToolDefinition: Equatable, Sendable, Encodable {
+    public var name: String
+    public var description: String
+    public var parameters: [String: JSONValue]
+
+    public init(name: String, description: String, parameters: [String: JSONValue]) {
+        self.name = name
+        self.description = description
+        self.parameters = parameters
+    }
+
+    private struct FunctionSpec: Encodable {
+        var name: String
+        var description: String
+        var parameters: [String: JSONValue]
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case type, function
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode("function", forKey: .type)
+        try c.encode(FunctionSpec(name: name, description: description, parameters: parameters), forKey: .function)
+    }
+}
+
+public struct LLMToolCall: Codable, Equatable, Sendable {
+    public var id: String
+    public var name: String
+    public var argumentsJSON: String
+
+    public init(id: String, name: String, argumentsJSON: String) {
+        self.id = id
+        self.name = name
+        self.argumentsJSON = argumentsJSON
+    }
+}
+
+public enum LLMChatMessage: Equatable, Sendable {
+    case system(String)
+    case user(String)
+    case assistant(content: String, toolCalls: [LLMToolCall])
+    case tool(toolCallID: String, name: String, content: String)
+
+    public var approximateCharacterCount: Int {
+        switch self {
+        case .system(let s), .user(let s): return s.count
+        case .assistant(let c, let calls):
+            return c.count + calls.reduce(0) { $0 + $1.name.count + $1.argumentsJSON.count + 24 }
+        case .tool(_, let name, let content):
+            return name.count + content.count + 16
+        }
+    }
+}
+
+public enum LLMStreamEvent: Equatable, Sendable {
+    case textDelta(String)
+    case toolCallDelta(index: Int, id: String?, name: String?, argumentsDelta: String?)
+    case finish(reason: String?)
+}
+
+public struct LLMAssistantTurn: Equatable, Sendable {
+    public var content: String
+    public var toolCalls: [LLMToolCall]
+    public var finishReason: String?
+
+    public init(content: String = "", toolCalls: [LLMToolCall] = [], finishReason: String? = nil) {
+        self.content = content
+        self.toolCalls = toolCalls
+        self.finishReason = finishReason
+    }
+}
+
+extension LLMClient {
+    private struct WireToolCall: Encodable {
+        struct WireFunction: Encodable {
+            var name: String
+            var arguments: String
+        }
+        var id: String
+        var type: String = "function"
+        var function: WireFunction
+    }
+
+    private struct WireChatMessage: Encodable {
+        var role: String
+        var content: String
+        var tool_calls: [WireToolCall]?
+        var tool_call_id: String?
+        var name: String?
+
+        init(_ message: LLMChatMessage) {
+            switch message {
+            case .system(let text):
+                self.role = "system"
+                self.content = text
+            case .user(let text):
+                self.role = "user"
+                self.content = text
+            case .assistant(let text, let calls):
+                self.role = "assistant"
+                self.content = text
+                if !calls.isEmpty {
+                    self.tool_calls = calls.map {
+                        WireToolCall(id: $0.id, function: .init(name: $0.name, arguments: $0.argumentsJSON))
+                    }
+                }
+            case .tool(let callID, let toolName, let text):
+                self.role = "tool"
+                self.content = text
+                self.tool_call_id = callID
+                self.name = toolName
+            }
+        }
+    }
+
+    private struct AgentChatRequest: Encodable {
+        var model: String
+        var messages: [WireChatMessage]
+        var tools: [LLMToolDefinition]?
+        var tool_choice: String?
+        var temperature: Double
+        var max_tokens: Int
+        var stream: Bool
+    }
+
+    private static func agentChatRequest(
+        url: URL,
+        model: String,
+        apiKey: String?,
+        messages: [LLMChatMessage],
+        tools: [LLMToolDefinition],
+        temperature: Double,
+        maxTokens: Int,
+        timeoutSeconds: TimeInterval
+    ) throws -> URLRequest {
+        var request = URLRequest(url: url, timeoutInterval: timeoutSeconds)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("text/event-stream, application/json", forHTTPHeaderField: "Accept")
+        if let apiKey {
+            request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+        }
+        let payload = AgentChatRequest(
+            model: model,
+            messages: messages.map(WireChatMessage.init),
+            tools: tools.isEmpty ? nil : tools,
+            tool_choice: tools.isEmpty ? nil : "auto",
+            temperature: temperature,
+            max_tokens: maxTokens,
+            stream: true
+        )
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.withoutEscapingSlashes]
+        request.httpBody = try encoder.encode(payload)
+        return request
+    }
+
+    /// Streams one OpenAI-compatible multi-turn assistant response with optional tool declarations.
+    /// Falls back cleanly to a tool-less request if a legacy endpoint rejects `tools` with HTTP 400.
+    public static func streamAgentTurn(
+        settings: LLMSettings,
+        apiKey: String?,
+        modelOverride: String? = nil,
+        messages: [LLMChatMessage],
+        tools: [LLMToolDefinition] = [],
+        temperature: Double = 0.2,
+        maxTokens: Int = 4096,
+        timeoutSeconds: TimeInterval = 60,
+        streamingTransport: LLMStreamingTransport = URLSessionLLMStreamingTransport(),
+        onTextDelta: (@Sendable (String) -> Void)? = nil
+    ) async throws -> LLMAssistantTurn {
+        try Task.checkCancellation()
+        guard settings.enabled else { throw LLMError.disabled }
+        let override = modelOverride?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let model = override.isEmpty ? settings.effectiveCopilotModel : override
+        guard !model.isEmpty else { throw LLMError.invalidResponse("未指定模型") }
+        let url = try chatCompletionsURL(from: settings)
+        let key = try validatedKey(for: settings, apiKey: apiKey)
+
+        let eventStream: AsyncThrowingStream<LLMStreamEvent, Error>
+        do {
+            let req = try agentChatRequest(
+                url: url, model: model, apiKey: key, messages: messages,
+                tools: tools, temperature: temperature, maxTokens: maxTokens,
+                timeoutSeconds: timeoutSeconds
+            )
+            eventStream = try await streamingTransport.streamEvents(req)
+        } catch let LLMError.httpError(code, body) where code == 400 && !tools.isEmpty {
+            let lower = body.lowercased()
+            if lower.contains("tool") || lower.contains("function") {
+                let fallbackReq = try agentChatRequest(
+                    url: url, model: model, apiKey: key, messages: messages,
+                    tools: [], temperature: temperature, maxTokens: maxTokens,
+                    timeoutSeconds: timeoutSeconds
+                )
+                eventStream = try await streamingTransport.streamEvents(fallbackReq)
+            } else {
+                throw LLMError.httpError(code, body)
+            }
+        }
+
+        struct PartialToolCall {
+            var id: String = ""
+            var name: String = ""
+            var arguments: String = ""
+        }
+
+        var content = ""
+        var partialCalls: [Int: PartialToolCall] = [:]
+        var finishReason: String?
+
+        for try await event in eventStream {
+            try Task.checkCancellation()
+            switch event {
+            case .textDelta(let delta):
+                if !delta.isEmpty {
+                    content += delta
+                    onTextDelta?(delta)
+                }
+            case .toolCallDelta(let index, let id, let name, let argsDelta):
+                var entry = partialCalls[index] ?? PartialToolCall()
+                if let id, !id.isEmpty { entry.id = id }
+                if let name, !name.isEmpty { entry.name += name }
+                if let argsDelta, !argsDelta.isEmpty { entry.arguments += argsDelta }
+                partialCalls[index] = entry
+            case .finish(let reason):
+                if let reason, !reason.isEmpty {
+                    finishReason = reason
+                }
+            }
+        }
+        try Task.checkCancellation()
+
+        let orderedCalls = partialCalls.keys.sorted().compactMap { idx -> LLMToolCall? in
+            guard let item = partialCalls[idx] else { return nil }
+            let trimmedName = item.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmedName.isEmpty else { return nil }
+            let callID = item.id.isEmpty ? "call_\(idx)" : item.id
+            return LLMToolCall(id: callID, name: trimmedName, argumentsJSON: item.arguments)
+        }
+
+        return LLMAssistantTurn(
+            content: content,
+            toolCalls: orderedCalls,
+            finishReason: finishReason
+        )
+    }
 }
 
 public struct URLSessionLLMStreamingTransport: LLMStreamingTransport {
     public init() {}
 
     public func stream(_ request: URLRequest) async throws -> AsyncThrowingStream<String, Error> {
+        let events = try await streamEvents(request)
+        return AsyncThrowingStream { continuation in
+            let task = Task {
+                do {
+                    for try await event in events {
+                        if case .textDelta(let text) = event {
+                            continuation.yield(text)
+                        }
+                    }
+                    continuation.finish()
+                } catch {
+                    continuation.finish(throwing: error)
+                }
+            }
+            continuation.onTermination = { _ in task.cancel() }
+        }
+    }
+
+    public func streamEvents(_ request: URLRequest) async throws -> AsyncThrowingStream<LLMStreamEvent, Error> {
         let (bytes, response) = try await URLSession.shared.bytes(for: request)
         guard let http = response as? HTTPURLResponse else {
             bytes.task.cancel()
@@ -792,20 +1177,24 @@ public struct URLSessionLLMStreamingTransport: LLMStreamingTransport {
         guard (200...299).contains(http.statusCode) else {
             defer { bytes.task.cancel() }
             var body = Data()
-            for try await byte in bytes.prefix(1024) { body.append(byte) }
+            for try await byte in bytes.prefix(2048) { body.append(byte) }
             throw LLMError.httpError(http.statusCode, String(decoding: body, as: UTF8.self))
         }
         return AsyncThrowingStream { continuation in
             let producer = Task {
                 defer { bytes.task.cancel() }
                 do {
-                    var decoder = CompletionLineDecoder()
+                    var decoder = AgentStreamLineDecoder()
                     for try await line in bytes.lines {
                         try Task.checkCancellation()
-                        if let text = try decoder.ingest(line) { continuation.yield(text) }
+                        for event in try decoder.ingest(line) {
+                            continuation.yield(event)
+                        }
                         if decoder.done { break }
                     }
-                    if let text = try decoder.finish() { continuation.yield(text) }
+                    for event in try decoder.finish() {
+                        continuation.yield(event)
+                    }
                     continuation.finish()
                 } catch {
                     continuation.finish(throwing: error)
@@ -816,30 +1205,36 @@ public struct URLSessionLLMStreamingTransport: LLMStreamingTransport {
     }
 }
 
-/// Some compatible gateways return pretty-printed JSON even with stream=true.
-struct CompletionLineDecoder {
+/// Decodes OpenAI-compatible SSE frames (`delta.content`, `delta.tool_calls`, `finish_reason`)
+/// as well as non-streaming pretty-printed JSON fallbacks.
+struct AgentStreamLineDecoder {
     private var json = ""
     private(set) var done = false
 
-    mutating func ingest(_ line: String) throws -> String? {
-        guard !done else { return nil }
-        let line = line.trimmingCharacters(in: .whitespacesAndNewlines)
-        if line.isEmpty || line.hasPrefix(":") || line.hasPrefix("event:") ||
-            line.hasPrefix("id:") || line.hasPrefix("retry:") { return nil }
-        guard line.hasPrefix("data:") else {
-            json += line + "\n"
-            return nil
+    mutating func ingest(_ line: String) throws -> [LLMStreamEvent] {
+        guard !done else { return [] }
+        let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty || trimmed.hasPrefix(":") || trimmed.hasPrefix("event:") ||
+            trimmed.hasPrefix("id:") || trimmed.hasPrefix("retry:") {
+            return []
         }
-        let payload = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
-        if payload == "[DONE]" { done = true; return nil }
-        return payload.isEmpty ? nil : try content(payload)
+        guard trimmed.hasPrefix("data:") else {
+            json += trimmed + "\n"
+            return []
+        }
+        let payload = trimmed.dropFirst(5).trimmingCharacters(in: .whitespaces)
+        if payload == "[DONE]" {
+            done = true
+            return []
+        }
+        return payload.isEmpty ? [] : try decodePayload(payload)
     }
 
-    func finish() throws -> String? {
-        json.isEmpty ? nil : try content(json)
+    func finish() throws -> [LLMStreamEvent] {
+        json.isEmpty ? [] : try decodePayload(json)
     }
 
-    private func content(_ payload: String) throws -> String? {
+    private func decodePayload(_ payload: String) throws -> [LLMStreamEvent] {
         guard let object = try? JSONSerialization.jsonObject(with: Data(payload.utf8)) as? [String: Any] else {
             throw LLMError.invalidResponse("模型响应不是合法 JSON")
         }
@@ -847,12 +1242,59 @@ struct CompletionLineDecoder {
            let errMsg = errObj["message"] as? String, !errMsg.isEmpty {
             throw LLMError.invalidResponse("模型返回错误：\(errMsg)")
         }
-        guard let choices = object["choices"] as? [[String: Any]] else {
+        guard let choices = object["choices"] as? [[String: Any]], let first = choices.first else {
             // Trailing usage-only / keepalive metadata SSE frames may omit `choices`.
+            return []
+        }
+
+        var events: [LLMStreamEvent] = []
+        let container = (first["delta"] ?? first["message"]) as? [String: Any]
+
+        if let text = container?["content"] as? String, !text.isEmpty {
+            events.append(.textDelta(text))
+        }
+
+        if let rawCalls = container?["tool_calls"] as? [[String: Any]] {
+            for (fallbackIdx, call) in rawCalls.enumerated() {
+                let idx = (call["index"] as? Int) ?? fallbackIdx
+                let id = call["id"] as? String
+                let fn = call["function"] as? [String: Any]
+                let name = fn?["name"] as? String
+                let args = fn?["arguments"] as? String
+                if id != nil || name != nil || args != nil {
+                    events.append(.toolCallDelta(index: idx, id: id, name: name, argumentsDelta: args))
+                }
+            }
+        }
+
+        if let finishReason = first["finish_reason"] as? String, !finishReason.isEmpty {
+            events.append(.finish(reason: finishReason))
+        }
+
+        return events
+    }
+}
+
+/// Backward-compatible wrapper retained for existing unit tests calling `CompletionLineDecoder`.
+struct CompletionLineDecoder {
+    private var inner = AgentStreamLineDecoder()
+    var done: Bool { inner.done }
+
+    mutating func ingest(_ line: String) throws -> String? {
+        let events = try inner.ingest(line)
+        let texts = events.compactMap { event -> String? in
+            if case .textDelta(let s) = event { return s }
             return nil
         }
-        guard let first = choices.first else { return nil }
-        let message = (first["delta"] ?? first["message"]) as? [String: Any]
-        return message?["content"] as? String
+        return texts.isEmpty ? nil : texts.joined()
+    }
+
+    func finish() throws -> String? {
+        let events = try inner.finish()
+        let texts = events.compactMap { event -> String? in
+            if case .textDelta(let s) = event { return s }
+            return nil
+        }
+        return texts.isEmpty ? nil : texts.joined()
     }
 }

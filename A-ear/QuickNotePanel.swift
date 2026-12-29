@@ -210,25 +210,8 @@ private struct QuickNoteContentView: View {
             .padding(.vertical, 10)
         }
         .frame(width: 580, height: 164)
-        .background(
-            RoundedRectangle(cornerRadius: 20, style: .continuous)
-                .fill(.ultraThickMaterial)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 20, style: .continuous)
-                .strokeBorder(
-                    LinearGradient(
-                        colors: [
-                            Color.white.opacity(scheme == .dark ? 0.22 : 0.65),
-                            Color.primary.opacity(scheme == .dark ? 0.12 : 0.08),
-                        ],
-                        startPoint: .topLeading,
-                        endPoint: .bottomTrailing
-                    ),
-                    lineWidth: 1
-                )
-        )
-        .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .tahoeLiquidGlass(cornerRadius: 22)
+        .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
         .onAppear {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.04) {
                 isFocused = true

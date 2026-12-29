@@ -6,12 +6,14 @@ import SwiftUI
 /// Grouped Liquid Glass settings workspace with generous readable typography,
 /// in-app input device selector + live mic level meter, storage settings, and speaker voiceprint management.
 struct SettingsPane: View {
+    @Environment(\.colorScheme) private var scheme
     @Environment(\.openWindow) private var openWindow
     @ObservedObject var controller: RecorderController
     @ObservedObject var transcript: TranscriptController
     @ObservedObject var copilot: CopilotCoordinator
     @ObservedObject var updater: AppUpdateController
 
+    @State private var accessibilityTrusted = MeetingWindowInspector.isAccessibilityTrusted()
     @State private var newSpeakerName = ""
     @State private var showEvents = false
     @State private var enrollingSpeaker: SpeakerRecord?
@@ -23,11 +25,11 @@ struct SettingsPane: View {
     @State private var showFullPairingCode = false
     @State private var showPairingQR = false
     @State private var showMultiDeviceSync = false
-    @State private var selectedTab: SettingsTab = .recording
+    @State private var selectedTab: SettingsTab = .intelligence
 
     private enum SettingsTab: String, CaseIterable, Identifiable {
-        case recording
         case intelligence
+        case recording
         case storage
         case advanced
 
@@ -35,8 +37,8 @@ struct SettingsPane: View {
 
         var title: String {
             switch self {
+            case .intelligence: return "备战与 AI"
             case .recording: return "录音与通话"
-            case .intelligence: return "AI 与声纹"
             case .storage: return "存储与更新"
             case .advanced: return "高级扩展"
             }
@@ -44,8 +46,8 @@ struct SettingsPane: View {
 
         var symbol: String {
             switch self {
-            case .recording: return "mic.fill"
             case .intelligence: return "sparkles"
+            case .recording: return "mic.fill"
             case .storage: return "externaldrive.fill"
             case .advanced: return "puzzlepiece.extension"
             }
@@ -59,77 +61,64 @@ struct SettingsPane: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            // Fixed clean header + segmented tab bar
+            // Clean Pure Tahoe header + pill segmented control
             VStack(alignment: .leading, spacing: 14) {
                 HStack(alignment: .center) {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text("设置")
-                            .font(AearFont.pageTitle)
-                        Text("所有配置即时生效，数据默认仅保存在你的本机设备。")
-                            .font(AearFont.meta)
-                            .foregroundStyle(.secondary)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("会前备战与设置")
+                            .font(AearFont.heroTitle)
+                        Text("所有配置即时生效，录音、声纹与纪要默认仅保存在你的本机设备。")
+                            .font(.system(size: 13))
+                            .foregroundStyle(AearTheme.secondaryInk(scheme))
                     }
                     Spacer()
                     Button {
                         openWindow(id: AearApp.onboardingWindowID)
                     } label: {
                         Label("新手引导", systemImage: "sparkles")
-                            .font(AearFont.metaMedium)
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundStyle(AearTheme.neutralPillInk(scheme))
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .background(AearTheme.subtleFill(scheme), in: Capsule())
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.regular)
+                    .buttonStyle(.plain)
                 }
 
-                HStack(spacing: 6) {
-                    ForEach(SettingsTab.allCases) { tab in
-                        let active = selectedTab == tab
-                        Button {
-                            withAnimation(.easeInOut(duration: 0.16)) {
-                                selectedTab = tab
-                            }
-                        } label: {
-                            HStack(spacing: 6) {
-                                Image(systemName: tab.symbol)
-                                    .font(.system(size: 12, weight: .semibold))
-                                Text(tab.title)
-                                    .font(.system(size: 13, weight: active ? .semibold : .medium))
-                                if tab == .storage, updater.availableRelease != nil {
-                                    Circle()
-                                        .fill(active ? Color.white : AearTheme.cerulean)
-                                        .frame(width: 6, height: 6)
-                                }
-                            }
-                            .foregroundStyle(active ? Color.white : Color.primary.opacity(0.78))
-                            .padding(.horizontal, 13)
-                            .padding(.vertical, 7)
-                            .background(
-                                active ? AnyShapeStyle(AearTheme.cerulean) : AnyShapeStyle(Color.primary.opacity(0.055)),
-                                in: Capsule()
-                            )
-                        }
-                        .buttonStyle(.plain)
-                    }
-                    Spacer()
-                }
+                TahoeSegmentedControl(
+                    options: SettingsTab.allCases.map { tab in
+                        .init(
+                            value: tab,
+                            title: tab.title,
+                            symbol: tab.symbol,
+                            showDot: tab == .storage && updater.availableRelease != nil
+                        )
+                    },
+                    selection: $selectedTab,
+                    equalWidth: false
+                )
             }
-            .frame(maxWidth: 720, alignment: .leading)
-            .padding(.horizontal, 28)
-            .padding(.top, 34)
-            .padding(.bottom, 14)
+            .frame(maxWidth: 820, alignment: .leading)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 38)
+            .padding(.top, 26)
+            .padding(.bottom, 16)
 
-            Divider().opacity(0.35)
+            Rectangle()
+                .fill(AearTheme.hairline(scheme))
+                .frame(height: 1)
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
                     switch selectedTab {
+                    case .intelligence:
+                        WorkspaceProfilesCard(copilot: copilot)
+                        copilotCard
+                        aiModelCard
+                        speakersCard
                     case .recording:
                         recordingCard
                         senseVoiceCard
-                    case .intelligence:
-                        aiModelCard
-                        copilotCard
-                        WorkspaceProfilesCard(copilot: copilot)
-                        speakersCard
                     case .storage:
                         softwareUpdateCard
                         storageCard
@@ -140,12 +129,13 @@ struct SettingsPane: View {
                         eventsCard
                     }
                 }
-                .frame(maxWidth: 720, alignment: .leading)
-                .frame(maxWidth: .infinity)
-                .padding(.horizontal, 28)
+                .frame(maxWidth: 820, alignment: .leading)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 38)
                 .padding(.vertical, 22)
             }
         }
+        .background(AearTheme.canvasBackground(scheme))
         .tint(AearTheme.cerulean)
         .task {
             controller.refreshInputDevices()
@@ -331,6 +321,23 @@ struct SettingsPane: View {
                 Toggle("启用实时副驾", isOn: setting(\.copilotEnabled))
                 Toggle("通话自动弹出防投屏耳返窗", isOn: setting(\.copilotAutoPopupInCall))
                     .disabled(!controller.settings.copilotEnabled)
+                LabeledContent("我的名字 / 花名（被点名提醒）") {
+                    TextField("例如：建明, 武建明, Four", text: setting(\.userNameAliases))
+                }
+                Toggle("自动学习参会人声纹", isOn: setting(\.autoLearnMeetingVoiceprints))
+                LabeledContent("会议窗口发言人识别（辅助功能）") {
+                    if accessibilityTrusted {
+                        TahoeTagPill(text: "辅助功能：已授权", style: .green, showDot: true)
+                    } else {
+                        Button("授权辅助功能") { MeetingWindowInspector.promptAccessibilityPermission() }
+                    }
+                }
+                .onAppear { accessibilityTrusted = MeetingWindowInspector.isAccessibilityTrusted() }
+                .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+                    accessibilityTrusted = MeetingWindowInspector.isAccessibilityTrusted()
+                }
+                Text("通话时读取会议窗口中的发言人和参会人。开启自动学习后，会将发言明确的参会人声纹保存在本机。")
+                    .font(AearFont.meta).foregroundStyle(.secondary)
                 Picker("默认对方语言模式", selection: setting(\.peerLanguageMode)) {
                     ForEach(PeerLanguageMode.allCases, id: \.self) { mode in
                         Text(mode.displayName).tag(mode)
@@ -1638,42 +1645,21 @@ struct SettingsPane: View {
         options: [(T, String)],
         selection: Binding<T>
     ) -> some View {
-        HStack(spacing: 2) {
-            ForEach(options, id: \.0) { value, title in
-                let active = selection.wrappedValue == value
-                Button {
-                    selection.wrappedValue = value
-                } label: {
-                    Text(title)
-                        .font(.system(size: 12, weight: active ? .semibold : .medium))
-                        .foregroundStyle(active ? AearTheme.cerulean : Color.primary.opacity(0.72))
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 5)
-                        .background(
-                            active ? AnyShapeStyle(Color(nsColor: .controlBackgroundColor)) : AnyShapeStyle(Color.clear),
-                            in: RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        )
-                        .shadow(color: active ? Color.black.opacity(0.06) : .clear, radius: 2, x: 0, y: 1)
-                }
-                .buttonStyle(.plain)
-            }
-        }
-        .padding(3)
-        .background(Color.primary.opacity(0.055), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        TahoeSegmentedControl(
+            options: options.map { .init(value: $0.0, title: $0.1) },
+            selection: selection,
+            compact: true,
+            equalWidth: false
+        )
     }
 
     private func cardTitle(_ title: String, symbol: String) -> some View {
-        HStack(spacing: 10) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(AearTheme.cerulean.opacity(0.14))
-                    .frame(width: 28, height: 28)
-                Image(systemName: symbol)
-                    .font(.system(size: 13.5, weight: .semibold))
-                    .foregroundStyle(AearTheme.cerulean)
-            }
+        HStack(spacing: 9) {
+            Image(systemName: symbol)
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundStyle(AearTheme.cerulean)
             Text(title)
-                .font(.system(size: 15.5, weight: .semibold))
+                .font(AearFont.sectionTitle)
         }
     }
 

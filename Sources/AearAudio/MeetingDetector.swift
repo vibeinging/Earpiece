@@ -231,6 +231,14 @@ public final class MeetingDetector: @unchecked Sendable {
         return nil
     }
 
+    public static func processPIDs(for meeting: ActiveMeeting) -> [pid_t] {
+        var seen = Set<pid_t>()
+        return meeting.processObjectIDs.compactMap { objectID in
+            let pid = processPID(objectID)
+            return pid > 0 && seen.insert(pid).inserted ? pid : nil
+        }
+    }
+
     /// CoreAudio process object ID for A-ear itself, so global system taps can exclude A-ear's
     /// own playback audio.
     public static func currentProcessObjectID() -> AudioObjectID? {

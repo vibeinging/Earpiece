@@ -1,6 +1,7 @@
 import Foundation
 
 public enum CopilotTriggerKind: Equatable, Sendable {
+    case mentionedMe
     case none, peerQuestion, technicalOrHistoryClaim, longMonologueInterjection, manualQuery(String)
 }
 
@@ -12,6 +13,7 @@ public enum QuestionAndClaimDetector {
         guard latestTurn.isFinal, latestTurn.role != .me else { return .none }
         let text = latestTurn.text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !text.isEmpty else { return .none }
+        if latestTurn.mentionsMe { return .mentionedMe }
         let questions = ["?", "？", "吗", "怎么", "如何", "为什么", "能否", "是否", "是不是",
                          "什么", "多少", "哪儿", "哪里", "哪个", "能不能", "请问", "你觉得", "你看呢"]
         let starters = ["how ", "what ", "when ", "why ", "which ", "who ", "where ", "can ",

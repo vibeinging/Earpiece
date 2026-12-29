@@ -59,6 +59,14 @@ final class MeetingCopilotEngineTests: XCTestCase {
         return engine
     }
 
+    private func requestPrompts(_ request: URLRequest) throws -> (system: String, user: String) {
+        let body = try JSONSerialization.jsonObject(with: XCTUnwrap(request.httpBody)) as? [String: Any]
+        let messages = try XCTUnwrap(body?["messages"] as? [[String: Any]])
+        let system = try XCTUnwrap(messages.first { ($0["role"] as? String) == "system" }?["content"] as? String)
+        let user = try XCTUnwrap(messages.last { ($0["role"] as? String) == "user" }?["content"] as? String)
+        return (system, user)
+    }
+
     func testSettingsAndStreamingRequest() async throws {
         var legacy = try JSONDecoder().decode(LLMSettings.self, from: Data(#"{"model":" normal "}"#.utf8))
         XCTAssertEqual(legacy.copilotModel, "")
@@ -185,6 +193,161 @@ final class MeetingCopilotEngineTests: XCTestCase {
             let snapshot = await engine.currentSnapshot()
             XCTAssertGreaterThanOrEqual(snapshot.evidence?.citations.count ?? 0, 2)
         }
+
+        let question = "刚才那个人说的啥意思"
+        XCTAssertTrue(index.search(query: question).isEmpty)
+        await engine.resetSession()
+        await engine.ingestTurn(.init(startMS: 1, role: .peer, text: "旧话题"))
+        await engine.ingestTurn(.init(startMS: 2, role: .mixed, text: "订单处理"))
+        await engine.ingestTurn(.init(startMS: 3, role: .peer, text: "Use invoiceLookup.", translatedText: "查询发票"))
+        await engine.ingestTurn(.init(startMS: 4, role: .me, text: "我的发言"))
+        await engine.ingestTurn(.init(startMS: 5, role: .peer, text: "还未定稿", isFinal: false))
+        await engine.sendChatMessage(question)
+        let messages = await engine.currentChatMessages()
+        let reply = try XCTUnwrap(messages.last)
+        XCTAssertEqual(reply.retrievalQuery, question)
+        let requests = await mock.requests
+        let lastReq = try XCTUnwrap(requests.last)
+        let prompts = try requestPrompts(lastReq)
+        XCTAssertTrue(prompts.system.contains(PiSystemPrompt.defaultPreamble))
+        XCTAssertTrue(prompts.system.contains("<tools>"))
+        XCTAssertTrue(prompts.system.contains("财务"))
+        XCTAssertTrue(prompts.system.contains(brief.promptContext.prefix(2400)))
+        XCTAssertTrue(prompts.system.contains("Use invoiceLookup."))
+        XCTAssertEqual(prompts.user, question)
+        let reqBody = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(lastReq.httpBody)) as? [String: Any])
+        let declaredTools = try XCTUnwrap(reqBody["tools"] as? [[String: Any]])
+        XCTAssertGreaterThanOrEqual(declaredTools.count, 6)
+    }
+
+    func testChatWindowAndIndependentSystemPrompt() async throws {
+        let mock = Mock("直接回答")
+        let engine = await makeEngine(mock)
+        await engine.updateMeetingContext(title: "交付计划", participants: ["张三"])
+        for i in 1...21 {
+            await engine.ingestTurn(.init(startMS: Int64(i), role: .me, text: "轮次\(i)号"))
+        }
+        try await eventually { !(await engine.currentRollingDigest()).isEmpty }
+        await engine.triggerManualAssist()
+        let before = await engine.lastBuiltPrompts()
+        let original = try XCTUnwrap(before)
+        for i in 1...6 { await engine.sendChatMessage("  追问\(i)号\n") }
+        let requests = await mock.requests
+        let lastReq = try XCTUnwrap(requests.last)
+        let prompts = try requestPrompts(lastReq)
+        XCTAssertFalse(prompts.system.contains("[FOCUS]"))
+        XCTAssertFalse(prompts.system.contains("[REPLY_A]"))
+        XCTAssertTrue(prompts.system.contains(PiSystemPrompt.defaultPreamble))
+        XCTAssertTrue(prompts.system.contains("研发"))
+        XCTAssertTrue(prompts.system.contains("当前会议：交付计划 | 参会人：张三"))
+        XCTAssertTrue(prompts.system.contains("早期会议摘要：摘"))
+        XCTAssertEqual(prompts.system.components(separatedBy: "[me]").count - 1, 20)
+        XCTAssertFalse(prompts.system.contains("轮次1号"))
+        XCTAssertTrue(prompts.system.contains("轮次2号"))
+        let reqBody = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(lastReq.httpBody)) as? [String: Any])
+        let wireMessages = try XCTUnwrap(reqBody["messages"] as? [[String: Any]])
+        // 1 system + 5 prior (user+assistant) turns + 1 latest user turn = 12 messages
+        XCTAssertEqual(wireMessages.count, 12)
+        XCTAssertEqual(prompts.user, "追问6号")
+        let unchanged = await engine.lastBuiltPrompts()
+        XCTAssertEqual(unchanged?.user, original.user)
+        await engine.triggerManualAssist()
+        let after = await engine.lastBuiltPrompts()
+        XCTAssertEqual(Data(try XCTUnwrap(after).system.utf8), Data(original.system.utf8))
+        XCTAssertEqual(original.user.components(separatedBy: "[me]").count - 1, 12)
+    }
+
+    func testChatDoesNotInterruptActiveAssist() async throws {
+        let mock = Mock("继续讨论", holdFirst: true)
+        let engine = await makeEngine(mock)
+        let assist = Task { await engine.triggerManualAssist() }
+        try await eventually { await engine.currentSnapshot().focus == "旧问题" }
+        let before = await engine.currentSnapshot()
+        let (updates, continuation) = AsyncStream<[CopilotChatMessage]>.makeStream()
+        await engine.setOnChatUpdate { continuation.yield($0) }
+        await engine.sendChatMessage(" 怎么接话 ")
+        await engine.clearChat()
+        continuation.finish()
+        var events: [[CopilotChatMessage]] = []
+        for await event in updates { events.append(event) }
+        let first = try XCTUnwrap(events.first)
+        XCTAssertEqual(first.map(\.role), [.user, .assistant])
+        XCTAssertEqual(first.map(\.text), ["怎么接话", ""])
+        XCTAssertTrue(first[1].isStreaming)
+        XCTAssertTrue(events.contains { $0.last?.text == "继续" && $0.last?.isStreaming == true })
+        let completed = try XCTUnwrap(events.dropLast().last?.last)
+        XCTAssertEqual(completed.id, first[1].id)
+        XCTAssertEqual(completed.text, "继续讨论")
+        XCTAssertFalse(completed.isStreaming)
+        XCTAssertEqual(events.last, [])
+        let after = await engine.currentSnapshot()
+        XCTAssertEqual(before, after)
+        let cancelled = await mock.cancelled
+        XCTAssertFalse(cancelled)
+        await engine.resetSession()
+        await assist.value
+    }
+
+    func testOnlyNewChatPreemptsOldChat() async throws {
+        let mock = Mock(holdFirst: true)
+        let engine = await makeEngine(mock)
+        let first = Task { await engine.sendChatMessage("第一次") }
+        try await eventually { await engine.currentChatMessages().last?.text == "[FOCUS]旧问题" }
+        await engine.triggerManualAssist()
+        await engine.sendChatMessage(" \n ")
+        let pending = await engine.currentChatMessages()
+        XCTAssertEqual(pending.last?.isStreaming, true)
+        await engine.sendChatMessage("第二次")
+        await first.value
+        try await eventually { await mock.cancelled }
+        let final = await engine.currentChatMessages()
+        XCTAssertEqual(final.map(\.role), [.user, .assistant, .user, .assistant])
+        XCTAssertFalse(final.contains(where: \.isStreaming))
+        XCTAssertEqual(final[1].text, "[FOCUS]旧问题")
+        XCTAssertEqual(final.last?.text, "[FOCUS]新问题[EVIDENCE]已核对")
+    }
+
+    func testChatClearAndSessionResetCancelPendingUpdates() async throws {
+        for reset in [false, true] {
+            let mock = Mock(holdFirst: true)
+            let engine = await makeEngine(mock)
+            let task = Task { await engine.sendChatMessage("继续") }
+            try await eventually { await engine.currentChatMessages().last?.text == "[FOCUS]旧问题" }
+            let cleared = expectation(description: "清空回调")
+            await engine.setOnChatUpdate { if $0.isEmpty { cleared.fulfill() } }
+            if reset { await engine.resetSession() } else { await engine.clearChat() }
+            await task.value
+            await fulfillment(of: [cleared], timeout: 1)
+            try await eventually { await mock.cancelled }
+            let messages = await engine.currentChatMessages()
+            XCTAssertTrue(messages.isEmpty)
+        }
+    }
+
+    func testChatValidationAndStreamFailure() async throws {
+        struct Failing: LLMStreamingTransport {
+            func stream(_ request: URLRequest) async throws -> AsyncThrowingStream<String, Error> {
+                AsyncThrowingStream {
+                    $0.yield("未完成")
+                    $0.finish(throwing: URLError(.networkConnectionLost))
+                }
+            }
+        }
+        let engine = MeetingCopilotEngine(workspaceIndexer: WorkspaceIndexer(), store: nil, streamingTransport: Failing())
+        await engine.sendChatMessage("\n  ")
+        await engine.sendChatMessage("  启动  ")
+        let disabled = await engine.currentChatMessages()
+        XCTAssertEqual(disabled.map(\.text), ["启动", "请先在设置中启用副驾并配置 AI 模型"])
+        await engine.configure(brief: nil, userRoleBrief: "", peerLanguageMode: .chinese, settings: settings, apiKey: nil)
+        await engine.sendChatMessage("重试")
+        let failed = await engine.currentChatMessages()
+        XCTAssertEqual(failed.last?.isStreaming, false)
+        XCTAssertTrue(try XCTUnwrap(failed.last).text.contains("失败"))
+        let ready = await makeEngine(Mock("收到"))
+        await ready.sendChatMessage(String(repeating: "问", count: 801))
+        let limited = await ready.currentChatMessages()
+        XCTAssertEqual(limited.first?.text.count, 800)
+        XCTAssertEqual(limited.last?.retrievalQuery.count, 800)
     }
 
     func testQuestionPreemptsStream() async throws {

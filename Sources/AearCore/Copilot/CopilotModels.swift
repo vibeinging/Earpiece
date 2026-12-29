@@ -225,6 +225,9 @@ public struct CopilotTurn: Equatable, Sendable, Identifiable {
     public var text: String
     public var translatedText: String?
     public var isFinal: Bool
+    public var speakerName: String?
+    public var speakerOrigin: LiveParticipantSource?
+    public var mentionsMe: Bool
 
     public init(
         id: String = UUID().uuidString,
@@ -232,7 +235,10 @@ public struct CopilotTurn: Equatable, Sendable, Identifiable {
         role: Role,
         text: String,
         translatedText: String? = nil,
-        isFinal: Bool = true
+        isFinal: Bool = true,
+        speakerName: String? = nil,
+        speakerOrigin: LiveParticipantSource? = nil,
+        mentionsMe: Bool = false
     ) {
         self.id = id
         self.startMS = startMS
@@ -240,6 +246,76 @@ public struct CopilotTurn: Equatable, Sendable, Identifiable {
         self.text = text
         self.translatedText = translatedText
         self.isFinal = isFinal
+        self.speakerName = speakerName
+        self.speakerOrigin = speakerOrigin
+        self.mentionsMe = mentionsMe
     }
 }
 
+
+public struct CopilotToolStep: Codable, Equatable, Sendable, Identifiable {
+    public enum Status: String, Codable, Equatable, Sendable {
+        case running
+        case succeeded
+        case error
+    }
+
+    public var id: String
+    public var toolName: String
+    public var argumentSummary: String
+    public var resultSummary: String
+    public var status: Status
+    public var durationMS: Int64?
+
+    public init(
+        id: String = UUID().uuidString,
+        toolName: String,
+        argumentSummary: String = "",
+        resultSummary: String = "",
+        status: Status = .running,
+        durationMS: Int64? = nil
+    ) {
+        self.id = id
+        self.toolName = toolName
+        self.argumentSummary = argumentSummary
+        self.resultSummary = resultSummary
+        self.status = status
+        self.durationMS = durationMS
+    }
+}
+
+public struct CopilotChatMessage: Equatable, Sendable, Identifiable {
+    public enum Role: String, Codable, Equatable, Sendable {
+        case user
+        case assistant
+    }
+
+    public var id: String
+    public var role: Role
+    public var text: String
+    public var citations: [String]
+    public var retrievalQuery: String
+    public var toolSteps: [CopilotToolStep]
+    public var isStreaming: Bool
+    public var createdMS: Int64
+
+    public init(
+        id: String = UUID().uuidString,
+        role: Role,
+        text: String,
+        citations: [String] = [],
+        retrievalQuery: String = "",
+        toolSteps: [CopilotToolStep] = [],
+        isStreaming: Bool = false,
+        createdMS: Int64 = DayTime.nowMS()
+    ) {
+        self.id = id
+        self.role = role
+        self.text = text
+        self.citations = citations
+        self.retrievalQuery = retrievalQuery
+        self.toolSteps = toolSteps
+        self.isStreaming = isStreaming
+        self.createdMS = createdMS
+    }
+}

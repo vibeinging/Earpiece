@@ -4,6 +4,7 @@ import SwiftUI
 
 /// Streamlined macOS menu bar popover focused on call status, quick controls, and live/recent context.
 struct MenuBarPopover: View {
+    @Environment(\.colorScheme) private var scheme
     @ObservedObject var controller: RecorderController
     @ObservedObject var transcript: TranscriptController
     @ObservedObject var copilot: CopilotCoordinator
@@ -58,12 +59,14 @@ struct MenuBarPopover: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
 
-            Divider().opacity(0.4)
+            Rectangle()
+                .fill(AearTheme.hairline(scheme))
+                .frame(height: 1)
             bottomBar
         }
         .padding(16)
-        .frame(width: 376, height: 404, alignment: .top)
-        .background(Color(nsColor: .windowBackgroundColor))
+        .frame(width: 376, height: 422, alignment: .top)
+        .background(AearTheme.canvasBackground(scheme))
     }
 
     // MARK: - Header
@@ -129,50 +132,22 @@ struct MenuBarPopover: View {
     // MARK: - Mode Switch & Compact Controls
 
     private var modeSwitchPills: some View {
-        let items: [(mode: RecorderController.MenuBarMode, title: String, symbol: String, help: String)] = [
-            (.continuous, "全天录", "waveform", "全天后台收音，通话时自动切换双轨分声道"),
-            (.meetingsOnly, "仅通话", "phone.badge.waveform", "平时静默不录环境音；微信/腾讯/飞书/网页通话自动开录"),
-            (.paused, "暂停", "pause.fill", "暂停所有录音与通话监听（快捷键 \(hotkeyLabel)）"),
+        let items: [(mode: RecorderController.MenuBarMode, title: String, symbol: String)] = [
+            (.continuous, "全天录", "waveform"),
+            (.meetingsOnly, "仅通话", "phone.badge.waveform"),
+            (.paused, "暂停", "pause.fill"),
         ]
-        let active = controller.activeMenuBarMode
-        return HStack(spacing: 4) {
-            ForEach(items, id: \.title) { item in
-                let selected = active == item.mode
-                let isPausedPill = item.mode == .paused
-                Button {
-                    withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
-                        controller.setMenuBarMode(item.mode)
-                    }
-                } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: item.symbol)
-                            .font(.system(size: 11, weight: .semibold))
-                        Text(item.title)
-                            .font(AearFont.metaMedium)
-                            .lineLimit(1)
-                    }
-                    .foregroundStyle(
-                        selected
-                            ? (isPausedPill ? Color.primary : Color.white)
-                            : Color.primary.opacity(0.74)
-                    )
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 6)
-                    .background {
-                        if selected {
-                            Capsule()
-                                .fill(isPausedPill ? AnyShapeStyle(Color.primary.opacity(0.14)) : AnyShapeStyle(AearTheme.cerulean))
-                                .matchedGeometryEffect(id: "activeModePill", in: modePillNamespace)
-                        }
-                    }
-                    .contentShape(Capsule())
-                }
-                .buttonStyle(.plain)
-                .help(item.help)
-            }
+        return TahoeSegmentedControl(
+            options: items.map { .init(value: $0.mode, title: $0.title, symbol: $0.symbol) },
+            selection: Binding(
+                get: { controller.activeMenuBarMode },
+                set: { controller.setMenuBarMode($0) }
+            ),
+            compact: false,
+            equalWidth: true
+        ) { mode in
+            controller.setMenuBarMode(mode)
         }
-        .padding(3)
-        .background(Color.primary.opacity(0.06), in: Capsule())
     }
 
     private var deviceAndQuickNoteRow: some View {
@@ -396,11 +371,11 @@ struct MenuBarPopover: View {
                 open(.records)
             } label: {
                 Label("打开耳返", systemImage: "macwindow")
-                    .font(AearFont.calloutMedium)
+                    .font(.system(size: 13.5, weight: .semibold))
                     .foregroundStyle(.white)
                     .padding(.horizontal, 14)
                     .padding(.vertical, 7)
-                    .background(AearTheme.cerulean, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                    .background(AearTheme.cerulean, in: Capsule())
             }
             .buttonStyle(.plain)
 

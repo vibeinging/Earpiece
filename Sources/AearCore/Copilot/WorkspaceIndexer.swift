@@ -370,3 +370,602 @@ public final class WorkspaceIndexer: @unchecked Sendable {
         return result
     }
 }
+
+// MARK: - Read-only Agent Tool Primitives
+
+public enum WorkspaceToolError: Error, LocalizedError, Equatable, Sendable {
+    case noWorkspaceAttached
+    case pathOutsideWorkspace(String)
+    case sensitiveOrBlockedPath(String)
+    case fileNotFound(String)
+    case unreadableFile(String)
+    case invalidPattern(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .noWorkspaceAttached:
+            return "No project workspace folder is attached. You can still use search_meetings / read_meeting or answer from the live meeting context."
+        case .pathOutsideWorkspace(let path):
+            return "Access denied: path '\(path)' is outside the attached workspace."
+        case .sensitiveOrBlockedPath(let path):
+            return "Access denied: '\(path)' is a blocked or sensitive path."
+        case .fileNotFound(let path):
+            return "Path not found in workspace: '\(path)'."
+        case .unreadableFile(let path):
+            return "Cannot read '\(path)' (binary, symlink, directory, or exceeds size limit)."
+        case .invalidPattern(let detail):
+            return "Invalid search pattern: \(detail)"
+        }
+    }
+}
+
+public extension WorkspaceIndexer {
+    private static let agentOutputByteLimit = 32_768
+    private static let sensitiveExtensions: Set<String> = ["pem", "key", "p12", "pfx", "keystore", "jks"]
+
+    /// Canonical root directories currently attached to this workspace (without trailing slash except "/").
+    func workspaceRoots() -> [String] {
+        lock.withLock {
+            snapshot.roots.map { $0 == "/" ? "/" : String($0.dropLast()) }
+        }
+    }
+
+    /// Resolves a workspace citation (`relativePath:startLine-endLine` or `relativePath:line` or `relativePath`)
+    /// strictly against files present in the current indexed snapshot so untrusted/non-indexed paths return nil.
+    func resolveCitation(_ citation: String) -> (url: URL, line: Int)? {
+        let trimmed = citation.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let parts = trimmed.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false)
+        let rawPath = String(parts[0]).trimmingCharacters(in: .whitespaces)
+        guard !rawPath.isEmpty else { return nil }
+        let line: Int
+        if parts.count == 2 {
+            let linePart = parts[1].split(separator: "-", maxSplits: 1).first ?? parts[1]
+            line = max(1, Int(linePart.trimmingCharacters(in: .whitespaces)) ?? 1)
+        } else {
+            line = 1
+        }
+        let state = lock.withLock { snapshot }
+        guard !state.files.isEmpty else { return nil }
+        if let exact = state.files.first(where: { $0.relative == rawPath || $0.path == rawPath }) {
+            return (URL(fileURLWithPath: exact.path), line)
+        }
+        // Support multi-root citations prefixed with root directory name (e.g. "MyRepo/Sources/Foo.swift").
+        for file in state.files {
+            let rootName = URL(fileURLWithPath: file.root == "/" ? "/" : String(file.root.dropLast())).lastPathComponent
+            if "\(rootName)/\(file.relative)" == rawPath {
+                return (URL(fileURLWithPath: file.path), line)
+            }
+        }
+        return nil
+    }
+
+    /// Loads `AGENTS.md` / `CLAUDE.md` from workspace roots for pi's `<project_context>` section.
+    func loadProjectContextFiles(maxCharsPerFile: Int = 8000) -> [PiSystemPrompt.ContextFile] {
+        let roots = lock.withLock { snapshot.roots }
+        var loaded: [PiSystemPrompt.ContextFile] = []
+        var seenCanonical = Set<String>()
+        let candidateNames = ["AGENTS.md", "CLAUDE.md"]
+
+        for root in roots {
+            for name in candidateNames {
+                let rawPath = root + name
+                guard let resolved = Self.canonical(rawPath),
+                      resolved.hasPrefix(root),
+                      !Self.blockedRelativePath(String(resolved.dropFirst(root.count))),
+                      seenCanonical.insert(resolved).inserted,
+                      let lines = Self.lines(resolved) else { continue }
+                let joined = lines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !joined.isEmpty else { continue }
+                let clipped = joined.count > maxCharsPerFile
+                    ? String(joined.prefix(maxCharsPerFile)) + "\n...[truncated]"
+                    : joined
+                let displayPath = roots.count > 1
+                    ? "\(URL(fileURLWithPath: String(root.dropLast())).lastPathComponent)/\(name)"
+                    : name
+                loaded.append(PiSystemPrompt.ContextFile(path: displayPath, content: clipped))
+            }
+        }
+        return loaded
+    }
+
+    /// Lists files and subdirectories at `path` (defaults to workspace root(s)).
+    func listDirectory(path: String? = nil, limit: Int = 500) -> Result<String, WorkspaceToolError> {
+        let roots = lock.withLock { snapshot.roots }
+        guard !roots.isEmpty else { return .failure(.noWorkspaceAttached) }
+        let clampedLimit = max(1, min(limit, 500))
+        let trimmed = path?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+
+        if trimmed.isEmpty || trimmed == "." {
+            if roots.count == 1 {
+                return listSingleDirectory(absoluteDir: String(roots[0].dropLast()), root: roots[0], limit: clampedLimit)
+            }
+            var sections: [String] = []
+            for root in roots {
+                let rootDir = root == "/" ? "/" : String(root.dropLast())
+                let rootName = URL(fileURLWithPath: rootDir).lastPathComponent
+                switch listSingleDirectory(absoluteDir: rootDir, root: root, limit: clampedLimit) {
+                case .success(let body):
+                    sections.append("=== \(rootName)/ ===\n\(body)")
+                case .failure:
+                    continue
+                }
+            }
+            return .success(Self.truncateOutput(sections.joined(separator: "\n\n")))
+        }
+
+        switch resolveTarget(trimmed, roots: roots, requireDirectory: true) {
+        case .failure(let error):
+            return .failure(error)
+        case .success(let target):
+            return listSingleDirectory(absoluteDir: target.absolutePath, root: target.root, limit: clampedLimit)
+        }
+    }
+
+    /// Finds workspace files matching a glob pattern (`*`, `**`, `?`).
+    func findFiles(pattern: String, path: String? = nil, limit: Int = 200) -> Result<String, WorkspaceToolError> {
+        let roots = lock.withLock { snapshot.roots }
+        guard !roots.isEmpty else { return .failure(.noWorkspaceAttached) }
+        let trimmedPattern = pattern.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedPattern.isEmpty else {
+            return .failure(.invalidPattern("pattern must not be empty"))
+        }
+        guard let regex = Self.globToRegex(trimmedPattern) else {
+            return .failure(.invalidPattern("could not compile glob '\(trimmedPattern)'"))
+        }
+        let clampedLimit = max(1, min(limit, 500))
+        let matchBasenameOnly = !trimmedPattern.contains("/")
+
+        let targets: [(root: String, dir: String)]
+        let trimmedPath = path?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if trimmedPath.isEmpty || trimmedPath == "." {
+            targets = roots.map { ($0, $0 == "/" ? "/" : String($0.dropLast())) }
+        } else {
+            switch resolveTarget(trimmedPath, roots: roots, requireDirectory: true) {
+            case .failure(let error): return .failure(error)
+            case .success(let target): targets = [(target.root, target.absolutePath)]
+            }
+        }
+
+        var matches: [String] = []
+        var truncated = false
+        for target in targets {
+            let rootPrefix = roots.count > 1
+                ? URL(fileURLWithPath: target.root == "/" ? "/" : String(target.root.dropLast())).lastPathComponent + "/"
+                : ""
+            let dirPrefix = target.dir.hasSuffix("/") ? target.dir : target.dir + "/"
+            guard let walker = FileManager.default.enumerator(atPath: target.dir) else { continue }
+            while let relFromDir = walker.nextObject() as? String {
+                let name = (relFromDir as NSString).lastPathComponent
+                if Self.excluded.contains(name.lowercased()) {
+                    walker.skipDescendants()
+                    continue
+                }
+                if Self.isSensitiveFileName(name) { continue }
+                let absPath = dirPrefix + relFromDir
+                var info = stat()
+                guard lstat(absPath, &info) == 0 else { continue }
+                let isDir = (info.st_mode & S_IFMT) == S_IFDIR
+                let isReg = (info.st_mode & S_IFMT) == S_IFREG
+                guard isDir || isReg else { continue }
+
+                let relFromRoot = absPath.hasPrefix(target.root) ? String(absPath.dropFirst(target.root.count)) : relFromDir
+                let candidate = matchBasenameOnly ? name : relFromRoot
+                let range = NSRange(candidate.startIndex..., in: candidate)
+                if regex.firstMatch(in: candidate, range: range) != nil {
+                    matches.append(rootPrefix + relFromRoot + (isDir ? "/" : ""))
+                    if matches.count >= clampedLimit {
+                        truncated = true
+                        break
+                    }
+                }
+            }
+            if truncated { break }
+        }
+
+        if matches.isEmpty {
+            return .success("No files found matching pattern '\(trimmedPattern)'.")
+        }
+        matches.sort()
+        var output = matches.joined(separator: "\n")
+        if truncated {
+            output += "\n[\(clampedLimit) results limit reached. Narrow your pattern or path.]"
+        }
+        return .success(Self.truncateOutput(output))
+    }
+
+    /// Searches workspace file contents using regex or literal matching.
+    func grepFiles(
+        pattern: String,
+        path: String? = nil,
+        glob: String? = nil,
+        ignoreCase: Bool = false,
+        literal: Bool = false,
+        context: Int = 0,
+        limit: Int = 100
+    ) -> Result<(output: String, citations: [String]), WorkspaceToolError> {
+        let roots = lock.withLock { snapshot.roots }
+        guard !roots.isEmpty else { return .failure(.noWorkspaceAttached) }
+        guard !pattern.isEmpty else { return .failure(.invalidPattern("pattern must not be empty")) }
+
+        let regexPattern = literal ? NSRegularExpression.escapedPattern(for: pattern) : pattern
+        var options: NSRegularExpression.Options = []
+        if ignoreCase { options.insert(.caseInsensitive) }
+        let regex: NSRegularExpression
+        do {
+            regex = try NSRegularExpression(pattern: regexPattern, options: options)
+        } catch {
+            return .failure(.invalidPattern(error.localizedDescription))
+        }
+
+        let globRegex: NSRegularExpression?
+        let globBasenameOnly: Bool
+        if let g = glob?.trimmingCharacters(in: .whitespacesAndNewlines), !g.isEmpty {
+            guard let compiled = Self.globToRegex(g) else {
+                return .failure(.invalidPattern("invalid glob '\(g)'"))
+            }
+            globRegex = compiled
+            globBasenameOnly = !g.contains("/")
+        } else {
+            globRegex = nil
+            globBasenameOnly = false
+        }
+
+        let clampedLimit = max(1, min(limit, 200))
+        let clampedContext = max(0, min(context, 5))
+
+        // Determine candidate files
+        struct CandidateFile {
+            let absolutePath: String
+            let displayPath: String
+        }
+        var candidates: [CandidateFile] = []
+        let trimmedPath = path?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+
+        if trimmedPath.isEmpty || trimmedPath == "." {
+            let state = lock.withLock { snapshot }
+            for file in state.files {
+                let prefix = roots.count > 1
+                    ? URL(fileURLWithPath: file.root == "/" ? "/" : String(file.root.dropLast())).lastPathComponent + "/"
+                    : ""
+                candidates.append(CandidateFile(absolutePath: file.path, displayPath: prefix + file.relative))
+            }
+            // Fallback if snapshot has roots but zero indexed files (e.g. non-standard extensions)
+            if candidates.isEmpty {
+                for root in roots {
+                    candidates.append(contentsOf: Self.collectReadableFiles(in: root == "/" ? "/" : String(root.dropLast()), root: root, multiRoot: roots.count > 1).map {
+                        CandidateFile(absolutePath: $0.absolutePath, displayPath: $0.displayPath)
+                    })
+                }
+            }
+        } else {
+            switch resolveTarget(trimmedPath, roots: roots, requireDirectory: false) {
+            case .failure(let error):
+                return .failure(error)
+            case .success(let target):
+                let rootPrefix = roots.count > 1
+                    ? URL(fileURLWithPath: target.root == "/" ? "/" : String(target.root.dropLast())).lastPathComponent + "/"
+                    : ""
+                if target.isDirectory {
+                    candidates = Self.collectReadableFiles(in: target.absolutePath, root: target.root, multiRoot: roots.count > 1).map {
+                        CandidateFile(absolutePath: $0.absolutePath, displayPath: $0.displayPath)
+                    }
+                } else {
+                    candidates = [CandidateFile(absolutePath: target.absolutePath, displayPath: rootPrefix + target.relativePath)]
+                }
+            }
+        }
+
+        var outputLines: [String] = []
+        var citations: [String] = []
+        var seenCitations = Set<String>()
+        var matchCount = 0
+        var truncated = false
+        var bytesUsed = 0
+
+        for candidate in candidates {
+            if let globRegex {
+                let check = globBasenameOnly ? (candidate.displayPath as NSString).lastPathComponent : candidate.displayPath
+                let range = NSRange(check.startIndex..., in: check)
+                if globRegex.firstMatch(in: check, range: range) == nil { continue }
+            }
+            guard let lines = Self.lines(candidate.absolutePath) else { continue }
+            var matchedLineIndices: [Int] = []
+            for (idx, line) in lines.enumerated() {
+                let range = NSRange(line.startIndex..., in: line)
+                if regex.firstMatch(in: line, range: range) != nil {
+                    matchedLineIndices.append(idx)
+                    matchCount += 1
+                    if matchCount >= clampedLimit {
+                        truncated = true
+                        break
+                    }
+                }
+            }
+            guard !matchedLineIndices.isEmpty else { continue }
+
+            var emittedLines = Set<Int>()
+            for idx in matchedLineIndices {
+                let cite = "\(candidate.displayPath):\(idx + 1)"
+                if citations.count < 8, seenCitations.insert(cite).inserted {
+                    citations.append(cite)
+                }
+                let lower = max(0, idx - clampedContext)
+                let upper = min(lines.count - 1, idx + clampedContext)
+                for lineIdx in lower...upper {
+                    guard emittedLines.insert(lineIdx).inserted else { continue }
+                    let sep = lineIdx == idx ? ":" : "-"
+                    let clipped = Self.clipLine(lines[lineIdx], maxChars: 500)
+                    let formatted = "\(candidate.displayPath)\(sep)\(lineIdx + 1)\(sep) \(clipped)"
+                    bytesUsed += formatted.utf8.count + 1
+                    outputLines.append(formatted)
+                    if bytesUsed >= Self.agentOutputByteLimit {
+                        truncated = true
+                        break
+                    }
+                }
+                if bytesUsed >= Self.agentOutputByteLimit { break }
+            }
+            if truncated { break }
+        }
+
+        if outputLines.isEmpty {
+            return .success(("No matches found for pattern '\(pattern)'.", []))
+        }
+        var output = outputLines.joined(separator: "\n")
+        if truncated {
+            output += "\n[Output truncated at \(matchCount) matches / 32KB limit. Narrow path, glob, or pattern.]"
+        }
+        return .success((output, citations))
+    }
+
+    /// Reads lines from a workspace file with 1-based `offset` and `limit`, formatted with line numbers.
+    func readLines(path: String, offset: Int = 1, limit: Int = 200) -> Result<(output: String, citation: String), WorkspaceToolError> {
+        let roots = lock.withLock { snapshot.roots }
+        guard !roots.isEmpty else { return .failure(.noWorkspaceAttached) }
+        let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return .failure(.fileNotFound(path)) }
+
+        switch resolveTarget(trimmed, roots: roots, requireDirectory: false) {
+        case .failure(let error):
+            return .failure(error)
+        case .success(let target):
+            guard !target.isDirectory else {
+                return .failure(.unreadableFile(trimmed))
+            }
+            guard let lines = Self.lines(target.absolutePath) else {
+                return .failure(.unreadableFile(trimmed))
+            }
+            let totalLines = lines.count
+            guard totalLines > 0 else {
+                let cite = "\(target.relativePath):1-1"
+                return .success(("(empty file)", cite))
+            }
+            let startLine = max(1, offset)
+            guard startLine <= totalLines else {
+                return .failure(.invalidPattern("offset \(startLine) exceeds file length (\(totalLines) lines)"))
+            }
+            let clampedLimit = max(1, min(limit, 500))
+            let endLine = min(totalLines, startLine + clampedLimit - 1)
+
+            var rendered: [String] = []
+            var bytesUsed = 0
+            var actualEnd = startLine - 1
+            for lineNum in startLine...endLine {
+                let text = lines[lineNum - 1]
+                let formatted = "L\(lineNum): \(text)"
+                let nextBytes = bytesUsed + formatted.utf8.count + 1
+                if !rendered.isEmpty && nextBytes > Self.agentOutputByteLimit {
+                    break
+                }
+                rendered.append(formatted)
+                bytesUsed = nextBytes
+                actualEnd = lineNum
+            }
+
+            let rootPrefix = roots.count > 1
+                ? URL(fileURLWithPath: target.root == "/" ? "/" : String(target.root.dropLast())).lastPathComponent + "/"
+                : ""
+            let displayPath = rootPrefix + target.relativePath
+            let citation = "\(displayPath):\(startLine)-\(actualEnd)"
+            var output = rendered.joined(separator: "\n")
+            if actualEnd < totalLines {
+                output += "\n\n[Showing lines \(startLine)-\(actualEnd) of \(totalLines). Use offset=\(actualEnd + 1) to continue.]"
+            }
+            return .success((output, citation))
+        }
+    }
+
+    // MARK: - Path & Glob Helpers
+
+    private struct ResolvedWorkspaceTarget {
+        let root: String
+        let absolutePath: String
+        let relativePath: String
+        let isDirectory: Bool
+    }
+
+    private func resolveTarget(
+        _ rawPath: String,
+        roots: [String],
+        requireDirectory: Bool
+    ) -> Result<ResolvedWorkspaceTarget, WorkspaceToolError> {
+        let cleaned = rawPath.hasPrefix("@") ? String(rawPath.dropFirst()) : rawPath
+        guard !cleaned.utf8.contains(0) else {
+            return .failure(.pathOutsideWorkspace(rawPath))
+        }
+
+        // Build candidate full paths to resolve.
+        var candidates: [(root: String, full: String)] = []
+        if cleaned.hasPrefix("/") {
+            for root in roots {
+                candidates.append((root, cleaned))
+            }
+        } else {
+            for root in roots {
+                let rootDir = root == "/" ? "/" : String(root.dropLast())
+                let rootName = URL(fileURLWithPath: rootDir).lastPathComponent
+                if roots.count > 1, cleaned == rootName {
+                    candidates.append((root, rootDir))
+                } else if roots.count > 1, cleaned.hasPrefix(rootName + "/") {
+                    candidates.append((root, root + String(cleaned.dropFirst(rootName.count + 1))))
+                }
+                candidates.append((root, root + cleaned))
+            }
+        }
+
+        var sawOutside = false
+        var sawBlocked = false
+        for candidate in candidates {
+            guard let resolved = Self.canonical(candidate.full) else { continue }
+            let rootNoSlash = candidate.root == "/" ? "/" : String(candidate.root.dropLast())
+            let isWithinRoot = resolved == rootNoSlash || resolved.hasPrefix(candidate.root)
+            guard isWithinRoot else {
+                sawOutside = true
+                continue
+            }
+            let relative = resolved == rootNoSlash ? "" : String(resolved.dropFirst(candidate.root.count))
+            if Self.blockedRelativePath(relative) {
+                sawBlocked = true
+                continue
+            }
+            var info = stat()
+            guard lstat(resolved, &info) == 0 else { continue }
+            let isDir = (info.st_mode & S_IFMT) == S_IFDIR
+            if !isDir {
+                let name = (resolved as NSString).lastPathComponent
+                if Self.isSensitiveFileName(name) {
+                    sawBlocked = true
+                    continue
+                }
+                if requireDirectory { continue }
+            }
+            return .success(ResolvedWorkspaceTarget(
+                root: candidate.root,
+                absolutePath: resolved,
+                relativePath: relative,
+                isDirectory: isDir
+            ))
+        }
+
+        if sawBlocked { return .failure(.sensitiveOrBlockedPath(rawPath)) }
+        if sawOutside || cleaned.contains("..") || cleaned.hasPrefix("/") {
+            return .failure(.pathOutsideWorkspace(rawPath))
+        }
+        return .failure(.fileNotFound(rawPath))
+    }
+
+    private func listSingleDirectory(absoluteDir: String, root: String, limit: Int) -> Result<String, WorkspaceToolError> {
+        guard let rawEntries = try? FileManager.default.contentsOfDirectory(atPath: absoluteDir) else {
+            return .failure(.fileNotFound(absoluteDir))
+        }
+        var formatted: [String] = []
+        let dirPrefix = absoluteDir.hasSuffix("/") ? absoluteDir : absoluteDir + "/"
+        for entry in rawEntries.sorted(by: { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }) {
+            let lower = entry.lowercased()
+            if Self.excluded.contains(lower) || Self.isSensitiveFileName(entry) { continue }
+            var info = stat()
+            guard lstat(dirPrefix + entry, &info) == 0 else { continue }
+            let mode = info.st_mode & S_IFMT
+            if mode == S_IFDIR {
+                formatted.append(entry + "/")
+            } else if mode == S_IFREG {
+                formatted.append(entry)
+            }
+        }
+        if formatted.isEmpty {
+            return .success("(empty directory)")
+        }
+        let truncated = formatted.count > limit
+        var output = formatted.prefix(limit).joined(separator: "\n")
+        if truncated {
+            output += "\n[\(limit) entries limit reached out of \(formatted.count). Use a more specific path.]"
+        }
+        return .success(Self.truncateOutput(output))
+    }
+
+    private static func collectReadableFiles(in directory: String, root: String, multiRoot: Bool) -> [(absolutePath: String, displayPath: String)] {
+        var result: [(String, String)] = []
+        let dirPrefix = directory.hasSuffix("/") ? directory : directory + "/"
+        let rootPrefix = multiRoot
+            ? URL(fileURLWithPath: root == "/" ? "/" : String(root.dropLast())).lastPathComponent + "/"
+            : ""
+        guard let walker = FileManager.default.enumerator(atPath: directory) else { return [] }
+        while let rel = walker.nextObject() as? String {
+            let name = (rel as NSString).lastPathComponent
+            if excluded.contains(name.lowercased()) {
+                walker.skipDescendants()
+                continue
+            }
+            if isSensitiveFileName(name) { continue }
+            let abs = dirPrefix + rel
+            var info = stat()
+            guard lstat(abs, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG,
+                  info.st_size > 0, info.st_size <= byteLimit else { continue }
+            let relFromRoot = abs.hasPrefix(root) ? String(abs.dropFirst(root.count)) : rel
+            result.append((abs, rootPrefix + relFromRoot))
+            if result.count >= 4000 { break }
+        }
+        return result
+    }
+
+    private static func blockedRelativePath(_ relative: String) -> Bool {
+        relative.split(separator: "/").contains { excluded.contains($0.lowercased()) }
+    }
+
+    private static func isSensitiveFileName(_ name: String) -> Bool {
+        let lower = name.lowercased()
+        if sensitive.contains(lower) || lower.hasPrefix(".env.") { return true }
+        let ext = (lower as NSString).pathExtension
+        return sensitiveExtensions.contains(ext)
+    }
+
+    private static func clipLine(_ line: String, maxChars: Int) -> String {
+        guard line.count > maxChars else { return line }
+        return String(line.prefix(maxChars)) + "..."
+    }
+
+    private static func truncateOutput(_ text: String) -> String {
+        guard text.utf8.count > agentOutputByteLimit else { return text }
+        var prefix = String(text.prefix(agentOutputByteLimit / 2))
+        while prefix.utf8.count > agentOutputByteLimit - 96, !prefix.isEmpty {
+            prefix.removeLast()
+        }
+        return prefix + "\n[Output truncated at 32KB limit.]"
+    }
+
+    /// Compiles a standard glob pattern (`**`, `*`, `?`) into a anchored `NSRegularExpression`.
+    static func globToRegex(_ glob: String) -> NSRegularExpression? {
+        var regex = "^"
+        let chars = Array(glob)
+        var i = 0
+        while i < chars.count {
+            let ch = chars[i]
+            if ch == "*" {
+                if i + 1 < chars.count && chars[i + 1] == "*" {
+                    if i + 2 < chars.count && chars[i + 2] == "/" {
+                        regex += "(?:.*/)?"
+                        i += 3
+                    } else {
+                        regex += ".*"
+                        i += 2
+                    }
+                } else {
+                    regex += "[^/]*"
+                    i += 1
+                }
+            } else if ch == "?" {
+                regex += "[^/]"
+                i += 1
+            } else if "\\.+^$()[]{}|".contains(ch) {
+                regex += "\\\(ch)"
+                i += 1
+            } else {
+                regex.append(ch)
+                i += 1
+            }
+        }
+        regex += "$"
+        return try? NSRegularExpression(pattern: regex, options: [.caseInsensitive])
+    }
+}

@@ -80,6 +80,39 @@ public actor VoiceprintService {
         }
     }
 
+    public func extractUtteranceVoiceprint(from samples16k: [Float]) async throws -> (vector: [Float], speechMS: Int64)? {
+        guard let audio = Self.utteranceAudio(samples16k) else { return nil }
+        try Task.checkCancellation()
+        try await prepare()
+        guard let embedder else { return nil }
+        try Task.checkCancellation()
+        let vector = try await embedder.embed(audio: audio)
+        return (vector, Int64(audio.count / 16))
+    }
+
+    static func utteranceAudio(_ samples: [Float]) -> [Float]? {
+        let minimum = 1_200 * 16
+        let limit = 8_000 * 16
+        guard samples.count >= minimum else { return nil }
+        let levels = levels(samples, windowMS: VoiceActivity.standard.windowMS)
+        let spans = VoiceActivity.analyze(levels: levels).speech
+        // A quiet, continuous voice may never rise above its own local floor.
+        // Never promote digital silence or a short burst surrounded by silence.
+        if spans.isEmpty {
+            let audible = levels.filter { $0 > VoiceActivity.standard.absoluteFloorDB }
+            guard audible.count * VoiceActivity.standard.windowMS >= 1_200 else { return nil }
+            return Array(samples.prefix(limit))
+        }
+        var voiced: [Float] = []
+        for span in spans {
+            let start = Int(span.startMS) * 16
+            let end = min(Int(span.endMS) * 16, samples.count, start + limit - voiced.count)
+            if end > start { voiced.append(contentsOf: samples[start..<end]) }
+            if voiced.count == limit { break }
+        }
+        return voiced.count >= minimum ? voiced : nil
+    }
+
     /// Extracts 1–3 diverse 192-dim CAM++ voiceprints from a raw 16 kHz mono enrollment recording.
     public func extractEnrollmentVoiceprints(from samples: [Float]) async throws -> [(vector: [Float], speechMS: Int64)] {
         try await prepare()

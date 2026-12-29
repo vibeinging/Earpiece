@@ -1,8 +1,9 @@
 import AearCore
 import SwiftUI
 
-/// Floating Liquid Glass playback capsule at the bottom of the timeline.
+/// Floating Liquid Glass playback capsule at the bottom of the Pure Porcelain document canvas.
 struct PlaybackCapsule: View {
+    @Environment(\.colorScheme) private var scheme
     @ObservedObject var player: ChunkPlayer
     @State private var isDragging = false
     @State private var dragFraction: Double = 0
@@ -13,7 +14,7 @@ struct PlaybackCapsule: View {
                 Button { player.skip(seconds: -10) } label: {
                     Text("-10s")
                         .font(AearFont.metaMedium)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(AearTheme.secondaryInk(scheme))
                         .monospacedDigit()
                 }
                 .buttonStyle(.plain)
@@ -21,9 +22,10 @@ struct PlaybackCapsule: View {
 
                 Button { player.togglePause() } label: {
                     Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
-                        .font(.system(size: 16, weight: .semibold))
-                        .foregroundStyle(.primary)
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(.white)
                         .frame(width: 28, height: 28)
+                        .background(AearTheme.cerulean, in: Circle())
                 }
                 .buttonStyle(.plain)
                 .keyboardShortcut(.space, modifiers: [])
@@ -32,7 +34,7 @@ struct PlaybackCapsule: View {
                 Button { player.skip(seconds: 10) } label: {
                     Text("+10s")
                         .font(AearFont.metaMedium)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(AearTheme.secondaryInk(scheme))
                         .monospacedDigit()
                 }
                 .buttonStyle(.plain)
@@ -62,31 +64,34 @@ struct PlaybackCapsule: View {
                         .font(AearFont.metaMedium)
                         .monospacedDigit()
                         .padding(.horizontal, 9)
-                        .padding(.vertical, 4)
-                        .background(AearTheme.ceruleanSoft, in: Capsule())
-                        .foregroundStyle(AearTheme.cerulean)
+                        .padding(.vertical, 3.5)
+                        .background(AearTheme.ceruleanTintFill(scheme), in: Capsule())
+                        .foregroundStyle(AearTheme.ceruleanInk(scheme))
                 }
                 .buttonStyle(.plain)
                 .help("切换播放倍速")
 
                 Text(DayTime.clockString(forMS: player.heardMS))
                     .font(AearFont.mono)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(AearTheme.secondaryInk(scheme))
+                    .monospacedDigit()
 
                 Button { player.stop() } label: {
                     Image(systemName: "xmark")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(.secondary)
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(AearTheme.secondaryInk(scheme))
                         .frame(width: 22, height: 22)
                 }
                 .buttonStyle(.plain)
                 .help("关闭播放器")
             }
             .padding(.horizontal, 16)
-            .padding(.vertical, 10)
-            .background(.regularMaterial, in: Capsule())
-            .overlay(Capsule().strokeBorder(AearTheme.glassBorder, lineWidth: 1))
-            .shadow(color: Color.black.opacity(0.12), radius: 16, x: 0, y: 6)
+            .padding(.vertical, 9)
+            .tahoeLiquidGlassCapsule()
+            .shadow(
+                color: Color(red: 0.15, green: 0.23, blue: 0.35).opacity(scheme == .dark ? 0.35 : 0.14),
+                radius: 20, x: 0, y: 8
+            )
             .transition(.move(edge: .bottom).combined(with: .opacity))
         }
     }

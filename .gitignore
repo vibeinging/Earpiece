@@ -16,6 +16,7 @@ Earpiece.xcodeproj/
 .zcode/
 docs/
 skills/
+design-demos/
 
 # Local maintainer signing/notarization overrides
 scripts/.env.local

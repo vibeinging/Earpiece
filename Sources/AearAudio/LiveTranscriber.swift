@@ -14,6 +14,9 @@ public struct LiveUtterance: Equatable, Sendable, Identifiable {
     public let id: UUID
     /// Wall-clock instant of the utterance's first sound.
     public var startMS: Int64
+    public var endMS: Int64
+    public var speakerName: String? = nil
+    public var speakerOrigin: LiveParticipantSource? = nil
     public var text: String
     public var isFinal: Bool
     public var track: SpeakerTrack = .mixed
@@ -22,15 +25,104 @@ public struct LiveUtterance: Equatable, Sendable, Identifiable {
 
     public init(
         id: UUID = UUID(), startMS: Int64, text: String, isFinal: Bool,
-        track: SpeakerTrack = .mixed, translatedText: String? = nil, localeIdentifier: String? = nil
+        track: SpeakerTrack = .mixed, translatedText: String? = nil, localeIdentifier: String? = nil,
+        endMS: Int64? = nil, speakerName: String? = nil, speakerOrigin: LiveParticipantSource? = nil
     ) {
         self.id = id
         self.startMS = startMS
+        self.endMS = endMS ?? startMS
+        self.speakerName = speakerName
+        self.speakerOrigin = speakerOrigin
         self.text = text
         self.isFinal = isFinal
         self.track = track
         self.translatedText = translatedText
         self.localeIdentifier = localeIdentifier
+    }
+}
+
+/// Ring of captured packets. Keep their wall-clock anchors so a dropped silence
+/// does not shift subsequent audio or contribute artificial samples to a voiceprint.
+public final class LivePCMWindowBuffer: @unchecked Sendable {
+    private struct Packet {
+        let startFrame: Int64
+        let samples: [Float]
+        var endFrame: Int64 { startFrame + Int64(samples.count) }
+    }
+
+    private let lock = NSLock()
+    private let capacity: Int
+    private var packets = [Packet?](repeating: nil, count: 64)
+    private var head = 0
+    private var count = 0
+    private var frames = 0
+    private var cutoff: Int64 = 0
+
+    public init(retentionMS: Int64 = 35_000) {
+        capacity = Int(max(1, retentionMS)) * 16
+    }
+
+    public func clear() {
+        lock.withLock {
+            packets = Array(repeating: nil, count: 64)
+            head = 0
+            count = 0
+            frames = 0
+            cutoff = 0
+        }
+    }
+
+    public func append(wallStartMS: Int64, samples: [Float]) {
+        guard !samples.isEmpty else { return }
+        let skipped = max(0, samples.count - capacity)
+        let packet = Packet(startFrame: wallStartMS * 16 + Int64(skipped),
+                            samples: skipped == 0 ? samples : Array(samples.suffix(capacity)))
+        lock.withLock {
+            cutoff = packet.endFrame - Int64(capacity)
+            while let first = packets[head], count > 0,
+                  first.endFrame <= cutoff || frames + packet.samples.count - first.samples.count >= capacity {
+                frames -= first.samples.count
+                packets[head] = nil
+                head = (head + 1) % packets.count
+                count -= 1
+            }
+            if count == packets.count {
+                packets = (0..<count).map { packets[(head + $0) % count] } + Array(repeating: nil, count: count)
+                head = 0
+            }
+            packets[(head + count) % packets.count] = packet
+            count += 1
+            frames += packet.samples.count
+        }
+    }
+
+    public func samples(from startMS: Int64, to endMS: Int64 = 0) -> [Float] {
+        let end = (endMS > startMS ? endMS : startMS + 8_000) * 16
+        // Retain only intersecting slices under the lock. Copy PCM off the writer's path.
+        let slices: [ArraySlice<Float>] = lock.withLock {
+            let start = max(startMS * 16, cutoff)
+            var result: [ArraySlice<Float>] = []
+            for index in 0..<count {
+                guard let packet = packets[(head + index) % packets.count] else { continue }
+                let lower = max(start, packet.startFrame) - packet.startFrame
+                let upper = min(end, packet.endFrame) - packet.startFrame
+                guard lower < upper else { continue }
+                result.append(packet.samples[Int(lower)..<Int(upper)])
+            }
+            return result
+        }
+        return Array(slices.joined())
+    }
+}
+
+extension LiveStreamTimeline {
+    /// End offsets are exclusive. At a packet boundary the next packet may be
+    /// seconds away because the silence gate dropped audio between the two.
+    func utteranceEndMS(_ seconds: Double) -> Int64? {
+        if seconds >= 0.001, let lastMS = mapStreamOffsetToWallMS(seconds - 0.001) {
+            return lastMS + 1
+        }
+        return mapStreamOffsetToWallMS(seconds)
     }
 }
 
@@ -69,7 +161,10 @@ public final class LiveTranscriber: @unchecked Sendable {
     }
 
     private let lock = NSLock()
+    private let pcmWindow = LivePCMWindowBuffer()
     private var pcmContinuation: AsyncStream<TimedPCM>.Continuation?
+    private var captureID = UUID()
+    private var captureConverter: AVAudioConverter?
     private var converter: AVAudioConverter?
     private var targetFormat: AVAudioFormat?
     private var analyzerTimeline: LiveStreamTimeline?
@@ -109,34 +204,66 @@ public final class LiveTranscriber: @unchecked Sendable {
         replaceSession(anchorMS: DayTime.nowMS(), newLocale: newLocale)
     }
 
-    /// Feeds one converted 16 kHz mono Float32 PCM buffer from `AudioRecorder`'s writer queue.
-    /// Drops sustained silence (>2s below -48 dBFS RMS) before crossing IPC to `localspeechrecognition`.
+    public func audioSamples16k(from startMS: Int64, to endMS: Int64 = 0) -> [Float] {
+        pcmWindow.samples(from: startMS, to: endMS)
+    }
+
+    /// Normalize capture independently of the recognizer's preferred input rate.
+    /// The writer queue serializes feed calls, including streaming sample conversion.
     public func feed(_ buffer: AVAudioPCMBuffer) {
-        let count = Int(buffer.frameLength)
-        guard count > 0, let channel = buffer.floatChannelData?[0] else { return }
-        // The writer receives a completed buffer. Timestamp its first sample before
-        // conversion and queueing so recognition latency cannot shift the transcript.
-        let durationMS = Double(count) * 1000 / buffer.format.sampleRate
+        guard buffer.frameLength > 0, buffer.format.sampleRate > 0 else { return }
+        let durationMS = Double(buffer.frameLength) * 1000 / buffer.format.sampleRate
         let wallStartMS = DayTime.nowMS() - Int64(durationMS.rounded())
+        let format = buffer.format
+        let direct = format.sampleRate == 16_000 && format.channelCount == 1 && format.commonFormat == .pcmFormatFloat32
+        lock.lock()
+        guard running else { lock.unlock(); return }
+        let id = captureID
+        if direct {
+            captureConverter = nil
+        } else if captureConverter?.inputFormat != format {
+            captureConverter = AVAudioConverter(from: format, to: AudioSettings.pcmFormat)
+            // Keep the first packet aligned with its capture timestamp.
+            captureConverter?.primeMethod = .none
+        }
+        let resampler = captureConverter
+        lock.unlock()
+
+        let pcm: AVAudioPCMBuffer
+        if direct {
+            pcm = buffer
+        } else {
+            // Request only this packet's output frames. Extra capacity can cause
+            // the converter to hold the last partial block until the next feed.
+            guard let resampler,
+                  let converted = Self.makeInputBuffer(
+                      from: buffer, target: AudioSettings.pcmFormat, converter: resampler, extraCapacity: 0
+                  )
+            else { return }
+            pcm = converted
+        }
+        let count = Int(pcm.frameLength)
+        guard let channel = pcm.floatChannelData?[0] else { return }
         var rms: Float = 0
         vDSP_rmsqv(channel, 1, &rms, vDSP_Length(count))
         let now = mach_absolute_time()
 
         lock.lock()
-        guard running, let pcmContinuation, let targetFormat else {
-            lock.unlock()
-            return
-        }
+        // A recognizer restart keeps this capture alive. A stop invalidates in-flight PCM.
+        guard running, captureID == id else { lock.unlock(); return }
         if rms >= Self.speechRMSThreshold {
             lastSpeechHostTime = now
         } else if lastSpeechHostTime == 0 || (now &- lastSpeechHostTime) > Self.hangoverTicks {
             lock.unlock()
             return
         }
+        pcmWindow.append(wallStartMS: wallStartMS, samples: Array(UnsafeBufferPointer(start: channel, count: count)))
+        // Retain speech even while a replacement recognizer is starting.
+        guard let pcmContinuation, let targetFormat else { lock.unlock(); return }
         let converter = self.converter
         lock.unlock()
 
-        guard let out = Self.makeInputBuffer(from: buffer, target: targetFormat, converter: converter) else { return }
+        guard let out = Self.makeInputBuffer(from: pcm, target: targetFormat, converter: converter) else { return }
         pcmContinuation.yield(TimedPCM(buffer: out, wallStartMS: wallStartMS))
     }
 
@@ -184,6 +311,11 @@ public final class LiveTranscriber: @unchecked Sendable {
         let id = UUID()
         sessionID = id
         running = anchorMS != nil
+        if anchorMS == nil {
+            captureID = UUID()
+            pcmWindow.clear()
+            captureConverter = nil
+        }
         analyzerTimeline = nil
         pcmContinuation = nil
         converter = nil
@@ -233,6 +365,7 @@ public final class LiveTranscriber: @unchecked Sendable {
         struct Window {
             let samples: [Float]
             let startMS: Int64
+            let endMS: Int64
             let isFinal: Bool
         }
 
@@ -242,6 +375,7 @@ public final class LiveTranscriber: @unchecked Sendable {
         private static let draftInterval = 750 * samplesPerMS
         private var samples: [Float] = []
         private var utteranceWallStartMS: Int64 = 0
+        private var lastSpeechEndMS: Int64 = 0
         private var trailingSilence = 0
         private var newSpeech = 0
 
@@ -262,6 +396,7 @@ public final class LiveTranscriber: @unchecked Sendable {
                 if voiced {
                     trailingSilence = 0
                     newSpeech += count
+                    lastSpeechEndMS = wallStartMS + Int64((offset + count) / Self.samplesPerMS)
                 } else {
                     count = min(count, Self.finalSilence - trailingSilence)
                     trailingSilence += count
@@ -270,7 +405,8 @@ public final class LiveTranscriber: @unchecked Sendable {
                 offset += count
                 let final = trailingSilence >= Self.finalSilence || samples.count >= Self.maximumLength
                 if final || newSpeech >= Self.draftInterval {
-                    windows.append(Window(samples: samples, startMS: utteranceWallStartMS, isFinal: final))
+                    windows.append(Window(samples: samples, startMS: utteranceWallStartMS,
+                                          endMS: max(utteranceWallStartMS, lastSpeechEndMS), isFinal: final))
                     newSpeech = 0
                     if final {
                         samples = []
@@ -304,7 +440,7 @@ public final class LiveTranscriber: @unchecked Sendable {
                     clearVolatile(sessionID: id)
                     continue
                 }
-                publishText(result.text, startMS: window.startMS, isFinal: window.isFinal, sessionID: id,
+                publishText(result.text, startMS: window.startMS, endMS: window.endMS, isFinal: window.isFinal, sessionID: id,
                             localeIdentifier: result.detectedLanguage == "en" ? "en-US" : "zh-CN")
             }
         }
@@ -406,10 +542,10 @@ public final class LiveTranscriber: @unchecked Sendable {
             }
         }
 
-        func wallTime(_ seconds: Double, token candidate: UUID) -> Int64? {
+        func wallTime(_ seconds: Double, token candidate: UUID, isEnd: Bool = false) -> Int64? {
             lock.withLock {
                 guard token == candidate else { return nil }
-                return timeline.mapStreamOffsetToWallMS(seconds)
+                return isEnd ? timeline.utteranceEndMS(seconds) : timeline.mapStreamOffsetToWallMS(seconds)
             }
         }
 
@@ -544,7 +680,11 @@ public final class LiveTranscriber: @unchecked Sendable {
                     let raw = result.bestTranscription.formattedString
                     let offsetSec = result.bestTranscription.segments.first?.timestamp ?? 0
                     let startMS = state.wallTime(offsetSec, token: token) ?? subAnchorMS
-                    self.publishText(self.currentCorrector.correct(raw), startMS: startMS, isFinal: result.isFinal, sessionID: id)
+                    let endMS = result.bestTranscription.segments.last.flatMap {
+                        state.wallTime($0.timestamp + $0.duration, token: token, isEnd: true)
+                    } ?? startMS
+                    self.publishText(self.currentCorrector.correct(raw), startMS: startMS, endMS: endMS,
+                                     isFinal: result.isFinal, sessionID: id)
                     if result.isFinal {
                         state.markRotate(ifCurrent: token)
                     }
@@ -574,7 +714,7 @@ public final class LiveTranscriber: @unchecked Sendable {
     }
 
     private func publishText(
-        _ raw: String, startMS: Int64, isFinal: Bool, sessionID id: UUID, localeIdentifier: String? = nil
+        _ raw: String, startMS: Int64, endMS: Int64, isFinal: Bool, sessionID id: UUID, localeIdentifier: String? = nil
     ) {
         let text = TranscriptText.normalize(raw)
         let spoken = TranscriptText.spokenText(text)
@@ -582,17 +722,26 @@ public final class LiveTranscriber: @unchecked Sendable {
             if isFinal { clearVolatile(sessionID: id) }
             return
         }
+        publishNormalizedText(text, startMS: startMS, endMS: endMS, isFinal: isFinal, sessionID: id,
+                              localeIdentifier: localeIdentifier)
+    }
+
+    private func publishNormalizedText(
+        _ text: String, startMS: Int64, endMS: Int64, isFinal: Bool, sessionID id: UUID, localeIdentifier: String? = nil
+    ) {
         lock.lock()
         guard running, self.sessionID == id else {
             lock.unlock()
             return
         }
+        let line = LiveUtterance(startMS: startMS, text: text, isFinal: isFinal, track: track,
+                                 localeIdentifier: localeIdentifier ?? currentLocale.identifier, endMS: max(startMS, endMS))
         if isFinal {
-            finalized.append(LiveUtterance(startMS: startMS, text: text, isFinal: true, track: track, localeIdentifier: localeIdentifier ?? currentLocale.identifier))
+            finalized.append(line)
             if finalized.count > 30 { finalized.removeFirst(finalized.count - 30) }
             volatile = nil
         } else {
-            volatile = LiveUtterance(startMS: startMS, text: text, isFinal: false, track: track, localeIdentifier: localeIdentifier ?? currentLocale.identifier)
+            volatile = line
         }
         let snapFinal = finalized
         let snapVolatile = volatile
@@ -671,18 +820,10 @@ public final class LiveTranscriber: @unchecked Sendable {
             return
         }
         let startMS = analyzerTimeline?.mapStreamOffsetToWallMS(offsetSec) ?? anchorMS
-        if result.isFinal {
-            finalized.append(LiveUtterance(startMS: startMS, text: text, isFinal: true, track: track, localeIdentifier: currentLocale.identifier))
-            if finalized.count > 30 { finalized.removeFirst(finalized.count - 30) }
-            volatile = nil
-        } else {
-            volatile = LiveUtterance(startMS: startMS, text: text, isFinal: false, track: track, localeIdentifier: currentLocale.identifier)
-        }
-        let snapFinal = finalized
-        let snapVolatile = volatile
-        let handler = onUpdate
+        let endSeconds = CMTimeGetSeconds(CMTimeRangeGetEnd(result.range))
+        let endMS = analyzerTimeline?.utteranceEndMS(endSeconds) ?? startMS
         lock.unlock()
-        handler?(snapFinal, snapVolatile)
+        publishNormalizedText(text, startMS: startMS, endMS: endMS, isFinal: result.isFinal, sessionID: id)
     }
 
     private func clearVolatile(sessionID id: UUID) {
@@ -699,11 +840,11 @@ public final class LiveTranscriber: @unchecked Sendable {
     }
 
     private static func makeInputBuffer(
-        from source: AVAudioPCMBuffer, target: AVAudioFormat, converter: AVAudioConverter?
+        from source: AVAudioPCMBuffer, target: AVAudioFormat, converter: AVAudioConverter?, extraCapacity: AVAudioFrameCount = 32
     ) -> AVAudioPCMBuffer? {
         if let converter {
             let ratio = target.sampleRate / source.format.sampleRate
-            let capacity = AVAudioFrameCount((Double(source.frameLength) * ratio).rounded(.up)) + 32
+            let capacity = AVAudioFrameCount((Double(source.frameLength) * ratio).rounded(.up)) + extraCapacity
             guard let out = AVAudioPCMBuffer(pcmFormat: target, frameCapacity: max(capacity, 1)) else { return nil }
             var consumed = false
             var error: NSError?
