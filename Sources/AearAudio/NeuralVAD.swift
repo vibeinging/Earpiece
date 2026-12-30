@@ -34,9 +34,9 @@ public actor NeuralVAD {
 
     private func speechSpans(in samples: [Float], using vad: VadManager) async -> [SpeechSpan]? {
         let segConfig = VadSegmentationConfig(
-            minSpeechDuration: 0.15,
-            minSilenceDuration: 0.25,
-            speechPadding: 0.08
+            minSpeechDuration: 0.22,
+            minSilenceDuration: 0.45,
+            speechPadding: 0.12
         )
         do {
             let segments = try await vad.segmentSpeech(samples, config: segConfig)

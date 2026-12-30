@@ -3,8 +3,8 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>耳返 Earpiece — 开会时，只有你自己看得见的 Mac 隐形提词器</title>
-  <meta name="description" content="像歌手舞台上戴的耳返：共享屏幕时别人看不见它，但整场会它都在帮你 10 毫秒翻本地代码、实时译英语、递口语台词，挂断 30 秒理好纪要和顶部待办；自带离线语音小模型，数据全留本机，MIT 永久免费开源。" />
+  <title>耳返 Earpiece — 开会时，只有你自己看得见的桌面隐形提词器（macOS &amp; Windows）</title>
+  <meta name="description" content="适用于 macOS 和 Windows 的桌面隐形提词器。开会时查本地代码、看实时翻译和接话提示，会后通过 DSH 官方插件、MCP Server 或 Agent Skill 把会议原话交给 AI 继续处理。" />
   <meta name="theme-color" content="#f6f8fc" />
 
   <link rel="icon" type="image/png" href="assets/favicon.png" />
@@ -12,8 +12,8 @@
 
   <!-- Open Graph / Social Sharing -->
   <meta property="og:type" content="website" />
-  <meta property="og:title" content="耳返 Earpiece — 开会时，只有你自己看得见的 Mac 隐形提词器" />
-  <meta property="og:description" content="投屏时别人看不见的 ⌥⌘E 隐身小窗，不到 10 毫秒翻代码纠偏、实时滚英语中文字幕、递两条口语回复；不拉机器人进会，数据全留你硬盘里，0 元开源。" />
+  <meta property="og:title" content="耳返 Earpiece — 开会时，只有你自己看得见的桌面隐形提词器（macOS &amp; Windows）" />
+  <meta property="og:description" content="适用于 macOS 和 Windows 的桌面隐形提词器。开会时查本地代码、看实时翻译和接话提示，会后通过 DSH 官方插件、MCP Server 或 Agent Skill 把会议原话交给 AI 继续处理。" />
   <meta property="og:url" content="https://vibeinging.github.io/Earpiece/" />
   <meta property="og:image" content="https://vibeinging.github.io/Earpiece/assets/og-preview.png" />
   <meta name="twitter:card" content="summary_large_image" />
@@ -25,7 +25,7 @@
     "@context": "https://schema.org",
     "@type": "SoftwareApplication",
     "name": "耳返 Earpiece",
-    "operatingSystem": "macOS 14.0+",
+    "operatingSystem": ["macOS 14.0+", "Windows 10", "Windows 11"],
     "applicationCategory": "ProductivityApplication",
     "license": "https://opensource.org/licenses/MIT",
     "offers": {
@@ -35,7 +35,7 @@
     },
     "downloadUrl": "https://github.com/vibeinging/Earpiece/releases/latest",
     "softwareVersion": "0.2.0",
-    "description": "开会时只有你自己看得见的 Mac 隐形提词器（耳返）：投屏隐身小窗、不到 10 毫秒本地查代码与老会议纠偏、英语实时中文字幕、左右声道双轨录音与自带 SenseVoice-Small 离线语音模型。"
+    "description": "开会时只有你自己看得见的桌面隐形提词器（macOS & Windows）：投屏隐身小窗、零预索引实时 grep 最新代码、对照老会议纠偏、英语实时中文字幕、左右声道双轨录音与自带 SenseVoice-Small 离线语音模型。"
   }
   </script>
 </head>
@@ -53,8 +53,7 @@
       <nav class="nav-links" aria-label="主导航">
         <a href="#stage">产品界面</a>
         <a href="#compare">核心差异</a>
-        <a href="#companion">多端伴侣</a>
-        <a href="#skill">Agent Skill</a>
+        <a href="#skill">AI 接入</a>
         <a href="#privacy">隐私架构</a>
         <a href="#faq">常见问题</a>
       </nav>
@@ -78,15 +77,15 @@
     <section class="hero">
       <div class="container">
         <div class="trust-strip">
-          <span><i class="trust-dot"></i>⌥⌘E 共享屏幕隐身</span>
+          <span><i class="trust-dot"></i>共享屏幕隐身</span>
           <span class="trust-sep">|</span>
-          <span>本地 10ms 查代码 &amp; 实时译英语</span>
+          <span>实时 grep 查代码 &amp; 实时译英语</span>
           <span class="trust-sep">|</span>
           <span>数据全留本机 · 0 元开源</span>
         </div>
 
         <div class="hero-icon-wrap">
-          <img src="assets/app-icon.webp" width="88" height="88" alt="耳返液态玻璃应用图标" class="hero-icon" />
+          <img src="assets/app-icon.webp" width="88" height="88" alt="耳返应用图标" class="hero-icon" />
         </div>
 
         <h1>
@@ -95,7 +94,7 @@
         </h1>
 
         <p class="hero-lead">
-          真正让人冒冷汗的，不是会后写纪要，而是开会时突然被问住、听不清英语、翻不到代码的那 3 秒钟。会前 <strong>10 秒</strong>勾进代码库和老会议，通话按 <strong>⌥⌘E</strong> 叫出投屏隐身小窗——不到 <strong>10 毫秒</strong>翻出代码原话、滚出英语中文字幕、递上两条口语回复；挂断 <strong>30 秒</strong>自动理好纪要和顶部待办。
+          耳返是 <strong>macOS &amp; Windows 桌面隐形提词器</strong>。会前选好项目文件夹，会上被问到实现细节，按一下快捷键就能在小窗里查代码、看英语字幕和接话提示。挂断后 <strong>30 秒</strong>生成纪要和待办，还能把会议原话直接交给 DSH、Codex 或 Claude Code 改代码。
         </p>
 
         <div class="hero-ctas">
@@ -105,19 +104,22 @@
               <polyline points="7 10 12 15 17 10"/>
               <line x1="12" y1="15" x2="12" y2="3"/>
             </svg>
-            <span>下载通用安装包</span>
+            <span>下载 Mac 通用版</span>
             <span class="btn-submeta" data-dmg-meta>v0.2.0 · 通用版</span>
           </a>
 
           <a href="https://github.com/vibeinging/Earpiece/releases/download/v0.2.0/Earpiece-0.2.0-intel-x86_64.dmg" data-intel-download-link class="btn btn-hero btn-glass">
-            <span>Intel 芯片专享版</span>
+            <span>Intel Mac 专享版</span>
             <span class="btn-submeta" data-intel-meta>x86_64 · Intel 版</span>
+          </a>
+          <a href="https://github.com/vibeinging/Earpiece/blob/main/windows/README.md" target="_blank" rel="noopener" class="btn btn-hero btn-glass">
+            <span>Windows 安装指南</span>
           </a>
         </div>
 
         <div class="hero-meta-row">
-          <span>支持 macOS 14.0+（Sonoma / Sequoia / Tahoe）· Apple Silicon &amp; Intel 原生支持</span>
-          <button type="button" id="copy-sha-btn" disabled class="checksum-btn" title="点击复制通用安装包完整 SHA-256 校验值">
+          <span>macOS 14.0+（Apple Silicon / Intel）· Windows 10 / 11</span>
+          <button type="button" id="copy-sha-btn" disabled class="checksum-btn" title="点击复制 Mac 通用安装包完整 SHA-256 校验值">
             <span id="sha-short">等待发布校验值</span>
             <span>复制</span>
           </button>
@@ -255,7 +257,7 @@
         <div class="section-header">
           <span class="eyebrow">为什么做耳返</span>
           <h2>别再交每月上百块的会员费，去请一个弹窗社死的会议机器人了</h2>
-          <p>市面上的会议工具只在散会后给你一堆流水账；我们死磕的是开会这 45 分钟——不拉机器人、不弹窗、不到 10 毫秒查本地代码，还永久免费开源。</p>
+          <p>市面上的会议工具只在散会后给你一堆流水账；我们死磕的是开会这 45 分钟——不拉机器人、不弹窗、零预索引，刚保存的代码马上就能查，大仓库也不会只搜前 4,000 个文件，还永久免费开源。</p>
         </div>
 
         <div class="compare-wrap">
@@ -271,7 +273,7 @@
             <tbody>
               <tr>
                 <td class="compare-dim">被突然问住时</td>
-                <td class="col-aear"><strong>⌥⌘E 投屏隐身小窗</strong>，不到 10 毫秒翻本地代码和老会议，对方记错逻辑当场亮 ⚠️，英语实时滚中文字幕</td>
+                <td class="col-aear"><strong>投屏隐身小窗</strong>，把口语换成代码词，实时 grep 查源码、对照老会议，流式给出结论，对方记错逻辑当场亮 ⚠️，英语实时滚中文字幕</td>
                 <td class="col-muted">大多只有散会才出稿，根本不知道你电脑里的代码和上次会议定了啥</td>
                 <td class="col-muted">只能录个声音，没法转文字、查代码或翻英语</td>
               </tr>
@@ -366,50 +368,18 @@
       </div>
     </section>
 
-    <!-- Deep Dive 2: iPhone & Apple Watch Companion (Obsidian Contrast Band) -->
-    <section id="companion" class="section" style="padding-top: 20px; padding-bottom: 36px;">
-      <div class="container">
-        <div class="companion-band">
-          <span class="eyebrow">iPhone &amp; Apple Watch 可选开源伴侣端（Xcode 自编译安装）</span>
-          <h2>离开电脑去会议室面谈？抬腕续录，垂腕纯黑隐蔽</h2>
-          <p class="companion-lead">
-            Mac 端完全独立可用；若你常有线下外出面谈需求，可自行编译安装配套开源的 iOS 与 watchOS 伴侣端（暂未上架 App Store）：省电 16k AAC 录制、抬腕一键打标记、垂腕纯黑隐蔽停刷，回工位后经局域网 TLS-PSK 加密自动汇聚至 Mac 时间轴。
-          </p>
-
-          <div class="companion-grid">
-            <div class="companion-card">
-              <img src="assets/ios-timeline.webp" width="540" height="1174" loading="lazy" alt="耳返 iPhone 伴侣端离线转写时间轴界面" />
-              <div class="companion-card-meta">
-                <h3>iPhone 随身记忆</h3>
-                <p>手机端同样支持本机离线语音转写，回连局域网自动与 Mac 互补融合去重。</p>
-              </div>
-            </div>
-
-            <div class="companion-card">
-              <img src="assets/watch-modes.webp" width="1600" height="730" loading="lazy" alt="耳返 Apple Watch 待机、录音打标记与垂腕纯黑息屏三种状态" />
-              <div class="companion-card-meta">
-                <h3>Apple Watch 三态交互 · 专为线下长会优化</h3>
-                <p>从左至右：16k AAC 低功耗待机 → 录音中一键打重点标记（与转写时间轴精准对齐）→ 垂腕纯黑停刷模式，不发光、不扰人、更省电。</p>
-              </div>
-            </div>
-          </div>
-
-          <div class="companion-build-bar">
-            <span><strong>安装方式说明</strong>：伴侣端未上架 App Store，克隆仓库后用 USB 连接 iPhone，通过内置脚本即可将手机端与手表端一并签名装入真机：</span>
-            <code class="companion-cmd">DEVELOPMENT_TEAM=&lt;你的TeamID&gt; scripts/ios.sh</code>
-          </div>
-        </div>
-      </div>
-    </section>
-
-    <!-- Deep Dive 3: Agent Skill Open Ecosystem -->
+    <!-- Deep Dive 2: AI integrations -->
     <section id="skill" class="section">
       <div class="container">
         <div class="section-header">
-          <span class="eyebrow">Agent Skill 开放生态</span>
-          <h2>一键安装 <code>earpiece</code> Skill，把冗长录音变成高管级正式项目纪要</h2>
+          <span class="eyebrow">DSH 官方插件 · MCP Server · Agent Skill</span>
+          <h2>从会上说的那句话，接着改代码</h2>
           <p>
-            内置标准 Agent Skill 导出器（含只读 SQLite Python 脚本与经过实战打磨的<strong>五段式平实公文纪要规范</strong>），让 Antigravity、Claude Code、Codex、ZCode 直接读取你的今日对话、自动纠偏离线 ASR 同音错词并输出正式纪要。
+            在 macOS 或 Windows 上安装 DeepSeek Harness（DSH）官方插件
+            <a href="https://github.com/vibeinging/Earpiece/blob/main/plugins/dsh-earpiece/README.md" target="_blank" rel="noopener" style="color: var(--cerulean);"><code>@vibeinging/dsh-earpiece</code></a>，就能在 DSH 的「耳返」工作台看实时转写、点时间戳回听原声，勾选几句原话直接放进当前会话的输入框。
+          </p>
+          <p style="margin-top: 12px;">
+            使用 Codex、Claude Code 或 Cursor 时，在「设置 → 连接外部 AI」里接入 <strong>MCP Server</strong>，就能让 AI 查找评审会上敲定的超时时间并修改代码。也可以导出 <strong>earpiece Agent Skill</strong>，让 AI 只读查询本地记录，整理成五段式项目纪要。
           </p>
         </div>
 
@@ -470,7 +440,7 @@
         <div class="section-header">
           <span class="eyebrow">我们的诚意底牌</span>
           <h2>不注册账号、没有月费，数据 100% 存在你自己硬盘里</h2>
-          <p>录音、文字、声纹和代码索引全在本地，.env 密钥文件碰都不碰；接上本机免费的 Ollama，连网都不用连。</p>
+          <p>录音、文字和声纹都存在本机。查代码只留目录、README 摘要等信息，没有源码倒排索引常驻内存，.env*、*.pem、*.key 一律跳过。</p>
         </div>
 
         <div class="privacy-pipeline">
@@ -487,7 +457,7 @@
           <div class="pipe-step">
             <span class="pipe-num">03 · 钥匙串存 Key</span>
             <h3>也能接本机免费模型</h3>
-            <p>接本机 Ollama / ModelDock 就能全程不联网；如果接 DeepSeek / OpenAI / 豆包，API Key 加密存在苹果钥匙串里。</p>
+            <p>接本机 Ollama / <a href="https://github.com/vibeinging/mako" target="_blank" rel="noopener" style="text-decoration: underline;">Mako</a> 就能全程不联网；如果接 DeepSeek / OpenAI / 豆包，API Key 加密存在 macOS 钥匙串或 Windows 凭据管理器里。</p>
           </div>
           <div class="pipe-step">
             <span class="pipe-num">04 · 只读更安心</span>
@@ -508,22 +478,22 @@
             <div class="step-item">
               <span class="step-circle">1</span>
               <div>
-                <h4>下载并拖进「应用程序」</h4>
-                <p>下好 DMG 安装包，双击把 Earpiece 拖进「应用程序」就行。</p>
+                <h4>安装桌面版</h4>
+                <p>Mac 打开 DMG，把 Earpiece 拖进「应用程序」。Windows 按安装指南运行 .exe 或 .msi 安装包。</p>
               </div>
             </div>
             <div class="step-item">
               <span class="step-circle">2</span>
               <div>
                 <h4>点两下放行音频权限</h4>
-                <p>跟着弹窗允许「麦克风」和「仅系统音频录制」（不用给录屏画面权限），顺手下好本机离线语音模型。</p>
+                <p>按提示允许使用麦克风，下载离线语音模型。Mac 还需允许「仅系统音频录制」，Windows 通过 WASAPI 采集系统声音。</p>
               </div>
             </div>
             <div class="step-item">
               <span class="step-circle">3</span>
               <div>
-                <h4>开会按 ⌥⌘E，挂断看纪要</h4>
-                <p>会前选好项目文件夹，接通电话按 ⌥⌘E 叫出隐身小窗查代码、看翻译和接话提示，挂断半分钟自动出纪要和待办。</p>
+                <h4>开会看提示，挂断看纪要</h4>
+                <p>会前选好项目文件夹，接通电话按 ⌥⌘E（Windows 按 Alt+Ctrl+E）叫出隐身小窗看翻译和接话提示。问“超时设了几秒？”，模型就用 timeout 这样的词现查现读，小窗同步显示正在查什么。挂断半分钟自动出纪要和待办。</p>
               </div>
             </div>
           </div>
@@ -546,7 +516,7 @@
               <span class="faq-chevron" aria-hidden="true">+</span>
             </summary>
             <div class="faq-answer">
-              <strong>M1–M4 和老款 Intel（<code>x86_64</code>）Mac 都能装，系统只要 macOS 14.0 以上就行</strong>（注：不装虚拟声卡直接双轨录对方声音需要 macOS 14.2+）。自带的 <strong>SenseVoice-Small</strong> 离线模型在 M 芯片上走 GPU、在 Intel 电脑上走 CPU，而且<strong>闲着 10 分钟不用就会自动释放大概 450 MB 内存</strong>，8G 内存的轻薄本用着也不卡。官网同时提供<strong>通用版</strong>和体积更小的 <strong>Intel 专享版</strong>。录音、转文字、纠错、声纹和回听全免费，只有实时提词、翻译和总结才需要接本机免费的 Ollama 或自己的 API Key。
+              <strong>支持 Windows 10 / 11 和 macOS 14.0 以上的 Apple Silicon 或 Intel Mac</strong>。macOS 14.2 及以上可直接采集系统音频，无需虚拟声卡。SenseVoice-Small 离线模型在 M 系列芯片上使用 GPU，在 Intel Mac 和 Windows 上使用 CPU。闲置 10 分钟后自动释放约 450 MB 内存。录音、转文字、纠错、声纹和回听全免费，只有实时提词、翻译和总结才需要接本机免费的 Ollama 或自己的 API Key。
             </div>
           </details>
 
@@ -557,16 +527,6 @@
             </summary>
             <div class="faq-answer">
               两种方式任选：① 平时直接开启「仅通话 / 开会时自动录」，不开线上会议时完全静默；② 开启「全天持续记忆」后，在时间轴顶部花 8 秒录一句「我的声音」，此后凡是没有你参与发言的环境对话会自动标为「旁听」，跳过自动总结与待办提取。
-            </div>
-          </details>
-
-          <details class="faq-item">
-            <summary>
-              <span>iPhone 和 Apple Watch 伴侣端在哪里下载？必须安装吗？</span>
-              <span class="faq-chevron" aria-hidden="true">+</span>
-            </summary>
-            <div class="faq-answer">
-              <strong>不是必须的</strong>——Mac 版完全独立可用，日常线上开会和工位面谈直接下载上方 DMG 即可。iPhone 与 Apple Watch 属于可选的开源伴侣端，<strong>目前未上架 App Store，需要通过 Xcode 自签名编译安装到自己的设备</strong>（克隆仓库后连上手机执行 <code>DEVELOPMENT_TEAM=&lt;你的TeamID&gt; scripts/ios.sh</code>，或在 Xcode 中将签名团队与 Bundle ID 改为你自己的账号即可一键安装手机+手表双端）。
             </div>
           </details>
 
@@ -587,15 +547,18 @@
     <section class="container">
       <div class="bottom-cta">
         <h2>下一场会，给自己戴上一副别人看不见的「耳返」</h2>
-        <p>0 元开源，不用注册账号。现在下载，下一通语音就能体验 10 毫秒查代码、英语实时字幕和清爽待办。</p>
+        <p>0 元开源，不用注册账号。现在下载，下一通语音就能体验实时 grep 查代码、英语实时字幕和清爽待办。</p>
         <div class="hero-ctas" style="margin-bottom: 0;">
           <a href="https://github.com/vibeinging/Earpiece/releases/download/v0.2.0/Earpiece-0.2.0.dmg" data-download-link class="btn btn-hero btn-primary">
             <span>下载通用版 for Mac</span>
             <span class="btn-submeta" data-dmg-meta>v0.2.0 · 通用版</span>
           </a>
           <a href="https://github.com/vibeinging/Earpiece/releases/download/v0.2.0/Earpiece-0.2.0-intel-x86_64.dmg" data-intel-download-link class="btn btn-hero btn-glass">
-            <span>Intel 专享版</span>
+            <span>Intel Mac 专享版</span>
             <span class="btn-submeta" data-intel-meta>x86_64 · Intel 版</span>
+          </a>
+          <a href="https://github.com/vibeinging/Earpiece/blob/main/windows/README.md" target="_blank" rel="noopener" class="btn btn-hero btn-glass">
+            <span>Windows 安装指南</span>
           </a>
           <a href="https://github.com/vibeinging/Earpiece/releases" target="_blank" rel="noopener" class="btn btn-hero btn-glass">
             <span>历史版本与更新日志</span>
@@ -613,6 +576,8 @@
       <div class="footer-links">
         <a href="https://github.com/vibeinging/Earpiece" target="_blank" rel="noopener">GitHub 仓库</a>
         <a href="https://github.com/vibeinging/Earpiece/releases" target="_blank" rel="noopener">Releases 下载</a>
+        <a href="https://github.com/vibeinging/mako" target="_blank" rel="noopener">Mako 本机模型网关</a>
+        <a href="https://dshdesktopstation.com/" target="_blank" rel="noopener">DSH Desktop</a>
         <a href="https://github.com/vibeinging/Earpiece/issues" target="_blank" rel="noopener">问题反馈</a>
       </div>
     </div>

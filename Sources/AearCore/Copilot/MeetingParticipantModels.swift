@@ -181,6 +181,27 @@ public enum MeetingAXTextParser {
 
 public enum SelfMentionDetector {
     private static let generic: Set<String> = ["我", "本人", "自己", "me", "i", "self"]
+    private static let ignoredSystemNames: Set<String> = [
+        "mac", "macbook", "imac", "admin", "administrator", "user", "guest", "root", "apple", "owner", "default",
+    ]
+
+    public static func systemDefaultAliases() -> [String] {
+        #if os(macOS)
+        var candidates: [String] = []
+        let full = NSFullUserName().trimmingCharacters(in: .whitespacesAndNewlines)
+        let short = NSUserName().trimmingCharacters(in: .whitespacesAndNewlines)
+        if !full.isEmpty { candidates.append(full) }
+        if !short.isEmpty { candidates.append(short) }
+        var seen = generic.union(ignoredSystemNames)
+        return candidates.compactMap { raw in
+            let cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard (2...32).contains(cleaned.count), seen.insert(cleaned.lowercased()).inserted else { return nil }
+            return cleaned
+        }
+        #else
+        return []
+        #endif
+    }
 
     public static func parseAliases(_ raw: String, fallbackSelfSpeakerName: String? = nil) -> [String] {
         var values = raw.components(separatedBy: CharacterSet(charactersIn: ",、，;；\n\r"))
@@ -191,6 +212,24 @@ public enum SelfMentionDetector {
             guard alias.count >= 2, seen.insert(alias.lowercased()).inserted else { return nil }
             return alias
         }
+    }
+
+    /// Parses explicit aliases and falls back to the macOS account display name when the user left aliases blank.
+    public static func effectiveAliases(
+        _ raw: String,
+        fallbackSelfSpeakerName: String? = nil,
+        systemFallbacks: [String]? = nil
+    ) -> [String] {
+        var result = parseAliases(raw, fallbackSelfSpeakerName: fallbackSelfSpeakerName)
+        if raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            var seen = Set(result.map { $0.lowercased() }).union(generic)
+            for name in (systemFallbacks ?? systemDefaultAliases()) {
+                let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard trimmed.count >= 2, seen.insert(trimmed.lowercased()).inserted else { continue }
+                result.append(trimmed)
+            }
+        }
+        return result
     }
 
     public static func mentionsSelf(in text: String, aliases: [String]) -> String? {

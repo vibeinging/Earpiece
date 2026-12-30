@@ -193,7 +193,7 @@ public struct AppSettings: Equatable, Sendable {
     /// Optional scheduled recording window (e.g. weekdays 09:00–20:00).
     public var recordingSchedule = RecordingSchedule()
     /// When enabled in continuous mode, pauses recording after the screen is locked and quiet for 2 minutes.
-    public var pauseOnScreenLock = false
+    public var pauseOnScreenLock = true
     /// CoreAudio UID of a specific microphone chosen by the user; nil follows the system default.
     public var inputDeviceUID: String?
     /// Last known display name of the chosen input device, shown if it is temporarily disconnected.
@@ -203,13 +203,9 @@ public struct AppSettings: Equatable, Sendable {
     /// Speaker diarization & voiceprint recognition configuration.
     public var diarization = DiarizationSettings()
     /// Whether to record continuously all day or only when an online call/meeting is active.
-    public var recordingMode: RecordingMode = .continuous
+    public var recordingMode: RecordingMode = .meetingsOnly
     /// Whether to also capture computer system audio (defaults to auto-enabled during calls/meetings).
     public var systemAudioMode: SystemAudioMode = .autoInMeeting
-    /// Whether this Mac listens on the local network (TLS-PSK encrypted) for paired iPhone/Watch audio chunks.
-    public var lanSyncEnabled = false
-    /// Whether this Mac also drains the ephemeral iCloud Drive Inbox (consume-and-delete) for cross-network sync.
-    public var iCloudInboxEnabled = false
     /// True once the user has completed or dismissed the first-launch onboarding wizard.
     public var hasCompletedOnboarding = false
     /// Optional built-in OpenAI-compatible LLM for overlap fusion, ASR polishing, and summaries.
@@ -235,7 +231,7 @@ extension AppSettings: Codable {
         case userNameAliases, autoLearnMeetingVoiceprints
         case copilotEnabled, copilotAutoPopupInCall, peerLanguageMode, activeWorkspaceProfileID, userRoleBrief
         case startRecordingAtLaunch, storageLocation, retention, stagingLimitBytes, diskGuard, chunkSeconds
-        case startAtLogin, hotkey, deleteSilentAudio, recordingSchedule, pauseOnScreenLock, inputDeviceUID, inputDeviceName, customSkillMarkdown, diarization, recordingMode, systemAudioMode, lanSyncEnabled, iCloudInboxEnabled, hasCompletedOnboarding, llm
+        case startAtLogin, hotkey, deleteSilentAudio, recordingSchedule, pauseOnScreenLock, inputDeviceUID, inputDeviceName, customSkillMarkdown, diarization, recordingMode, systemAudioMode, hasCompletedOnboarding, llm
     }
 
     /// Every key may be missing or unreadable: settings written by an earlier build stay
@@ -255,15 +251,13 @@ extension AppSettings: Codable {
         hotkey = try? values.decode(HotkeyBinding.self, forKey: .hotkey)
         deleteSilentAudio = read(.deleteSilentAudio, true)
         recordingSchedule = read(.recordingSchedule, RecordingSchedule())
-        pauseOnScreenLock = read(.pauseOnScreenLock, false)
+        pauseOnScreenLock = read(.pauseOnScreenLock, true)
         inputDeviceUID = try? values.decode(String.self, forKey: .inputDeviceUID)
         inputDeviceName = try? values.decode(String.self, forKey: .inputDeviceName)
         customSkillMarkdown = try? values.decode(String.self, forKey: .customSkillMarkdown)
         diarization = read(.diarization, DiarizationSettings())
         recordingMode = read(.recordingMode, .continuous)
         systemAudioMode = read(.systemAudioMode, .autoInMeeting)
-        lanSyncEnabled = read(.lanSyncEnabled, false)
-        iCloudInboxEnabled = read(.iCloudInboxEnabled, false)
         hasCompletedOnboarding = read(.hasCompletedOnboarding, false)
         // Existing model credentials do not imply consent to send live speech.
         copilotEnabled = read(.copilotEnabled, false)

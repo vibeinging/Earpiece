@@ -110,7 +110,7 @@ final class SQLiteDatabase {
     private let readHandle: OpaquePointer?
     private let writeLock = NSRecursiveLock()
     private let readLock = NSRecursiveLock()
-    private lazy var txThreadKey = "aear.sqlite.inTx.\(ObjectIdentifier(self))"
+    private let txThreadKey = "aear.sqlite.inTx.\(UUID().uuidString)"
 
     init(url: URL) throws {
         let flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX

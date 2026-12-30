@@ -45,11 +45,18 @@ public extension Store {
         ) { Self.readNote($0) }
     }
 
-    func searchNotes(matching query: String, limit: Int = 50) throws -> [NoteRecord] {
+    func searchNotes(matching query: String, onDay day: String? = nil, limit: Int = 50) throws -> [NoteRecord] {
         let pattern = "%\(query.trimmingCharacters(in: .whitespacesAndNewlines))%"
+        var filter = "text LIKE ?"
+        var values: [SQLValue] = [.text(pattern)]
+        if let day {
+            filter += " AND day = ?"
+            values.append(.text(day))
+        }
+        values.append(.integer(Int64(limit)))
         return try db.query(
-            "SELECT id, createdMS, day, text, conversationStartMS FROM notes WHERE text LIKE ? ORDER BY createdMS DESC LIMIT ?",
-            [.text(pattern), .integer(Int64(limit))]
+            "SELECT id, createdMS, day, text, conversationStartMS FROM notes WHERE \(filter) ORDER BY createdMS DESC, id DESC LIMIT ?",
+            values
         ) { Self.readNote($0) }
     }
 

@@ -6,7 +6,7 @@ let swift5: [SwiftSetting] = [.swiftLanguageMode(.v5)]
 
 let package = Package(
     name: "Earpiece",
-    platforms: [.macOS(.v14), .iOS(.v26), .watchOS(.v26)],
+    platforms: [.macOS(.v14)],
     products: [
         .library(name: "AearCore", targets: ["AearCore"]),
         .library(name: "AearAudio", targets: ["AearAudio"]),

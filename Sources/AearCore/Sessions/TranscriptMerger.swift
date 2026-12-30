@@ -2,6 +2,7 @@ import Foundation
 
 /// Logical recording source tier used to prioritize audio quality and label merged timelines.
 public enum RecordingSourceTier: Int, Comparable, Codable, Sendable, Hashable {
+    // Persisted source codes are still needed when reprocessing historical transcripts.
     case watch = 1
     case iphone = 2
     case mac = 3
@@ -28,14 +29,11 @@ public enum RecordingSourceTier: Int, Comparable, Codable, Sendable, Hashable {
 
     public static func classify(deviceName: String) -> RecordingSourceTier {
         let lower = deviceName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if lower.contains("watch") { return .watch }
-        if lower == "iphone"
-            || lower.hasPrefix("iphone ")
-            || lower.hasPrefix("iphone（")
-            || lower.hasPrefix("iphone(") {
+        // Recognize legacy chunk names without treating a Mac microphone as a separate source.
+        if lower == "watch" || lower.hasSuffix("apple watch") { return .watch }
+        if lower == "iphone" || ["iphone ", "iphone（", "iphone("].contains(where: lower.hasPrefix) {
             return .iphone
         }
-        // Continuity microphones such as "Four 的 iPhone 麦克风" still belong to the Mac pipeline.
         return .mac
     }
 
@@ -62,7 +60,7 @@ public enum RecordingSourceTier: Int, Comparable, Codable, Sendable, Hashable {
 }
 
 /// Non-destructive, timestamp-aligned, content-optimizing merger across simultaneous recording
-/// devices (Mac, iPhone, Apple Watch). Overlapping utterances are folded into the best source
+/// inputs. Overlapping utterances are folded into the best source
 /// while preserving non-overlapping segments, dual-track stereo channels, and speaker labels.
 public enum TranscriptMerger {
     public struct Settings: Equatable, Sendable {
@@ -145,7 +143,7 @@ public enum TranscriptMerger {
     }
 
     /// Computes total covered recording duration across chunks by merging overlapping intervals
-    /// so simultaneous Mac + Watch/iPhone recording is never double-counted.
+    /// so simultaneous recordings are never double-counted.
     public static func mergedDurationMS(of chunks: [ChunkRecord]) -> Int64 {
         var intervals: [(Int64, Int64)] = []
         intervals.reserveCapacity(chunks.count)
@@ -353,9 +351,7 @@ public enum TranscriptMerger {
             }
         }
 
-        // When a local call/meeting overlaps in time with ambient recordings (e.g. Watch/iPhone
-        // background audio or stray mono ambient mic), suppress colliding unmatched ambient chatter
-        // so the local meeting remains clean and unsplit.
+        // Suppress ambient speech during a local call so it does not split the meeting.
         if !localMeetingChunkIDs.isEmpty {
             let meetingSegs = canonicalSegments.filter { localMeetingChunkIDs.contains($0.chunkID) }
             if !meetingSegs.isEmpty {

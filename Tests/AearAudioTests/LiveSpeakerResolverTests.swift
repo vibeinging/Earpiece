@@ -115,7 +115,7 @@ final class LiveSpeakerResolverTests: XCTestCase {
         XCTAssertEqual(old.endMS, 42)
         XCTAssertNil(old.speakerName)
         XCTAssertNil(old.speakerOrigin)
-        var buffer = LiveTranscriber.SenseVoiceBuffer()
+        var buffer = LiveTranscriber.SenseVoiceBuffer(finalSilenceMS: 450, draftIntervalMS: 750)
         let pcm = [Float](repeating: 0.1, count: 16_000) + [Float](repeating: 0, count: 7_200)
         let windows = pcm.withUnsafeBufferPointer { buffer.append($0, wallStartMS: 4_000) }
         XCTAssertEqual(windows.last?.endMS, 5_000)

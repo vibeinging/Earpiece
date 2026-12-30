@@ -43,7 +43,9 @@ final class CopilotFastSearchTests: XCTestCase {
         try write("notes.md", "apply read only 其他记录\n离线同步")
         let indexer = WorkspaceIndexer()
         let brief = indexer.index(profile: profile, userRoleBrief: "开发者", maxBriefChars: 160)
-        XCTAssertTrue(brief.glossaryTerms.contains("applyReadOnly"))
+        XCTAssertTrue(brief.glossaryTerms.contains("Mode"))
+        XCTAssertFalse(brief.glossaryTerms.contains("applyReadOnly"))
+        XCTAssertEqual(brief.indexedChunkCount, 0)
         XCTAssertFalse(brief.promptContext.contains("开发者"))
         XCTAssertLessThanOrEqual(brief.promptContext.count, 160)
         XCTAssertEqual(indexer.currentBrief(), brief)
@@ -77,10 +79,10 @@ final class CopilotFastSearchTests: XCTestCase {
                                  snippet: "history\(start)", score: 1, citation: "会议")
         }
         let context = indexer.index(profile: workspace, historicalHits: hits).promptContext
-        for expected in ["Sources/", "离线计划 › 灰度阶段", "简短项目介绍", "history100", workspace.sessionGoal] {
+        for expected in ["Sources/", "docs/", "简短项目介绍", "history100", workspace.sessionGoal] {
             XCTAssertTrue(context.contains(expected), expected)
         }
-        for omitted in ["privateOperation", "uploadInternalPayload", "hiddenParagraph", "hiddenCommand",
+        for omitted in ["离线计划", "privateOperation", "uploadInternalPayload", "hiddenParagraph", "hiddenCommand",
                         "hiddenNotes", "hiddenConfig", "hiddenDetail", "history200"] {
             XCTAssertFalse(context.contains(omitted), omitted)
         }
@@ -105,7 +107,6 @@ final class CopilotFastSearchTests: XCTestCase {
         XCTAssertEqual(indexer.search(query: "accounts").first?.chunk.headingOrSymbol, "accounts")
         try write("schema.sql", "CREATE TABLE IF NOT EXISTS products (id INTEGER)")
         try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: 100)], ofItemAtPath: sql.path)
-        _ = indexer.index(profile: workspace)
         XCTAssertTrue(indexer.search(query: "accounts").isEmpty)
         XCTAssertEqual(indexer.search(query: "products").first?.chunk.headingOrSymbol, "products")
     }
@@ -139,9 +140,9 @@ final class CopilotFastSearchTests: XCTestCase {
 
     func testBoundariesAndSecrets() throws {
         let marker = "ForbiddenMarker"
-        let names = [".env", ".env.local.json", "a.pem", "b.key", "a.p12", "a.pfx", "credentials.json",
+        let names = [".env", ".envlocal.swift", ".env.local.json", "a.pem", "b.key", "a.p12", "a.pfx", "credentials.json",
                      "secrets.json", "secrets.yaml", "secrets.yml", ".netrc", "id_rsa", "id_ed25519"]
-        let directories = [".git", ".hg", ".svn", ".build", "build", "DerivedData", "dist", "node_modules",
+        let directories = [".env-private", ".git", ".hg", ".svn", ".build", "build", "DerivedData", "dist", "node_modules",
                            "venv", ".venv", "__pycache__", "Pods", "vendor", ".next", "target"]
         var denied = try (names + directories.map { "\($0)/content.md" }).map { try write($0, marker).path }
         denied.append(try write("large.txt", marker + String(repeating: "a", count: 1_572_864)).path)
@@ -155,46 +156,62 @@ final class CopilotFastSearchTests: XCTestCase {
         XCTAssertEqual(brief.indexedFileCount, 1)
         XCTAssertFalse(brief.promptContext.contains(marker))
         XCTAssertTrue(indexer.search(query: marker).isEmpty)
+        XCTAssertTrue(try indexer.grepFiles(pattern: marker).get().citations.isEmpty)
         for path in denied {
+            XCTAssertThrowsError(try indexer.readLines(path: path).get(), path)
             XCTAssertNil(indexer.readFileWindow(absolutePath: path, aroundLine: 1), path)
         }
     }
 
-    func testIndexPerformanceAndIncrementalRefresh() throws {
+    func testLiveSearchAcrossEditsAdditionsAndDeletes() throws {
         for i in 0..<500 {
-            try write("Module\(i).swift", """
-            public struct Client\(i) {
-                func fetchResource\(i)() {
-                    // 离线只读模式，同步本地数据
-                    loadCachedResult()
-                }
-            }
-            """)
+            try write("Module\(i).swift", "func fetchResource\(i)() {} // 离线只读")
         }
         let indexer = WorkspaceIndexer()
-        let workspace = profile
-        func now() -> Double { Double(DispatchTime.now().uptimeNanoseconds) / 1_000_000 }
-        let start = now()
-        let first = indexer.index(profile: workspace)
-        let cold = now() - start
-        let lookup = now()
-        let hits = indexer.search(query: "离线只读 fetchResource384")
-        let search = now() - lookup
-        let again = now()
-        let second = indexer.index(profile: workspace)
-        let warm = now() - again
-        print("500 files (ms) cold=\(cold) warm=\(warm) search=\(search)")
-        XCTAssertEqual(first.indexedFileCount, 500)
-        XCTAssertEqual(first.indexedChunkCount, second.indexedChunkCount)
-        XCTAssertEqual(hits.first?.chunk.relativePath, "Module384.swift")
-        XCTAssertLessThan(cold, 1000)
-        XCTAssertLessThan(search, 50)
-        XCTAssertLessThan(warm, cold)
+        let brief = indexer.index(profile: profile)
+        XCTAssertEqual(brief.indexedFileCount, 500)
+        XCTAssertEqual(brief.indexedChunkCount, 0)
+        XCTAssertLessThan(brief.promptContext.utf8.count, 2048)
+        XCTAssertEqual(indexer.search(query: "离线只读 fetchResource384").first?.chunk.relativePath, "Module384.swift")
         try write("Module384.swift", "func refreshedSymbol() {}")
-        try FileManager.default.removeItem(at: root.appendingPathComponent("Module0.swift"))
-        XCTAssertEqual(indexer.index(profile: workspace).indexedFileCount, 499)
         XCTAssertEqual(indexer.search(query: "refreshedSymbol").first?.chunk.relativePath, "Module384.swift")
-        XCTAssertFalse(indexer.search(query: "fetchResource384").contains { $0.chunk.relativePath == "Module384.swift" })
+        XCTAssertTrue(try indexer.grepFiles(pattern: "fetchResource384").get().citations.isEmpty)
+        let new = try write("Sources/Fresh.swift", "let graceSeconds = 15")
+        XCTAssertEqual(indexer.search(query: "Fresh").first?.chunk.relativePath, "Sources/Fresh.swift")
+        XCTAssertEqual(try indexer.grepFiles(pattern: "graceSeconds").get().citations, ["Sources/Fresh.swift:1"])
+        XCTAssertNotNil(indexer.resolveCitation("Sources/Fresh.swift:1"))
+        try FileManager.default.removeItem(at: new)
+        XCTAssertNil(indexer.resolveCitation("Sources/Fresh.swift:1"))
+        XCTAssertTrue(indexer.search(query: "graceSeconds").isEmpty)
+        XCTAssertTrue(try indexer.grepFiles(pattern: "graceSeconds").get().citations.isEmpty)
+    }
+
+    func testGrepMergesAdjacentContextAndStopsAfterLimit() throws {
+        try write("Policy.swift", "before\ntimeout\ngraceSeconds\nafter\nother\ntimeout")
+        let indexer = WorkspaceIndexer()
+        _ = indexer.index(profile: profile)
+        let result = try indexer.grepFiles(pattern: "timeout|graceSeconds", context: 1, limit: 2).get()
+        XCTAssertEqual(result.citations, ["Policy.swift:2", "Policy.swift:3"])
+        XCTAssertTrue(result.output.hasPrefix("""
+            Policy.swift-1- before
+            Policy.swift:2: timeout
+            Policy.swift:3: graceSeconds
+            Policy.swift-4- after
+            """))
+        XCTAssertFalse(result.output.contains("other"))
+    }
+
+    func testOldestFileRemainsSearchableBeyondFourThousandFiles() throws {
+        let old = try write("Old.swift", "let uniqueNeedle = 42")
+        try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: 100)], ofItemAtPath: old.path)
+        let data = Data("let unrelated = 0".utf8)
+        for i in 0..<4000 {
+            try data.write(to: root.appendingPathComponent("Other\(i).swift"))
+        }
+        let indexer = WorkspaceIndexer()
+        XCTAssertEqual(indexer.index(profile: profile).indexedFileCount, 4001)
+        XCTAssertEqual(indexer.search(query: "uniqueNeedle").first?.chunk.relativePath, "Old.swift")
+        XCTAssertEqual(try indexer.grepFiles(pattern: "uniqueNeedle").get().citations, ["Old.swift:1"])
     }
 
     func testProfilesFuzzyHistoryAndPins() throws {

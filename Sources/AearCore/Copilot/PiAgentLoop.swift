@@ -185,6 +185,8 @@ public enum PiAgentLoop {
                 let argSummary = summarizeArguments(toolName: call.name, rawJSON: call.argumentsJSON)
                 await onEvent?(.toolStart(id: call.id, name: call.name, argumentSummary: argSummary))
 
+                // The UI callback can suspend while the user stops the chat.
+                if Task.isCancelled { break }
                 let startNS = DispatchTime.now().uptimeNanoseconds
                 let result = await executeCall(call, toolByName: toolByName)
                 let durationMS = Int64((DispatchTime.now().uptimeNanoseconds - startNS) / 1_000_000)
@@ -284,6 +286,37 @@ public enum PiAgentLoop {
         case "read_meeting":
             let day = args["day"]?.stringValue ?? ""
             return day
+        case "read_live_transcript":
+            if let mins = args["minutes"]?.intValue { return "近 \(mins) 分钟" }
+            return "实时语音"
+        case "search_by_speaker":
+            let speaker = args["speaker"]?.stringValue ?? ""
+            return speaker.isEmpty ? "发言人列表" : speaker
+        case "manage_notes":
+            return args["action"]?.stringValue ?? ""
+        case "update_meeting_summary":
+            return args["day"]?.stringValue ?? "更新纪要"
+        case "calendar":
+            let action = args["action"]?.stringValue ?? ""
+            let day = args["day"]?.stringValue ?? ""
+            return day.isEmpty ? action : "\(action) · \(day)"
+        case "schedule_reminder":
+            let action = args["action"]?.stringValue ?? ""
+            if let title = args["title"]?.stringValue, !title.isEmpty {
+                return "\(action) · \(title.prefix(18))"
+            }
+            return action
+        case "manage_todos":
+            let action = args["action"]?.stringValue ?? ""
+            if action == "add" {
+                if let items = args["items"]?.arrayValue, !items.isEmpty {
+                    return "add · \(items.count) 条"
+                }
+                if let task = args["task"]?.stringValue {
+                    return "add · \(task.prefix(20))"
+                }
+            }
+            return action
         default:
             return String(rawJSON.prefix(32))
         }

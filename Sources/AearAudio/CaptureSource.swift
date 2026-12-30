@@ -41,6 +41,7 @@ public final class EngineCaptureSource: CaptureSource, @unchecked Sendable {
     }
 
     private let preferredDeviceUID: String?
+    private let inCall: Bool
     private let lock = NSLock()
     private var audioUnit: AudioUnit?
     private var activeDeviceID: AudioDeviceID = 0
@@ -53,9 +54,10 @@ public final class EngineCaptureSource: CaptureSource, @unchecked Sendable {
     /// Called when the bound input device disconnects or stops being alive.
     public var onConfigurationChange: (@Sendable () -> Void)?
 
-    public init(deviceUID: String? = nil) {
+    public init(deviceUID: String? = nil, inCall: Bool = false) {
         self.preferredDeviceUID = deviceUID
-        let resolved = Self.resolveDevice(preferredUID: deviceUID)
+        self.inCall = inCall
+        let resolved = Self.resolveDevice(preferredUID: deviceUID, inCall: inCall)
         self.activeDeviceName = resolved?.name ?? AudioDevices.defaultInputName
         let sr = resolved.flatMap { Self.nominalSampleRate(of: $0.deviceID) } ?? AudioSettings.sampleRate
         self.captureFormat = AVAudioFormat(
@@ -81,7 +83,7 @@ public final class EngineCaptureSource: CaptureSource, @unchecked Sendable {
     public func start(_ handler: @escaping @Sendable (AVAudioPCMBuffer, AVAudioTime) -> Void) throws {
         stop()
 
-        guard let chosen = Self.resolveDevice(preferredUID: preferredDeviceUID) else {
+        guard let chosen = Self.resolveDevice(preferredUID: preferredDeviceUID, inCall: inCall) else {
             throw Failure.noInputDevice
         }
 
@@ -306,13 +308,13 @@ public final class EngineCaptureSource: CaptureSource, @unchecked Sendable {
     /// 1. Explicitly selected UID (if connected)
     /// 2. Best automatic physical mic (prefers wired/USB/built-in mic over Bluetooth HFP headset
     ///    so connecting Bluetooth headphones for music never degrades A2DP playback)
-    private static func resolveDevice(preferredUID: String?) -> InputDevice? {
+    private static func resolveDevice(preferredUID: String?, inCall: Bool) -> InputDevice? {
         let all = AudioDevices.inputs()
         guard !all.isEmpty else { return nil }
         if let uid = preferredUID, let exact = all.first(where: { $0.uid == uid }) {
             return exact
         }
-        return AudioDevices.preferredAutomaticInput(from: all)
+        return AudioDevices.preferredAutomaticInput(from: all, inCall: inCall)
     }
 
     private static func nominalSampleRate(of deviceID: AudioDeviceID) -> Double? {

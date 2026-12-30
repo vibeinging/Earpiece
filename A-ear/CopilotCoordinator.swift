@@ -28,14 +28,28 @@ final class CopilotCoordinator: ObservableObject {
     @Published var isEditingWorkspace = false
     private var chatSend: Task<Void, Never>?
     private var chatClear: Task<Void, Never>?
+
+    // Independent state for MainWindow built-in Agent Chat (`AppAgentChatView`) so typing,
+    // streaming, citation previews, and live call resets never interfere with the Stealth HUD.
+    @Published var appChatInputText = ""
+    @Published private(set) var appChatMessages: [CopilotChatMessage] = []
+    @Published private(set) var appChatNotice: String?
+    @Published private(set) var appChatSourcePreview: SourcePreview?
+    @Published private(set) var appChatPreviewedMeetingHit: HistoricalMeetingHit?
+    private var appChatSend: Task<Void, Never>?
+    private var appChatClear: Task<Void, Never>?
+
     var isRecording: Bool { recorder.status == .recording }
     var isChatStreaming: Bool { chatMessages.last?.isStreaming == true }
+    var isAppChatStreaming: Bool { appChatMessages.last?.isStreaming == true }
     var hasActiveInsight: Bool {
         !insight.focus.isEmpty || !insight.subtext.isEmpty || !insight.replies.isEmpty ||
             insight.evidence != nil || !insight.interjectionCue.isEmpty
     }
     @Published private(set) var notice: String?
     @Published private(set) var sourcePreview: SourcePreview? { didSet { resizeHUD() } }
+    @Published private(set) var previewedMeetingHit: HistoricalMeetingHit?
+    @Published private(set) var focusedMeeting: MeetingCopilotEngine.FocusedMeetingBrief?
 
     struct SourcePreview {
         let title: String
@@ -43,7 +57,7 @@ final class CopilotCoordinator: ObservableObject {
         let file: URL?
     }
 
-    private let recorder: RecorderController
+    let recorder: RecorderController
     private let transcript: TranscriptController
     private let store: Store
     private var settings: AppSettings
@@ -52,7 +66,7 @@ final class CopilotCoordinator: ObservableObject {
     private var started = false
     @Published private(set) var inCall = false
     @Published private(set) var participantSnapshot = MeetingParticipantSnapshot()
-    @Published private(set) var mentionBannerText: String? { didSet { resizeHUD() } }
+    @Published private(set) var mentionBannerText: String?
     private let windowInspector = MeetingWindowInspector()
     private let speakerResolver: LiveSpeakerResolver
     private var resolvedSpeakerByUtteranceID: [UUID: (name: String, origin: LiveParticipantSource)] = [:]
@@ -71,7 +85,9 @@ final class CopilotCoordinator: ObservableObject {
     private var autoShown = false
     private var demanding = false
     private var index = WorkspaceIndexer()
+    private var indexingGeneration = 0
     private var engine: MeetingCopilotEngine
+    private var appChatEngine: MeetingCopilotEngine
     private var translator = LiveTranslationService()
     private var configuration: Task<Void, Never>?
     private var indexing: Task<Void, Never>?
@@ -84,6 +100,7 @@ final class CopilotCoordinator: ObservableObject {
     private var chunks: [Int64: Task<Void, Never>] = [:]
     private var lastChunk: Task<Void, Never>?
     private var previousSessionIDs = Set<UUID>()
+    private var latestRawLines: [LiveUtterance] = []
 
     init(recorder: RecorderController, transcript: TranscriptController) {
         self.recorder = recorder
@@ -97,6 +114,7 @@ final class CopilotCoordinator: ObservableObject {
         peerLanguageMode = recorder.settings.peerLanguageMode
         activeProfileID = recorder.settings.activeWorkspaceProfileID
         engine = MeetingCopilotEngine(workspaceIndexer: index, store: transcript.databaseStore)
+        appChatEngine = MeetingCopilotEngine(workspaceIndexer: index, store: transcript.databaseStore)
         do {
             workspaceProfiles = try store.copilotWorkspaceProfiles()
         } catch {
@@ -151,6 +169,18 @@ final class CopilotCoordinator: ObservableObject {
         configuration?.cancel()
         cancelTranslations()
         retireEngine()
+        retireAppChat()
+    }
+
+    private func retireAppChat() {
+        appChatSend?.cancel()
+        appChatClear?.cancel()
+        appChatSend = nil
+        appChatClear = nil
+        Task { [appChatEngine] in
+            await appChatEngine.setOnChatUpdate(nil)
+            await appChatEngine.resetSession()
+        }
     }
 
     func toggleHUD() {
@@ -193,7 +223,6 @@ final class CopilotCoordinator: ObservableObject {
 
     func setTranscriptExpanded(_ expanded: Bool) {
         isTranscriptExpanded = expanded
-        resizeHUD()
     }
 
     func setEditingWorkspace(_ editing: Bool) {
@@ -203,16 +232,9 @@ final class CopilotCoordinator: ObservableObject {
 
     private func hudFrame(from frame: NSRect, in bounds: NSRect) -> NSRect {
         let width: CGFloat = isHUDCollapsed ? 256 : 428
-        let height: CGFloat
-        if isHUDCollapsed {
-            height = 40
-        } else if sourcePreview != nil || isEditingWorkspace || activeTab == .chat {
-            height = min(568, bounds.height - 32)
-        } else if hasActiveInsight {
-            height = min(556, bounds.height - 32)
-        } else {
-            height = (isTranscriptExpanded ? 356 : 284) + (mentionBannerText == nil ? 0 : 12)
-        }
+        // Only an explicit collapse changes the footprint. A turn, a citation
+        // or an incoming suggestion must never displace the conversation.
+        let height: CGFloat = isHUDCollapsed ? 40 : min(556, bounds.height - 32)
         return NSRect(x: max(bounds.minX, min(frame.maxX, bounds.maxX) - width),
                       y: max(bounds.minY, min(frame.maxY, bounds.maxY) - height),
                       width: width, height: height)
@@ -252,8 +274,8 @@ final class CopilotCoordinator: ObservableObject {
     }
 
     private var userAliases: [String] {
-        SelfMentionDetector.parseAliases(settings.userNameAliases,
-                                         fallbackSelfSpeakerName: transcript.speakers.first(where: \.isSelf)?.name)
+        SelfMentionDetector.effectiveAliases(settings.userNameAliases,
+                                             fallbackSelfSpeakerName: transcript.speakers.first(where: \.isSelf)?.name)
     }
 
     func dismissMentionBanner() {
@@ -372,10 +394,12 @@ final class CopilotCoordinator: ObservableObject {
     private func syncMeetingContext() {
         let snapshot = participantSnapshot
         let aliases = inCall && settings.copilotEnabled ? userAliases : []
-        meetingUpdate = Task { [engine, meetingUpdate] in
+        meetingUpdate = Task { [engine, appChatEngine, meetingUpdate] in
             await meetingUpdate?.value
             await engine.updateMeetingContext(title: snapshot.meetingTitle, participants: snapshot.participants,
                                               userAliases: aliases)
+            await appChatEngine.updateMeetingContext(title: snapshot.meetingTitle, participants: snapshot.participants,
+                                                     userAliases: aliases)
         }
     }
 
@@ -406,12 +430,27 @@ final class CopilotCoordinator: ObservableObject {
             stopInspection(preserveCalendar: true)
             startInspection()
         }
-        if changedProfile || old.userRoleBrief != settings.userRoleBrief || old.copilotEnabled != settings.copilotEnabled {
+        if old.llm != settings.llm { cancelPendingChats() }
+        let needsIndex = settings.copilotEnabled || settings.llm.enabled
+        let hadIndex = old.copilotEnabled || old.llm.enabled
+        if changedProfile || (activeProfile != nil && needsIndex != hadIndex) {
             rebuildWorkspace()
-        } else if old.peerLanguageMode != peerLanguageMode || old.llm != settings.llm {
+        } else if old.copilotEnabled != settings.copilotEnabled || old.llm.enabled != settings.llm.enabled {
+            cancelTranslations()
+            resetSession()
+        } else if old.peerLanguageMode != peerLanguageMode || old.llm != settings.llm ||
+                    old.userRoleBrief != settings.userRoleBrief {
             cancelTranslations()
             configure()
         }
+    }
+
+    private func cancelPendingChats() {
+        // Also cancel sends that are still waiting on key loading or indexing.
+        appChatSend?.cancel()
+        chatSend?.cancel()
+        appChatSend = nil
+        chatSend = nil
     }
 
     func selectWorkspaceProfile(_ profileID: String?) {
@@ -487,14 +526,25 @@ final class CopilotCoordinator: ObservableObject {
             return
         }
         indexing?.cancel()
+        indexingGeneration &+= 1
+        let gen = indexingGeneration
         cancelTranslations()
         let profile = activeProfile
         sessionGoal = profile?.sessionGoal ?? ""
         activeBrief = nil
+        let wantsIndexing = settings.copilotEnabled || settings.llm.enabled
+        isIndexingWorkspace = wantsIndexing && profile != nil
+        // An old detached build may still publish its snapshot after cancellation.
+        // Keep it and any tool results in chat history out of the new workspace.
         index = WorkspaceIndexer()
-        isIndexingWorkspace = settings.copilotEnabled
+        retireAppChat()
+        appChatEngine = MeetingCopilotEngine(workspaceIndexer: index, store: store)
+        appChatMessages = []
+        appChatNotice = nil
+        dismissAppChatSource()
+        previewedMeetingHit = nil
         resetSession()
-        guard settings.copilotEnabled else { return }
+        guard wantsIndexing, profile != nil else { indexing = nil; return }
         let role = settings.userRoleBrief
         indexing = Task.detached(priority: .utility) { [weak self, index, store] in
             let pins = profile?.pinnedMeetingKeys ?? []
@@ -508,7 +558,7 @@ final class CopilotCoordinator: ObservableObject {
                 index.index(profile: $0, historicalHits: warmOnly ? [] : history ?? [], userRoleBrief: role)
             }
             await MainActor.run { [weak self] in
-                guard let self, !Task.isCancelled, self.index === index else { return }
+                guard let self, !Task.isCancelled, self.indexingGeneration == gen else { return }
                 self.activeBrief = brief
                 self.isIndexingWorkspace = false
                 if brief != nil { self.configure() }
@@ -532,6 +582,7 @@ final class CopilotCoordinator: ObservableObject {
         // SpeechAnalyzer timestamps can lag wall time after silence suppression.
         // Exclude already displayed utterances by identity, not by the current clock.
         previousSessionIDs = Set(transcript.liveUtterances.map(\.id))
+        latestRawLines = []
         sourcePreview = nil
         seen.removeAll()
         clearSpeakerTasks()
@@ -554,6 +605,7 @@ final class CopilotCoordinator: ObservableObject {
     func refreshLLMConfiguration() {
         let pendingChunks = chunks.keys.sorted()
         apiKey = nil
+        cancelPendingChats()
         cancelTranslations()
         configure()
         guard started, settings.copilotEnabled else { return }
@@ -563,20 +615,21 @@ final class CopilotCoordinator: ObservableObject {
     private func configure() {
         configuration?.cancel()
         let llm = settings.llm
-        guard settings.copilotEnabled, started else {
+        guard started else {
             apiKey = nil
             return
         }
-        configuration = Task { [weak self, engine, loadLLMKey] in
+        configuration = Task { [weak self, engine, appChatEngine, loadLLMKey] in
             let key = await Task.detached(priority: .utility) {
                 llm.enabled && llm.requiresAPIKey ? loadLLMKey() : nil
             }.value
             guard let self, !Task.isCancelled else { return }
             self.apiKey = key
+            let pins = self.activeProfile?.pinnedMeetingKeys ?? []
             await engine.configure(
                 brief: self.activeBrief, userRoleBrief: self.settings.userRoleBrief,
                 peerLanguageMode: self.peerLanguageMode, settings: llm, apiKey: key,
-                pinnedMeetingKeys: self.activeProfile?.pinnedMeetingKeys ?? []
+                pinnedMeetingKeys: pins
             )
             await engine.setOnSnapshotUpdate { [weak self, weak engine] value in
                 DispatchQueue.main.async { [weak self, weak engine] in
@@ -594,6 +647,29 @@ final class CopilotCoordinator: ObservableObject {
                     self.resizeHUD()
                 }
             }
+            await engine.setOnTodosChanged { [weak self] in
+                DispatchQueue.main.async { [weak self] in
+                    self?.transcript.reload()
+                }
+            }
+            guard !Task.isCancelled, self.appChatEngine === appChatEngine else { return }
+            await appChatEngine.configure(
+                brief: self.activeBrief, userRoleBrief: self.settings.userRoleBrief,
+                peerLanguageMode: self.peerLanguageMode, settings: llm, apiKey: key,
+                pinnedMeetingKeys: pins
+            )
+            await appChatEngine.setFocusedMeeting(self.focusedMeeting)
+            await appChatEngine.setOnChatUpdate { [weak self, weak appChatEngine] messages in
+                DispatchQueue.main.async { [weak self, weak appChatEngine] in
+                    guard let self, self.started, self.appChatEngine === appChatEngine else { return }
+                    self.appChatMessages = messages
+                }
+            }
+            await appChatEngine.setOnTodosChanged { [weak self] in
+                DispatchQueue.main.async { [weak self] in
+                    self?.transcript.reload()
+                }
+            }
         }
     }
 
@@ -604,10 +680,75 @@ final class CopilotCoordinator: ObservableObject {
     }
 
     private func receiveInsight(_ value: CopilotInsightSnapshot) {
-        let wasActive = hasActiveInsight
         insight = value
         if activeTab == .chat && (!value.focus.isEmpty || !value.replies.isEmpty) { hasUnreadInsight = true }
-        if wasActive != hasActiveInsight { resizeHUD() }
+    }
+
+    func setFocusedMeeting(_ meeting: MeetingCopilotEngine.FocusedMeetingBrief?) {
+        focusedMeeting = meeting
+        Task { [appChatEngine] in
+            await appChatEngine.setFocusedMeeting(meeting)
+        }
+    }
+
+    func sendAppChatMessage(_ preset: String? = nil) {
+        let question = (preset ?? appChatInputText).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !question.isEmpty else { return }
+        guard settings.llm.enabled else {
+            appChatNotice = "请先在「备战与设置」中开启并配置 AI 模型"
+            return
+        }
+        if preset == nil { appChatInputText = "" }
+        appChatSend?.cancel()
+        appChatSend = Task { [weak self, appChatEngine, appChatClear] in
+            await appChatClear?.value
+            await self?.indexing?.value
+            await self?.meetingUpdate?.value
+            await self?.configuration?.value
+            guard let self, !Task.isCancelled, self.started, self.settings.llm.enabled,
+                  self.appChatEngine === appChatEngine else { return }
+            self.appChatNotice = nil
+            await appChatEngine.sendChatMessage(question)
+        }
+    }
+
+    func stopAppChat() {
+        appChatSend?.cancel()
+        appChatSend = nil
+        Task { [appChatEngine] in
+            await appChatEngine.stopChat()
+        }
+    }
+
+    func clearAppChat() {
+        appChatSend?.cancel()
+        appChatMessages = []
+        appChatNotice = nil
+        appChatClear = Task { [appChatEngine, appChatClear] in
+            await appChatClear?.value
+            await appChatEngine.clearChat()
+        }
+    }
+
+    func dismissAppChatSource() {
+        appChatSourcePreview = nil
+        appChatPreviewedMeetingHit = nil
+    }
+
+    @discardableResult
+    func openAppChatCitation(_ citation: String, query: String) -> Task<Void, Never> {
+        let pins = activeProfile?.pinnedMeetingKeys ?? []
+        return Task { [weak self, store, index, appChatEngine] in
+            let result = await Task.detached(priority: .userInitiated) {
+                Self.resolveCitationPayload(citation, query: query, pins: pins, index: index, store: store)
+            }.value
+            guard let self, self.started, self.appChatEngine === appChatEngine else { return }
+            self.appChatSourcePreview = result.0
+            self.appChatPreviewedMeetingHit = result.1
+            if result.0 == nil {
+                self.appChatNotice = "出处已变化，请重新查证"
+            }
+        }
     }
 
     func submitLookupQuery(_ query: String) { sendChatMessage(query) }
@@ -616,8 +757,8 @@ final class CopilotCoordinator: ObservableObject {
         let question = (preset ?? chatInputText).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !question.isEmpty else { return }
         selectTab(.chat)
-        guard settings.copilotEnabled else {
-            notice = "请先在设置中启用副驾并配置 AI 模型"
+        guard settings.llm.enabled else {
+            notice = "请先在「备战与设置」中开启并配置 AI 模型"
             return
         }
         if preset == nil { chatInputText = "" }
@@ -628,7 +769,8 @@ final class CopilotCoordinator: ObservableObject {
             await self?.meetingUpdate?.value
             await self?.configuration?.value
             await self?.turnDelivery?.value
-            guard let self, !Task.isCancelled, self.started, self.engine === engine else { return }
+            guard let self, !Task.isCancelled, self.started, self.settings.llm.enabled,
+                  self.engine === engine else { return }
             self.notice = nil
             await engine.sendChatMessage(question)
         }
@@ -677,7 +819,8 @@ final class CopilotCoordinator: ObservableObject {
         }
         let aliases = userAliases
         resolvedSpeakerByUtteranceID = resolvedSpeakerByUtteranceID.filter { ids.contains($0.key) }
-        liveTurns = lines.suffix(12).map { annotatedTurn($0, aliases: aliases) }
+        latestRawLines = lines
+        rebuildDisplayLiveTurns(aliases: aliases)
         guard settings.copilotEnabled else { return }
         if peerLanguageMode != .chinese && settings.llm.enabled {
             for line in lines where line.track != .me && line.translatedText == nil &&
@@ -728,6 +871,14 @@ final class CopilotCoordinator: ObservableObject {
         await engine.ingestTurn(turn)
     }
 
+    private func rebuildDisplayLiveTurns(aliases: [String]) {
+        let rawTurns = latestRawLines.map { annotatedTurn($0, aliases: aliases) }
+        liveTurns = Array(
+            TranscriptTurnGrouper.coalesceCopilotTurns(rawTurns, maxPauseMS: 4_500, maxChars: 200)
+                .suffix(10)
+        )
+    }
+
     private func annotatedTurn(_ line: LiveUtterance, aliases: [String]) -> CopilotTurn {
         var turn = Self.turn(line)
         if let speaker = resolvedSpeakerByUtteranceID[line.id] {
@@ -771,18 +922,19 @@ final class CopilotCoordinator: ObservableObject {
             if result.newlyEnrolledSpeaker { self.transcript.refreshSpeakersFromStore() }
             guard self.seen.contains(line.id) else { return }
             self.resolvedSpeakerByUtteranceID[line.id] = (result.name, result.origin)
+            self.transcript.updateLiveSpeaker(utteranceID: line.id, name: result.name, origin: result.origin)
             // An evicted ID would be interpreted as a new turn by the engine.
-            guard let index = self.liveTurns.firstIndex(where: { $0.id == turn.id }) else { return }
-            var updated = self.liveTurns[index]
+            guard self.latestRawLines.contains(where: { $0.id == line.id }) else { return }
+            self.rebuildDisplayLiveTurns(aliases: self.userAliases)
+            var updated = turn
             updated.speakerName = result.name
             updated.speakerOrigin = result.origin
-            self.liveTurns[index] = updated
             self.enqueueTurn(updated)
         }
     }
 
     static func turn(_ line: LiveUtterance) -> CopilotTurn {
-        CopilotTurn(id: line.id.uuidString, startMS: line.startMS,
+        CopilotTurn(id: line.id.uuidString, startMS: line.startMS, endMS: max(line.startMS, line.endMS),
                     role: line.track == .me ? .me : line.track == .peer ? .peer : .mixed,
                     text: line.text, translatedText: line.translatedText, isFinal: line.isFinal,
                     speakerName: line.speakerName, speakerOrigin: line.speakerOrigin)
@@ -867,62 +1019,76 @@ final class CopilotCoordinator: ObservableObject {
 
     func dismissSource() {
         sourcePreview = nil
+        previewedMeetingHit = nil
+    }
+
+    private nonisolated static func resolveCitationPayload(
+        _ citation: String,
+        query: String,
+        pins: [String],
+        index: WorkspaceIndexer,
+        store: Store
+    ) -> (SourcePreview?, HistoricalMeetingHit?) {
+        if let resolved = index.resolveCitation(citation) {
+            let passage = index.readFileWindow(absolutePath: resolved.url.path, aroundLine: resolved.line)
+            return (SourcePreview(title: citation, text: passage ?? "（无法读取文件片段）",
+                                  file: passage == nil ? nil : resolved.url), nil)
+        }
+        if let hit = index.search(query: query, limit: 10).first(where: { $0.citation == citation }) {
+            let chunk = hit.chunk
+            let passage = index.readFileWindow(absolutePath: chunk.absolutePath, aroundLine: chunk.startLine)
+            return (SourcePreview(title: citation, text: passage ?? chunk.snippet,
+                                  file: passage == nil ? nil : URL(fileURLWithPath: chunk.absolutePath)), nil)
+        }
+        let history = try? store.rankRelevantHistory(query: query, pinnedMeetingKeys: pins)
+        if let meeting = history?.first(where: { $0.citation == citation }) {
+            return (SourcePreview(title: citation, text: meeting.snippet, file: nil), meeting)
+        }
+        // Match meeting citations generated by `search_meetings` / `read_meeting` ("YYYY-MM-DD HH:MM:SS Title").
+        let parts = citation.split(separator: " ", maxSplits: 2)
+        if parts.count >= 2, parts[0].count == 10 {
+            let day = String(parts[0])
+            let clock = String(parts[1])
+            if let summaries = try? store.conversationSummaries(onDay: day),
+               let match = summaries.first(where: { DayTime.clockString(forMS: $0.conversationStartMS) == clock })
+                ?? (parts.count == 3 ? summaries.first(where: { $0.title == String(parts[2]) }) : summaries.first) {
+                let hit = HistoricalMeetingHit(
+                    id: "\(day)|\(match.conversationStartMS)", day: day,
+                    conversationStartMS: match.conversationStartMS, timeMS: match.conversationStartMS,
+                    title: match.title, snippet: match.summary, score: 1, citation: citation
+                )
+                return (SourcePreview(title: citation, text: match.summary, file: nil), hit)
+            }
+            if let segments = try? store.segments(onDay: day),
+               let conv = ConversationGrouper.group(segments).first(where: { DayTime.clockString(forMS: $0.startMS) == clock })
+                ?? ConversationGrouper.group(segments).first {
+                let snippet = conv.segments.prefix(12).map(\.displayText).joined(separator: "\n")
+                let hit = HistoricalMeetingHit(
+                    id: "\(day)|\(conv.startMS)", day: day,
+                    conversationStartMS: conv.startMS, timeMS: conv.startMS,
+                    title: "对话记录", snippet: snippet, score: 1, citation: citation
+                )
+                return (SourcePreview(title: citation, text: snippet, file: nil), hit)
+            }
+        }
+        return (nil, nil)
     }
 
     // Resolve only exact indexed workspace files or verified meeting records. Model text must never become an arbitrary path or URL.
     @discardableResult
-    func openCitation(_ citation: String, query: String) -> Task<Void, Never> {
+    func openCitation(_ citation: String, query: String, jumpImmediately: Bool = true) -> Task<Void, Never> {
         let pins = activeProfile?.pinnedMeetingKeys ?? []
         return Task { [weak self, store, index, engine] in
-            let result = await Task.detached(priority: .userInitiated) { () -> (SourcePreview?, HistoricalMeetingHit?) in
-                if let resolved = index.resolveCitation(citation) {
-                    let passage = index.readFileWindow(absolutePath: resolved.url.path, aroundLine: resolved.line)
-                    return (SourcePreview(title: citation, text: passage ?? "（无法读取文件片段）",
-                                          file: passage == nil ? nil : resolved.url), nil)
-                }
-                if let hit = index.search(query: query, limit: 10).first(where: { $0.citation == citation }) {
-                    let chunk = hit.chunk
-                    let passage = index.readFileWindow(absolutePath: chunk.absolutePath, aroundLine: chunk.startLine)
-                    return (SourcePreview(title: citation, text: passage ?? chunk.snippet,
-                                          file: passage == nil ? nil : URL(fileURLWithPath: chunk.absolutePath)), nil)
-                }
-                let history = try? store.rankRelevantHistory(query: query, pinnedMeetingKeys: pins)
-                if let meeting = history?.first(where: { $0.citation == citation }) {
-                    return (SourcePreview(title: citation, text: meeting.snippet, file: nil), meeting)
-                }
-                // Match meeting citations generated by `search_meetings` / `read_meeting` ("YYYY-MM-DD HH:MM:SS Title").
-                let parts = citation.split(separator: " ", maxSplits: 2)
-                if parts.count >= 2, parts[0].count == 10 {
-                    let day = String(parts[0])
-                    let clock = String(parts[1])
-                    if let summaries = try? store.conversationSummaries(onDay: day),
-                       let match = summaries.first(where: { DayTime.clockString(forMS: $0.conversationStartMS) == clock })
-                        ?? (parts.count == 3 ? summaries.first(where: { $0.title == String(parts[2]) }) : summaries.first) {
-                        let hit = HistoricalMeetingHit(
-                            id: "\(day)|\(match.conversationStartMS)", day: day,
-                            conversationStartMS: match.conversationStartMS, timeMS: match.conversationStartMS,
-                            title: match.title, snippet: match.summary, score: 1, citation: citation
-                        )
-                        return (SourcePreview(title: citation, text: match.summary, file: nil), hit)
-                    }
-                    if let segments = try? store.segments(onDay: day),
-                       let conv = ConversationGrouper.group(segments).first(where: { DayTime.clockString(forMS: $0.startMS) == clock })
-                        ?? ConversationGrouper.group(segments).first {
-                        let snippet = conv.segments.prefix(12).map(\.displayText).joined(separator: "\n")
-                        let hit = HistoricalMeetingHit(
-                            id: "\(day)|\(conv.startMS)", day: day,
-                            conversationStartMS: conv.startMS, timeMS: conv.startMS,
-                            title: "对话记录", snippet: snippet, score: 1, citation: citation
-                        )
-                        return (SourcePreview(title: citation, text: snippet, file: nil), hit)
-                    }
-                }
-                return (nil, nil)
+            let result = await Task.detached(priority: .userInitiated) {
+                Self.resolveCitationPayload(citation, query: query, pins: pins, index: index, store: store)
             }.value
             guard let self, self.started, self.engine === engine else { return }
             self.sourcePreview = result.0
+            self.previewedMeetingHit = result.1
             if let meeting = result.1 {
-                self.transcript.jumpToConversation(day: meeting.day, conversationStartMS: meeting.conversationStartMS)
+                if jumpImmediately {
+                    self.transcript.jumpToConversation(day: meeting.day, conversationStartMS: meeting.conversationStartMS)
+                }
             } else if result.0 == nil {
                 self.notice = "出处已变化，请重新查证"
             }
@@ -942,6 +1108,38 @@ private struct TestTranslationTransport: LLMStreamingTransport {
 }
 
 extension CopilotCoordinator {
+    func testQueuedChatsStopWhenModelDisabled() async {
+        started = true
+        settings.llm = LLMSettings(enabled: true, preset: .ollama, copilotModel: "mock")
+        let hud = MeetingCopilotEngine(workspaceIndexer: index, store: store, streamingTransport: TestTranslationTransport())
+        let app = MeetingCopilotEngine(workspaceIndexer: index, store: store, streamingTransport: TestTranslationTransport())
+        engine = hud
+        appChatEngine = app
+        configure()
+        await configuration?.value
+        let gate = AsyncStream<Void>.makeStream()
+        indexing = Task { for await _ in gate.stream {} }
+        sendChatMessage("HUD")
+        sendAppChatMessage("App")
+        let pendingHUD = chatSend
+        let pendingApp = appChatSend
+        precondition(pendingHUD != nil && pendingApp != nil)
+        await Task.yield()
+        var disabled = settings
+        disabled.llm.enabled = false
+        disabled.copilotEnabled = false
+        applySettings(disabled)
+        gate.continuation.finish()
+        await pendingHUD?.value
+        await pendingApp?.value
+        await configuration?.value
+        let hudMessages = await hud.currentChatMessages()
+        let appMessages = await app.currentChatMessages()
+        precondition(pendingHUD?.isCancelled == true && pendingApp?.isCancelled == true)
+        precondition(hudMessages.isEmpty && appMessages.isEmpty)
+        shutdown()
+    }
+
     func testOfflinePipeline(root: URL, draft: LiveUtterance, chunkID: Int64) async throws {
         started = true
         demanding = true
@@ -1019,25 +1217,35 @@ extension CopilotCoordinator {
             let frame = hudFrame(from: NSRect(x: 700, y: 700, width: 300, height: 100), in: screen)
             precondition(frame.size == NSSize(width: width, height: height) && frame.maxX == 1000 && frame.maxY == 800)
         }
-        check(284)
+        check(556)
+        receiveInsight(.init(isStreaming: true, activeSearchStatus: "正在查询本地资料…"))
+        check(556)
+        receiveInsight(.init(focus: "交付时间", replies: [.init(stance: "确认", primaryText: "周五。")]))
+        check(556)
+        receiveInsight(.init())
+        check(556)
+        let small = NSRect(x: -800, y: 0, width: 800, height: 500)
+        let limited = hudFrame(from: small, in: small)
+        precondition(limited.height == 468 && limited.maxY == small.maxY && limited.maxX == small.maxX)
         setTranscriptExpanded(true)
-        check(356)
+        check(556)
         mentionBannerText = "test"
-        check(368)
+        check(556)
         dismissMentionBanner()
         setTranscriptExpanded(false)
         setEditingWorkspace(true)
-        check(568)
+        check(556)
         setEditingWorkspace(false)
         toggleCollapse()
         check(40, width: 256)
         toggleCollapse()
+        check(556)
         engine = MeetingCopilotEngine(workspaceIndexer: index, store: store, streamingTransport: TestTranslationTransport())
         loadLLMKey = { nil }
         configure()
         chatInputText = "  解释一下  "
         sendChatMessage()
-        check(568)
+        check(556)
         precondition(activeTab == .chat && chatInputText.isEmpty)
         await chatSend?.value
         await drainChatCallbacks()
@@ -1058,7 +1266,7 @@ extension CopilotCoordinator {
         precondition(!hasUnreadInsight)
         check(556)
         receiveInsight(.init())
-        check(284)
+        check(556)
     }
 
     private func testMeetingParticipants() async {

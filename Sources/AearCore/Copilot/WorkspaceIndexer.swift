@@ -8,42 +8,19 @@ import AppKit
 #endif
 
 public final class WorkspaceIndexer: @unchecked Sendable {
-    private struct File: Equatable {
+    private struct File {
         let root: String
         let relative: String
-        let modifiedNS: Int64
-        let size: Int64
         var path: String { root + relative }
-    }
-
-    private struct Document {
-        var chunk: WorkspaceChunk
-        let frequencies: [String: Int]
-        let headingTerms: Set<String>
-        let length: Int
-
-        init(_ chunk: WorkspaceChunk) {
-            self.chunk = chunk
-            let tokens = FastSearchTokenizer.tokenizeForIndex(chunk.snippet)
-            self.chunk.symbols = tokens.exactSymbols.union(
-                FastSearchTokenizer.tokenizeForIndex(chunk.headingOrSymbol).exactSymbols
-            )
-            let metadata = FastSearchTokenizer.tokenizeForIndex(chunk.relativePath + " " + chunk.headingOrSymbol)
-            headingTerms = Set(metadata.termFrequencies.keys)
-            frequencies = tokens.termFrequencies.merging(metadata.termFrequencies, uniquingKeysWith: max)
-            length = tokens.length + metadata.length
+        func displayPath(multiRoot: Bool) -> String {
+            multiRoot ? (root as NSString).lastPathComponent + "/" + relative : relative
         }
     }
 
     private struct Snapshot {
         var roots: [String] = []
-        var files: [File] = []
-        var cache: [String: [Document]] = [:]
-        var documents: [Document] = []
-        var postings: [String: [Int]] = [:]
-        var average = 0.0
-        var glossary: [String] = []
         var brief: WorkspaceBrief?
+        var glossary: [String] = []
     }
 
     // Serialize rebuilds separately so readers can keep using the last complete snapshot.
@@ -61,6 +38,17 @@ public final class WorkspaceIndexer: @unchecked Sendable {
         lock.withLock { snapshot.brief }
     }
 
+    /// Bind all reads for an engine configuration to the same completed build.
+    /// The collections share storage until changed. An unfinished profile has no files.
+    func snapshot(matching brief: WorkspaceBrief?) -> WorkspaceIndexer {
+        let reader = WorkspaceIndexer()
+        guard let brief else { return reader }
+        lock.withLock {
+            if snapshot.brief == brief { reader.snapshot = snapshot }
+        }
+        return reader
+    }
+
     public func index(
         profile: CopilotWorkspaceProfile, historicalHits: [HistoricalMeetingHit] = [],
         userRoleBrief: String = "", maxBriefChars: Int = 2800
@@ -68,79 +56,52 @@ public final class WorkspaceIndexer: @unchecked Sendable {
         buildLock.lock()
         defer { buildLock.unlock() }
         let start = DispatchTime.now().uptimeNanoseconds
-        let old = lock.withLock { snapshot }
         let roots = profile.folderPaths.compactMap { path -> String? in
-            guard let path = Self.canonical(path), !Self.blockedPath(path) else { return nil }
+            guard !Self.blockedPath(path), let path = Self.canonical(path), !Self.blockedPath(path) else { return nil }
             return path == "/" ? path : path + "/"
         }
-        let files = Self.discover(roots)
-        var next = Snapshot()
-        if files == old.files, old.cache.count == files.count {
-            next = old
-        } else {
-            next.files = files
-            var length = 0
-            var seen = Set<String>()
-            let previous = Dictionary(uniqueKeysWithValues: old.files.map { ($0.path, $0) })
-            for file in files {
-                let docs: [Document]
-                if previous[file.path] == file, let cached = old.cache[file.path] {
-                    docs = cached
-                } else {
-                    guard let lines = Self.lines(file.path) else { continue }
-                    docs = Self.chunks(file, lines: lines).map(Document.init)
+        var next = Snapshot(roots: roots)
+        var count = 0
+        var modules = Set<String>()
+        var overview = [String]()
+        for root in roots {
+            Self.walk(root, under: root) { file in
+                count += 1
+                let path = file.relative as NSString
+                let directory = path.deletingLastPathComponent
+                if modules.count < 24 {
+                    modules.insert(directory.isEmpty ? path.lastPathComponent :
+                        directory.split(separator: "/").prefix(2).joined(separator: "/") + "/")
                 }
-                guard !docs.isEmpty else { continue }
-                next.cache[file.path] = docs
-                for doc in docs {
-                    let index = next.documents.count
-                    next.documents.append(doc)
-                    length += doc.length
-                    for term in doc.frequencies.keys { next.postings[term, default: []].append(index) }
-                    let label = doc.chunk.headingOrSymbol.isEmpty
-                        ? (doc.chunk.relativePath as NSString).lastPathComponent : doc.chunk.headingOrSymbol
-                    if next.glossary.count < 80, !label.isEmpty, seen.insert(label).inserted {
-                        next.glossary.append(label)
-                    }
+                let label = String((path.lastPathComponent as NSString).deletingPathExtension.prefix(48))
+                if next.glossary.count < 32, !next.glossary.contains(label) {
+                    next.glossary.append(label)
                 }
+                if overview.count < 2, ["readme", "readme.md"].contains(file.relative.lowercased()),
+                   let lines = Self.lines(file.path), let paragraph = Self.overview(lines) {
+                    overview.append("\(file.relative)：\(paragraph)")
+                }
+                return true
             }
-            next.average = Double(length) / Double(max(1, next.documents.count))
         }
-        next.roots = roots
         // The engine supplies the role separately. Keep searchable content out of its frozen prefix.
         let pins = CopilotMeetingPins(profile.pinnedMeetingKeys)
         var context = ["目标：\(profile.sessionGoal.prefix(500))"]
         for hit in historicalHits.lazy.filter({ pins.contains(day: $0.day, start: $0.conversationStartMS) }).prefix(4) {
             context.append("置顶会议：\(hit.day) \(hit.title.prefix(60)) \(hit.snippet.prefix(180))")
         }
-        var modules = Set<String>()
-        var outline = [String]()
-        var overview = [String]()
-        for file in next.files {
-            guard let documents = next.cache[file.path] else { continue }
-            let path = file.relative as NSString
-            let directory = path.deletingLastPathComponent
-            modules.insert(directory.isEmpty ? path.lastPathComponent :
-                directory.split(separator: "/").prefix(2).joined(separator: "/") + "/")
-            if overview.count < 2, ["readme", "readme.md", "agents.md"].contains(file.relative.lowercased()),
-               let paragraph = Self.overview(documents) {
-                overview.append("\(file.relative)：\(paragraph)")
-            }
-            guard outline.count < 16, ["md", "mdx", "markdown"].contains(path.pathExtension.lowercased()) else { continue }
-            for doc in documents where !doc.chunk.headingOrSymbol.isEmpty {
-                let heading = "\(file.relative) · \(doc.chunk.headingOrSymbol)"
-                if outline.last != heading { outline.append(heading) }
-                if outline.count == 16 { break }
-            }
-        }
         context += overview
         if !modules.isEmpty { context.append("目录与模块：" + modules.sorted().prefix(24).joined(separator: "、")) }
-        context += outline
+        if !next.glossary.isEmpty { context.append("文件名：" + next.glossary.joined(separator: "、")) }
+        var prompt = ""
+        for character in context.joined(separator: "\n").prefix(max(0, maxBriefChars)) {
+            guard prompt.utf8.count + character.utf8.count < 2048 else { break }
+            prompt.append(character)
+        }
         let brief = WorkspaceBrief(
             profileID: profile.id, profileName: profile.name,
-            promptContext: String(context.joined(separator: "\n").prefix(max(0, min(2800, maxBriefChars)))),
-            glossaryTerms: next.glossary, indexedFileCount: next.cache.count,
-            indexedChunkCount: next.documents.count,
+            promptContext: prompt, glossaryTerms: next.glossary,
+            indexedFileCount: count, indexedChunkCount: 0,
             buildElapsedMS: Int64((DispatchTime.now().uptimeNanoseconds - start) / 1_000_000)
         )
         next.brief = brief
@@ -148,51 +109,114 @@ public final class WorkspaceIndexer: @unchecked Sendable {
         return brief
     }
 
-    private static func overview(_ documents: [Document]) -> String? {
-        for doc in documents.prefix(2) {
-            for line in doc.chunk.snippet.split(whereSeparator: \.isNewline) {
-                let text = line.trimmingCharacters(in: .whitespaces)
-                if text.isEmpty || text.hasPrefix("#") { continue }
-                if text.hasPrefix("```") || text.hasPrefix("~~~") || line.hasPrefix("    ") { return nil }
-                return String(text.prefix(180))
-            }
+    private static func overview(_ lines: [String]) -> String? {
+        for line in lines.prefix(32) {
+            let text = line.trimmingCharacters(in: .whitespaces)
+            if text.isEmpty || text.hasPrefix("#") { continue }
+            if text.hasPrefix("```") || text.hasPrefix("~~~") || line.hasPrefix("    ") { return nil }
+            return String(text.prefix(180))
         }
         return nil
     }
 
     public func search(query: String, limit: Int = 5) -> [WorkspaceSearchHit] {
-        guard limit > 0 else { return [] }
-        let state = lock.withLock { snapshot }
+        search(query: query, limit: limit, deadline: .now() + .seconds(2))
+    }
+
+    func search(query: String, limit: Int, deadline: DispatchTime) -> [WorkspaceSearchHit] {
         let tokens = FastSearchTokenizer.tokenizeQuery(query)
-        var scores = [Int: Double]()
-        for term in tokens.terms {
-            guard let posting = state.postings[term] else { continue }
-            for index in posting {
-                let doc = state.documents[index]
-                var score = FastSearchTokenizer.bm25(
-                    frequency: doc.frequencies[term] ?? 0, length: doc.length, average: state.average,
-                    documents: state.documents.count, matches: posting.count
-                )
-                if term.hasPrefix("u:") { score *= 0.08 }
-                if tokens.exactSymbols.contains(term), doc.chunk.symbols.contains(term) { score *= 3 }
-                if doc.headingTerms.contains(term) { score *= 2 }
-                scores[index, default: 0] += score
+        guard limit > 0, !tokens.terms.isEmpty else { return [] }
+        let roots = lock.withLock { snapshot.roots }
+        let terms = tokens.terms.filter { !$0.hasPrefix("u:") || tokens.bigrams.isEmpty }
+            .map { $0.hasPrefix("u:") ? String($0.dropFirst(2)) : $0 }
+        let needles = terms.map { Array($0.utf8) }
+        let capacity = min(limit, 200)
+        var hits = [WorkspaceSearchHit]()
+        var deferredDocs = [File]()
+
+        func scoreFile(_ file: File, text: String, pathTerms: [String], activeIndices: [Int]) {
+            let lines = Self.splitLines(text)
+            for (position, candidate) in Self.chunks(file, lines: lines).enumerated() {
+                var chunk = candidate
+                if Task.isCancelled || DispatchTime.now() >= deadline { return }
+                var matches = [String]()
+                var score = 0.0
+                for idx in activeIndices {
+                    let term = terms[idx]
+                    let needle = needles[idx]
+                    let inPath = pathTerms.contains(term)
+                    let inHeading = !chunk.headingOrSymbol.isEmpty && Self.utf8Contains(chunk.headingOrSymbol, needle: needle)
+                    let inBody = Self.utf8Contains(chunk.snippet, needle: needle)
+                    guard inBody || inHeading || (position == 0 && inPath) else { continue }
+                    matches.append(term)
+                    let weight = tokens.exactSymbols.contains(term) ? 4.0 : 1.0
+                    score += weight * (inHeading || inPath ? 2 : 1)
+                }
+                guard !matches.isEmpty else { continue }
+                if hits.count == capacity, let last = hits.last, score <= last.score { continue }
+                chunk.snippet = String(chunk.snippet.prefix(8192))
+                chunk.symbols = FastSearchTokenizer.tokenizeQuery(chunk.snippet).exactSymbols
+                let citation = "\(file.displayPath(multiRoot: roots.count > 1)):\(chunk.startLine)-\(chunk.endLine)"
+                let hit = WorkspaceSearchHit(chunk: chunk, score: score, matchedTerms: matches, citation: citation)
+                hits.insert(hit, at: hits.firstIndex { $0.score < score } ?? hits.count)
+                if hits.count > capacity { hits.removeLast() }
             }
         }
-        return scores.sorted {
-            $0.value == $1.value ? $0.key < $1.key : $0.value > $1.value
-        }.prefix(limit).map { index, score in
-            let doc = state.documents[index]
-            let chunk = doc.chunk
-            return WorkspaceSearchHit(
-                chunk: chunk, score: score, matchedTerms: tokens.terms.filter { doc.frequencies[$0] != nil },
-                citation: "\(chunk.relativePath):\(chunk.startLine)-\(chunk.endLine)"
-            )
+
+        func upperBound(_ indices: [Int]) -> Double {
+            var total = 0.0
+            for idx in indices {
+                total += (tokens.exactSymbols.contains(terms[idx]) ? 4.0 : 1.0) * 2.0
+            }
+            return total
         }
+
+        for root in roots {
+            Self.walk(root, under: root, deadline: deadline) { file in
+                let ext = (file.relative as NSString).pathExtension.lowercased()
+                if ext == "pdf" || ext == "rtf" || ext == "docx" {
+                    deferredDocs.append(file)
+                    return true
+                }
+                let path = file.relative.lowercased()
+                let pathTerms = terms.filter { path.contains($0) }
+                guard let data = Self.rawBytes(file.path), !data.contains(0) else { return true }
+                var active = [Int]()
+                for i in terms.indices {
+                    if pathTerms.contains(terms[i]) || Self.bytesContain(data, needle: needles[i], ignoreCase: true) {
+                        active.append(i)
+                    }
+                }
+                guard !active.isEmpty else { return true }
+                if hits.count == capacity, let last = hits.last, upperBound(active) <= last.score { return true }
+                guard let text = Self.decode(data, ext: ext) else { return true }
+                scoreFile(file, text: text, pathTerms: pathTerms, activeIndices: active)
+                return true
+            }
+        }
+
+        for file in deferredDocs {
+            if Task.isCancelled || DispatchTime.now() >= deadline { break }
+            autoreleasepool {
+                let path = file.relative.lowercased()
+                let pathTerms = terms.filter { path.contains($0) }
+                guard let text = Self.text(file.path) else { return }
+                var active = [Int]()
+                for i in terms.indices {
+                    if pathTerms.contains(terms[i]) || Self.utf8Contains(text, needle: needles[i]) {
+                        active.append(i)
+                    }
+                }
+                guard !active.isEmpty else { return }
+                if hits.count == capacity, let last = hits.last, upperBound(active) <= last.score { return }
+                scoreFile(file, text: text, pathTerms: pathTerms, activeIndices: active)
+            }
+        }
+        return hits
     }
 
     public func readFileWindow(absolutePath: String, aroundLine: Int, radius: Int = 25) -> String? {
-        guard radius >= 0, aroundLine > 0, let path = Self.canonical(absolutePath) else { return nil }
+        guard radius >= 0, aroundLine > 0, !Self.blockedPath(absolutePath), let path = Self.canonical(absolutePath) else { return nil }
         let roots = lock.withLock { snapshot.roots }
         guard roots.contains(where: { path.hasPrefix($0) }), !Self.blockedPath(path),
               Self.allowed(URL(fileURLWithPath: path).lastPathComponent),
@@ -219,50 +243,59 @@ public final class WorkspaceIndexer: @unchecked Sendable {
 
     // Foundation may shorten /private/tmp back to /tmp, which O_NOFOLLOW_ANY rejects.
     private static func canonical(_ path: String) -> String? {
-        guard path.hasPrefix("/"), !path.utf8.contains(0),
+        guard path.hasPrefix("/"), !path.split(separator: "/").contains(".."), !path.utf8.contains(0),
               let resolved = realpath(URL(fileURLWithPath: path).standardizedFileURL.path, nil) else { return nil }
         defer { free(resolved) }
         return String(validatingUTF8: resolved)
     }
 
     private static func blockedPath(_ path: String) -> Bool {
-        path.split(separator: "/").contains { excluded.contains($0.lowercased()) }
+        path.split(separator: "/").contains { excluded.contains($0.lowercased()) || isSensitiveFileName(String($0)) }
     }
 
     private static func allowed(_ name: String) -> Bool {
         let lower = name.lowercased()
-        guard !sensitive.contains(lower), !lower.hasPrefix(".env.") else { return false }
+        if lower == "readme" { return true }
+        guard !isSensitiveFileName(lower) else { return false }
         let ext = (lower as NSString).pathExtension
         return docs.contains(ext) || configs.contains(ext) || code.contains(ext)
     }
 
-    private static func discover(_ roots: [String]) -> [File] {
-        var files = [String: File]()
-        for root in roots {
-            guard let walker = FileManager.default.enumerator(atPath: root) else { continue }
-            while let relative = walker.nextObject() as? String {
-                let name = (relative as NSString).lastPathComponent
-                if excluded.contains(name.lowercased()) {
-                    walker.skipDescendants()
-                    continue
-                }
-                guard allowed(name) else { continue }
-                let path = root + relative
-                var info = stat()
-                guard lstat(path, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
-                      info.st_size > 0, info.st_size <= byteLimit else { continue }
-                let time = info.st_mtimespec
-                files[path] = File(root: root, relative: relative,
-                                   modifiedNS: Int64(time.tv_sec) * 1_000_000_000 + Int64(time.tv_nsec),
-                                   size: info.st_size)
+    @discardableResult
+    private static func walk(
+        _ directory: String, under root: String, deadline: DispatchTime = .distantFuture,
+        visit: (File) -> Bool
+    ) -> Bool {
+        guard let walker = FileManager.default.enumerator(atPath: directory) else { return true }
+        let prefix = directory.hasSuffix("/") ? directory : directory + "/"
+        while let relative = walker.nextObject() as? String {
+            if Task.isCancelled || DispatchTime.now() >= deadline { return false }
+            let name = (relative as NSString).lastPathComponent
+            if excluded.contains(name.lowercased()) || isSensitiveFileName(name) {
+                walker.skipDescendants()
+                continue
+            }
+            guard allowed(name) else { continue }
+            let path = prefix + relative
+            var info = stat()
+            guard lstat(path, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
+                  info.st_size > 0, info.st_size <= byteLimit else { continue }
+            if !autoreleasepool(invoking: { visit(File(root: root, relative: String(path.dropFirst(root.count)))) }) {
+                return false
             }
         }
-        return Array(files.values.sorted {
-            $0.modifiedNS == $1.modifiedNS ? $0.path < $1.path : $0.modifiedNS > $1.modifiedNS
-        }.prefix(4000))
+        return true
+    }
+
+    private static func splitLines(_ text: String) -> [String] {
+        text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).map(String.init)
     }
 
     private static func lines(_ path: String) -> [String]? {
+        text(path).map(splitLines)
+    }
+
+    private static func rawBytes(_ path: String) -> Data? {
         let descriptor = open(path, O_RDONLY | O_NOFOLLOW_ANY | O_NONBLOCK | O_CLOEXEC)
         guard descriptor >= 0 else { return nil }
         let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
@@ -270,27 +303,84 @@ public final class WorkspaceIndexer: @unchecked Sendable {
         var info = stat()
         guard fstat(descriptor, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_size <= byteLimit,
               let data = try? handle.read(upToCount: byteLimit + 1), data.count <= byteLimit else { return nil }
-        let ext = (path as NSString).pathExtension.lowercased()
-        let text: String?
+        return data
+    }
+
+    private static func bytesContain(base: UnsafePointer<UInt8>, count: Int, needle: [UInt8], ignoreCase: Bool) -> Bool {
+        let nLen = needle.count
+        guard nLen > 0, count >= nLen else { return false }
+        return needle.withUnsafeBufferPointer { nBuf in
+            guard let nBase = nBuf.baseAddress else { return false }
+            let limit = count - nLen
+            let first = nBase[0]
+            if !ignoreCase {
+                var i = 0
+                while i <= limit {
+                    guard let hit = memchr(base + i, Int32(first), limit - i + 1) else { return false }
+                    let pos = UnsafePointer(hit.assumingMemoryBound(to: UInt8.self)) - base
+                    if nLen == 1 || memcmp(base + pos + 1, nBase + 1, nLen - 1) == 0 {
+                        return true
+                    }
+                    i = pos + 1
+                }
+                return false
+            }
+            let alt = (first >= 97 && first <= 122) ? first &- 32 : first
+            for i in 0...limit {
+                let b = base[i]
+                if b != first && b != alt { continue }
+                var j = 1
+                while j < nLen {
+                    var c = base[i + j]
+                    if c >= 65 && c <= 90 { c &+= 32 }
+                    if c != nBase[j] { break }
+                    j += 1
+                }
+                if j == nLen { return true }
+            }
+            return false
+        }
+    }
+
+    private static func bytesContain(_ data: Data, needle: [UInt8], ignoreCase: Bool) -> Bool {
+        data.withUnsafeBytes { raw in
+            guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return false }
+            return bytesContain(base: base, count: raw.count, needle: needle, ignoreCase: ignoreCase)
+        }
+    }
+
+    private static func utf8Contains(_ string: String, needle: [UInt8]) -> Bool {
+        var copy = string
+        return copy.withUTF8 { buf in
+            guard let base = buf.baseAddress else { return false }
+            return bytesContain(base: base, count: buf.count, needle: needle, ignoreCase: true)
+        }
+    }
+
+    private static func decode(_ data: Data, ext: String) -> String? {
         switch ext {
         #if canImport(PDFKit)
-        case "pdf": text = PDFDocument(data: data)?.string
+        case "pdf": return PDFDocument(data: data)?.string
         #endif
         #if canImport(AppKit)
         case "rtf", "docx":
             let type: NSAttributedString.DocumentType = ext == "rtf" ? .rtf : .officeOpenXML
-            text = try? NSAttributedString(data: data, options: [.documentType: type], documentAttributes: nil).string
+            return try? NSAttributedString(data: data, options: [.documentType: type], documentAttributes: nil).string
         #endif
         case "html", "htm":
             // Avoid loading remote resources through the AppKit HTML importer.
-            text = String(data: data, encoding: .utf8)?.replacingOccurrences(
+            return String(data: data, encoding: .utf8)?.replacingOccurrences(
                 of: "<[^>]*>", with: " ", options: .regularExpression
             )
         default:
             guard !data.contains(0) else { return nil }
-            text = String(data: data, encoding: .utf8)
+            return String(data: data, encoding: .utf8)
         }
-        return text?.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).map(String.init)
+    }
+
+    private static func text(_ path: String) -> String? {
+        guard let data = rawBytes(path) else { return nil }
+        return decode(data, ext: (path as NSString).pathExtension.lowercased())
     }
 
     private static let declaration = try! NSRegularExpression(
@@ -410,8 +500,7 @@ public extension WorkspaceIndexer {
         }
     }
 
-    /// Resolves a workspace citation (`relativePath:startLine-endLine` or `relativePath:line` or `relativePath`)
-    /// strictly against files present in the current indexed snapshot so untrusted/non-indexed paths return nil.
+    /// Resolve citations against the current workspace, including newly created files.
     func resolveCitation(_ citation: String) -> (url: URL, line: Int)? {
         let trimmed = citation.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
@@ -425,19 +514,10 @@ public extension WorkspaceIndexer {
         } else {
             line = 1
         }
-        let state = lock.withLock { snapshot }
-        guard !state.files.isEmpty else { return nil }
-        if let exact = state.files.first(where: { $0.relative == rawPath || $0.path == rawPath }) {
-            return (URL(fileURLWithPath: exact.path), line)
-        }
-        // Support multi-root citations prefixed with root directory name (e.g. "MyRepo/Sources/Foo.swift").
-        for file in state.files {
-            let rootName = URL(fileURLWithPath: file.root == "/" ? "/" : String(file.root.dropLast())).lastPathComponent
-            if "\(rootName)/\(file.relative)" == rawPath {
-                return (URL(fileURLWithPath: file.path), line)
-            }
-        }
-        return nil
+        let roots = lock.withLock { snapshot.roots }
+        guard case .success(let target) = resolveTarget(rawPath, roots: roots, requireDirectory: false),
+              !target.isDirectory, Self.allowed((target.absolutePath as NSString).lastPathComponent) else { return nil }
+        return (URL(fileURLWithPath: target.absolutePath), line)
     }
 
     /// Loads `AGENTS.md` / `CLAUDE.md` from workspace roots for pi's `<project_context>` section.
@@ -452,7 +532,7 @@ public extension WorkspaceIndexer {
                 let rawPath = root + name
                 guard let resolved = Self.canonical(rawPath),
                       resolved.hasPrefix(root),
-                      !Self.blockedRelativePath(String(resolved.dropFirst(root.count))),
+                      !Self.blockedPath(String(resolved.dropFirst(root.count))),
                       seenCanonical.insert(resolved).inserted,
                       let lines = Self.lines(resolved) else { continue }
                 let joined = lines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -537,11 +617,10 @@ public extension WorkspaceIndexer {
             guard let walker = FileManager.default.enumerator(atPath: target.dir) else { continue }
             while let relFromDir = walker.nextObject() as? String {
                 let name = (relFromDir as NSString).lastPathComponent
-                if Self.excluded.contains(name.lowercased()) {
+                if Self.excluded.contains(name.lowercased()) || Self.isSensitiveFileName(name) {
                     walker.skipDescendants()
                     continue
                 }
-                if Self.isSensitiveFileName(name) { continue }
                 let absPath = dirPrefix + relFromDir
                 var info = stat()
                 guard lstat(absPath, &info) == 0 else { continue }
@@ -614,45 +693,14 @@ public extension WorkspaceIndexer {
         let clampedLimit = max(1, min(limit, 200))
         let clampedContext = max(0, min(context, 5))
 
-        // Determine candidate files
-        struct CandidateFile {
-            let absolutePath: String
-            let displayPath: String
-        }
-        var candidates: [CandidateFile] = []
         let trimmedPath = path?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-
+        let targets: [ResolvedWorkspaceTarget]
         if trimmedPath.isEmpty || trimmedPath == "." {
-            let state = lock.withLock { snapshot }
-            for file in state.files {
-                let prefix = roots.count > 1
-                    ? URL(fileURLWithPath: file.root == "/" ? "/" : String(file.root.dropLast())).lastPathComponent + "/"
-                    : ""
-                candidates.append(CandidateFile(absolutePath: file.path, displayPath: prefix + file.relative))
-            }
-            // Fallback if snapshot has roots but zero indexed files (e.g. non-standard extensions)
-            if candidates.isEmpty {
-                for root in roots {
-                    candidates.append(contentsOf: Self.collectReadableFiles(in: root == "/" ? "/" : String(root.dropLast()), root: root, multiRoot: roots.count > 1).map {
-                        CandidateFile(absolutePath: $0.absolutePath, displayPath: $0.displayPath)
-                    })
-                }
-            }
+            targets = roots.map { .init(root: $0, absolutePath: $0, relativePath: "", isDirectory: true) }
         } else {
             switch resolveTarget(trimmedPath, roots: roots, requireDirectory: false) {
-            case .failure(let error):
-                return .failure(error)
-            case .success(let target):
-                let rootPrefix = roots.count > 1
-                    ? URL(fileURLWithPath: target.root == "/" ? "/" : String(target.root.dropLast())).lastPathComponent + "/"
-                    : ""
-                if target.isDirectory {
-                    candidates = Self.collectReadableFiles(in: target.absolutePath, root: target.root, multiRoot: roots.count > 1).map {
-                        CandidateFile(absolutePath: $0.absolutePath, displayPath: $0.displayPath)
-                    }
-                } else {
-                    candidates = [CandidateFile(absolutePath: target.absolutePath, displayPath: rootPrefix + target.relativePath)]
-                }
+            case .failure(let error): return .failure(error)
+            case .success(let target): targets = [target]
             }
         }
 
@@ -663,58 +711,106 @@ public extension WorkspaceIndexer {
         var truncated = false
         var bytesUsed = 0
 
-        for candidate in candidates {
+        let deadline = DispatchTime.now() + .seconds(2)
+        let literalNeedle = literal ? Array((ignoreCase ? pattern.lowercased() : pattern).utf8) : nil
+        let wholeFileRegex = try? NSRegularExpression(pattern: regexPattern, options: options.union(.anchorsMatchLines))
+        var deferredDocs = [File]()
+        func scan(_ file: File, allowHeavyDocs: Bool) -> Bool {
+            let displayPath = file.displayPath(multiRoot: roots.count > 1)
             if let globRegex {
-                let check = globBasenameOnly ? (candidate.displayPath as NSString).lastPathComponent : candidate.displayPath
+                let check = globBasenameOnly ? (displayPath as NSString).lastPathComponent : displayPath
                 let range = NSRange(check.startIndex..., in: check)
-                if globRegex.firstMatch(in: check, range: range) == nil { continue }
+                if globRegex.firstMatch(in: check, range: range) == nil { return true }
             }
-            guard let lines = Self.lines(candidate.absolutePath) else { continue }
-            var matchedLineIndices: [Int] = []
-            for (idx, line) in lines.enumerated() {
-                let range = NSRange(line.startIndex..., in: line)
-                if regex.firstMatch(in: line, range: range) != nil {
-                    matchedLineIndices.append(idx)
+            let ext = (file.path as NSString).pathExtension.lowercased()
+            let isHeavyDoc = ext == "pdf" || ext == "rtf" || ext == "docx"
+            if isHeavyDoc && !allowHeavyDocs {
+                deferredDocs.append(file)
+                return true
+            }
+            let text: String
+            if let literalNeedle {
+                guard let data = Self.rawBytes(file.path) else { return true }
+                if isHeavyDoc {
+                    guard let decoded = Self.decode(data, ext: ext),
+                          Self.bytesContain(Data(decoded.utf8), needle: literalNeedle, ignoreCase: ignoreCase) else { return true }
+                    text = decoded
+                } else {
+                    guard !data.contains(0),
+                          Self.bytesContain(data, needle: literalNeedle, ignoreCase: ignoreCase),
+                          let decoded = Self.decode(data, ext: ext) else { return true }
+                    text = decoded
+                }
+            } else {
+                guard let loaded = Self.text(file.path) else { return true }
+                if let wholeFileRegex,
+                   wholeFileRegex.firstMatch(in: loaded, range: NSRange(loaded.startIndex..., in: loaded)) == nil {
+                    return true
+                }
+                text = loaded
+            }
+            var previous = [(Int, String)]()
+            var number = 0
+            var through = 0
+            func emit(_ number: Int, _ line: String, separator: String) {
+                let formatted = "\(displayPath)\(separator)\(number)\(separator) \(Self.clipLine(line, maxChars: 500))"
+                bytesUsed += formatted.utf8.count + 1
+                outputLines.append(formatted)
+            }
+            text.enumerateLines { line, stop in
+                number += 1
+                if Task.isCancelled || DispatchTime.now() >= deadline {
+                    truncated = true
+                    stop = true
+                    return
+                }
+                let matches = matchCount < clampedLimit &&
+                    regex.firstMatch(in: line, range: NSRange(line.startIndex..., in: line)) != nil
+                if matches {
+                    for (index, before) in previous { emit(index, before, separator: "-") }
+                    previous.removeAll(keepingCapacity: true)
+                    emit(number, line, separator: ":")
+                    let cite = "\(displayPath):\(number)"
+                    if citations.count < 8, seenCitations.insert(cite).inserted { citations.append(cite) }
                     matchCount += 1
-                    if matchCount >= clampedLimit {
-                        truncated = true
-                        break
-                    }
+                    through = number + clampedContext
+                } else if number <= through {
+                    emit(number, line, separator: "-")
+                } else if clampedContext > 0 {
+                    previous.append((number, line))
+                    if previous.count > clampedContext { previous.removeFirst() }
                 }
+                truncated = matchCount >= clampedLimit || bytesUsed >= Self.agentOutputByteLimit
+                stop = bytesUsed >= Self.agentOutputByteLimit || (truncated && number >= through)
             }
-            guard !matchedLineIndices.isEmpty else { continue }
-
-            var emittedLines = Set<Int>()
-            for idx in matchedLineIndices {
-                let cite = "\(candidate.displayPath):\(idx + 1)"
-                if citations.count < 8, seenCitations.insert(cite).inserted {
-                    citations.append(cite)
+            return !truncated
+        }
+        for target in targets {
+            if target.isDirectory {
+                if !Self.walk(target.absolutePath, under: target.root, deadline: deadline, visit: { scan($0, allowHeavyDocs: false) }) {
+                    truncated = true
+                    break
                 }
-                let lower = max(0, idx - clampedContext)
-                let upper = min(lines.count - 1, idx + clampedContext)
-                for lineIdx in lower...upper {
-                    guard emittedLines.insert(lineIdx).inserted else { continue }
-                    let sep = lineIdx == idx ? ":" : "-"
-                    let clipped = Self.clipLine(lines[lineIdx], maxChars: 500)
-                    let formatted = "\(candidate.displayPath)\(sep)\(lineIdx + 1)\(sep) \(clipped)"
-                    bytesUsed += formatted.utf8.count + 1
-                    outputLines.append(formatted)
-                    if bytesUsed >= Self.agentOutputByteLimit {
-                        truncated = true
-                        break
-                    }
-                }
-                if bytesUsed >= Self.agentOutputByteLimit { break }
+            } else {
+                _ = scan(File(root: target.root, relative: target.relativePath), allowHeavyDocs: true)
             }
-            if truncated { break }
+        }
+        if !truncated {
+            for file in deferredDocs {
+                if Task.isCancelled || DispatchTime.now() >= deadline {
+                    truncated = true
+                    break
+                }
+                if !autoreleasepool(invoking: { scan(file, allowHeavyDocs: true) }) { break }
+            }
         }
 
-        if outputLines.isEmpty {
+        if outputLines.isEmpty && !truncated {
             return .success(("No matches found for pattern '\(pattern)'.", []))
         }
         var output = outputLines.joined(separator: "\n")
         if truncated {
-            output += "\n[Output truncated at \(matchCount) matches / 32KB limit. Narrow path, glob, or pattern.]"
+            output += "\n[Output truncated at \(matchCount) matches (time, match or size limit). Narrow path, glob, or pattern.]"
         }
         return .success((output, citations))
     }
@@ -795,6 +891,9 @@ public extension WorkspaceIndexer {
             return .failure(.pathOutsideWorkspace(rawPath))
         }
 
+        if cleaned.split(separator: "/").contains("..") { return .failure(.pathOutsideWorkspace(rawPath)) }
+        if Self.blockedPath(cleaned) { return .failure(.sensitiveOrBlockedPath(rawPath)) }
+
         // Build candidate full paths to resolve.
         var candidates: [(root: String, full: String)] = []
         if cleaned.hasPrefix("/") {
@@ -825,7 +924,7 @@ public extension WorkspaceIndexer {
                 continue
             }
             let relative = resolved == rootNoSlash ? "" : String(resolved.dropFirst(candidate.root.count))
-            if Self.blockedRelativePath(relative) {
+            if Self.blockedPath(relative) {
                 sawBlocked = true
                 continue
             }
@@ -884,38 +983,9 @@ public extension WorkspaceIndexer {
         return .success(Self.truncateOutput(output))
     }
 
-    private static func collectReadableFiles(in directory: String, root: String, multiRoot: Bool) -> [(absolutePath: String, displayPath: String)] {
-        var result: [(String, String)] = []
-        let dirPrefix = directory.hasSuffix("/") ? directory : directory + "/"
-        let rootPrefix = multiRoot
-            ? URL(fileURLWithPath: root == "/" ? "/" : String(root.dropLast())).lastPathComponent + "/"
-            : ""
-        guard let walker = FileManager.default.enumerator(atPath: directory) else { return [] }
-        while let rel = walker.nextObject() as? String {
-            let name = (rel as NSString).lastPathComponent
-            if excluded.contains(name.lowercased()) {
-                walker.skipDescendants()
-                continue
-            }
-            if isSensitiveFileName(name) { continue }
-            let abs = dirPrefix + rel
-            var info = stat()
-            guard lstat(abs, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG,
-                  info.st_size > 0, info.st_size <= byteLimit else { continue }
-            let relFromRoot = abs.hasPrefix(root) ? String(abs.dropFirst(root.count)) : rel
-            result.append((abs, rootPrefix + relFromRoot))
-            if result.count >= 4000 { break }
-        }
-        return result
-    }
-
-    private static func blockedRelativePath(_ relative: String) -> Bool {
-        relative.split(separator: "/").contains { excluded.contains($0.lowercased()) }
-    }
-
     private static func isSensitiveFileName(_ name: String) -> Bool {
         let lower = name.lowercased()
-        if sensitive.contains(lower) || lower.hasPrefix(".env.") { return true }
+        if sensitive.contains(lower) || lower.hasPrefix(".env") { return true }
         let ext = (lower as NSString).pathExtension
         return sensitiveExtensions.contains(ext)
     }

@@ -1,0 +1,24 @@
+[package]
+name = "earpiece-daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "earpiece-daemon"
+path = "src/main.rs"
+
+[dependencies]
+earpiece-types.workspace = true
+earpiece-storage.workspace = true
+earpiece-win-audio.workspace = true
+earpiece-win-platform.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+parking_lot.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

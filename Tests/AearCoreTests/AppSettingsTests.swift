@@ -1,7 +1,7 @@
 import XCTest
 @testable import AearCore
 
-final class AppSettingsTests: XCTestCase {
+final class AppSettingsTests: AearTestCase {
     private func decode(_ json: String) -> AppSettings? {
         try? JSONDecoder().decode(AppSettings.self, from: Data(json.utf8))
     }
@@ -24,6 +24,18 @@ final class AppSettingsTests: XCTestCase {
         XCTAssertNil(settings?.storageLocation)
     }
 
+    func testLegacyLanguageAndDisabledCopilotSurviveReloadAndPresetChange() throws {
+        XCTAssertEqual(decode("{}")?.peerLanguageMode, .bilingualAuto)
+        var settings = try XCTUnwrap(decode(#"{"peerLanguageMode":"chinese","copilotEnabled":false}"#))
+        settings.llm.applyPreset(.ollama)
+        for _ in 0..<2 {
+            settings = try JSONDecoder().decode(AppSettings.self, from: JSONEncoder().encode(settings))
+            XCTAssertEqual(settings.peerLanguageMode, .chinese)
+            XCTAssertFalse(settings.copilotEnabled)
+            XCTAssertFalse(settings.llm.enabled)
+        }
+    }
+
     func testOneUnreadableValueLeavesTheOthersAlone() {
         let settings = decode(#"{"retention":"坏掉了","startRecordingAtLaunch":false,"chunkSeconds":600}"#)
 
@@ -33,39 +45,62 @@ final class AppSettingsTests: XCTestCase {
     }
 
     func testRecordingModeRoundTripAndBackwardDefault() throws {
+        XCTAssertEqual(AppSettings().recordingMode, .meetingsOnly)
+
         let legacy = decode(#"{"startAtLogin":false}"#)
         XCTAssertEqual(legacy?.recordingMode, .continuous)
 
         var updated = AppSettings()
-        updated.recordingMode = .meetingsOnly
+        updated.recordingMode = .continuous
         let data = try JSONEncoder().encode(updated)
-        XCTAssertEqual(decode(String(decoding: data, as: UTF8.self))?.recordingMode, .meetingsOnly)
+        XCTAssertEqual(decode(String(decoding: data, as: UTF8.self))?.recordingMode, .continuous)
     }
 
     func testPauseOnScreenLockRoundTripAndLegacyDefault() throws {
         let defaults = AppSettings()
-        XCTAssertFalse(defaults.pauseOnScreenLock)
+        XCTAssertTrue(defaults.pauseOnScreenLock)
 
         let legacy = decode(#"{"startAtLogin":true}"#)
-        XCTAssertEqual(legacy?.pauseOnScreenLock, false)
+        XCTAssertEqual(legacy?.pauseOnScreenLock, true)
 
         var updated = AppSettings()
-        updated.pauseOnScreenLock = true
+        updated.pauseOnScreenLock = false
         let data = try JSONEncoder().encode(updated)
-        XCTAssertEqual(decode(String(decoding: data, as: UTF8.self))?.pauseOnScreenLock, true)
+        XCTAssertEqual(decode(String(decoding: data, as: UTF8.self))?.pauseOnScreenLock, false)
     }
 
-    func testMobileSyncDefaultsToOffForMacFirstSetup() throws {
-        let defaults = AppSettings()
-        XCTAssertFalse(defaults.lanSyncEnabled)
-        XCTAssertFalse(defaults.iCloudInboxEnabled)
+    func testLegacySettingsIgnoreRetiredKeysOnRoundTrip() throws {
+        let url = StorageLayout.databaseURL
+        let day = "2026-12-04"
+        var chunk = ChunkRecord(
+            startMS: ms(hour: 10, minute: 0, day: day), durationMS: 60_000, day: day,
+            filePath: scratch.appendingPathComponent("original.caf").path,
+            deviceName: "USB Mic", origin: .recovered
+        )
+        do {
+            let store = try Store(url: url)
+            try store.insertChunk(&chunk)
+            try store.setValue("settings", [
+                "lanSyncEnabled": true,
+                "iCloudInboxEnabled": true,
+                "pauseOnScreenLock": false,
+            ])
+        }
 
-        var enabled = AppSettings()
-        enabled.lanSyncEnabled = true
-        enabled.iCloudInboxEnabled = true
-        let data = try JSONEncoder().encode(enabled)
-        let decoded = decode(String(decoding: data, as: UTF8.self))
-        XCTAssertEqual(decoded?.lanSyncEnabled, true)
-        XCTAssertEqual(decoded?.iCloudInboxEnabled, true)
+        let store = try Store(url: url)
+        let settingsStore = SettingsStore(store: store)
+        let settings = settingsStore.load()
+        XCTAssertFalse(settings.pauseOnScreenLock)
+        XCTAssertFalse(settings.copilotEnabled)
+        XCTAssertEqual(settings.recordingMode, .continuous)
+
+        try settingsStore.save(settings)
+        XCTAssertEqual(settingsStore.load(), settings)
+        let rows = try store.db.query("SELECT value FROM meta WHERE key = 'settings'") { $0.text(0) }
+        let json = try XCTUnwrap(rows.first)
+        let saved = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any])
+        XCTAssertNil(saved["lanSyncEnabled"])
+        XCTAssertNil(saved["iCloudInboxEnabled"])
+        XCTAssertEqual(try store.chunk(id: chunk.id), chunk)
     }
 }

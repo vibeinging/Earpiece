@@ -1,0 +1,9 @@
+.main, .chat:not([hidden]), .records {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+}
+.main { position: relative; flex-direction: column; container-type: inline-size; }
+.chat:not([hidden]) { flex-direction: column; background: var(--ep-paper); }
+.records { overflow: auto; }

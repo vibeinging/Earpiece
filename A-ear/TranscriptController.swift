@@ -19,6 +19,7 @@ struct TodoEntry: Identifiable, Equatable {
     let owner: String
     let day: String
     let timeMS: Int64
+    let conversationStartMS: Int64?
     let segmentID: Int64?
     let sourceTitle: String?
     let isDone: Bool
@@ -58,6 +59,7 @@ struct ConversationItemMeta: Identifiable, Equatable, Sendable {
 @MainActor
 final class TodoUIState: ObservableObject {
     @Published fileprivate(set) var todos: [TodoEntry] = []
+    @Published fileprivate(set) var writeError: String?
     @Published var isFloatingVisible: Bool = UserDefaults.standard.bool(forKey: "aear.floatingTodoVisible")
     @Published var isFloatingPinned: Bool = UserDefaults.standard.bool(forKey: "aear.floatingTodoPinned")
 
@@ -349,7 +351,8 @@ final class TranscriptController: ObservableObject {
     private var autoSummaryTimer: Timer?
     private var isCheckingAutoSummaries = false
     private var floatingTodoPanel: FloatingTodoPanelController?
-    private var liveSnapshotWork: DispatchWorkItem?
+    private var liveSnapshotWork: Task<Void, Never>?
+    private let liveSnapshotQueue = DispatchQueue(label: "com.four.earpiece.live-snapshot", qos: .utility)
     private var liveCaptionDemandCount = 0
     private var isCallLiveActive = false
     private var isRecordingLive = false
@@ -357,6 +360,10 @@ final class TranscriptController: ObservableObject {
     private var following: AnyCancellable?
     private var lastAutoTrackedToday: String
     private var dayChangeObservers: [NSObjectProtocol] = []
+    private var externalStoreObserver: NSObjectProtocol?
+    private var todoFileObserver: AnyCancellable?
+    private var todoFileStamp: [TodoFileStamp?] = []
+    private var pendingTodoWrites = 0
     private let locale = Locale(identifier: "zh-CN")
 
     var sentenceCountOnCurrentDay: Int {
@@ -377,6 +384,7 @@ final class TranscriptController: ObservableObject {
         self.lastAutoTrackedToday = initialDay
         setASRBackend(settings.asrBackend)
         refreshSenseVoiceModelStatus()
+        watchTodoFiles()
         reload()
         loadSpeakers()
         refreshVoiceprintModelStatus()
@@ -420,6 +428,7 @@ final class TranscriptController: ObservableObject {
     func start() {
         registerQuickNoteHotkey()
         registerDayRolloverObservers()
+        registerExternalStoreMutationObserver()
         startAutoSummarySettlementTimer()
         if isFloatingTodoVisible {
             showFloatingTodoPanel()
@@ -433,8 +442,22 @@ final class TranscriptController: ObservableObject {
             }
         }
         backfillVoiceprints()
+        autoPrepareVoiceprintModelIfNeeded()
         startedASR = true
         refreshSenseVoiceModelStatus()
+    }
+
+    private func autoPrepareVoiceprintModelIfNeeded() {
+        guard diarizationSettings.provider == .localModel,
+              Bundle.main.bundleIdentifier == "com.four.earpiece",
+              ProcessInfo.processInfo.environment["EARPIECE_DATA_DIR"] == nil else { return }
+        Task.detached(priority: .utility) { [weak self] in
+            guard !VoiceprintService.modelIsDownloaded else { return }
+            await MainActor.run { [weak self] in
+                guard let self, self.diarizationSettings.provider == .localModel else { return }
+                self.downloadVoiceprintModel()
+            }
+        }
     }
 
     private func activateRecognition() {
@@ -706,7 +729,9 @@ final class TranscriptController: ObservableObject {
     ) -> [ConversationItemMeta] {
         conversations.reversed().map { conversation in
             let meeting = CalendarContext.match(conversation: conversation, in: dayMeetings)
-            let badge = Self.sourceBadgeInfo(for: conversation, chunkDevices: chunkDevices)
+            let badge = conversation.segments.contains { $0.mergedSourceTiers.count > 1 }
+                ? SourceBadgeInfo(symbol: "waveform.badge.plus", label: "录音已合并", help: "已按时间去除重叠录音中的重复内容")
+                : nil
             let notes = dayNotes.filter { $0.conversationStartMS == conversation.startMS }
             let summary = summariesMap[conversation.startMS]
             let isDualTrackCall = conversation.isDualTrackCall || conversation.segments.contains { seg in
@@ -793,6 +818,7 @@ final class TranscriptController: ObservableObject {
                     owner: item.owner,
                     day: summary.day,
                     timeMS: item.timeMS ?? summary.conversationStartMS,
+                    conversationStartMS: summary.conversationStartMS,
                     segmentID: item.segmentID,
                     sourceTitle: summary.title,
                     isDone: item.isDone,
@@ -808,8 +834,9 @@ final class TranscriptController: ObservableObject {
                 owner: item.owner,
                 day: item.day,
                 timeMS: item.createdMS,
+                conversationStartMS: item.conversationStartMS,
                 segmentID: nil,
-                sourceTitle: nil,
+                sourceTitle: item.sourceTitle,
                 isDone: item.isDone,
                 origin: .manual(id: item.id)
             ))
@@ -869,78 +896,72 @@ final class TranscriptController: ObservableObject {
         }
     }
 
-    func toggleTodo(_ entry: TodoEntry) {
+    private func writeTodo(affectingDay day: String? = nil, _ change: @escaping @Sendable (Store) throws -> Void) {
+        if pendingTodoWrites == 0 { todoState.writeError = nil }
+        pendingTodoWrites += 1
         let store = store
         Task.detached(priority: .userInitiated) { [weak self] in
-            let itemDay: String
-            switch entry.origin {
-            case .ai(let d, let convStartMS, let actionItemID):
-                itemDay = d
-                _ = try? store.setActionItemDone(
-                    day: d,
-                    conversationStartMS: convStartMS,
-                    actionItemID: actionItemID,
-                    isDone: !entry.isDone
-                )
-            case .manual(let id):
-                itemDay = ""
-                var list = (try? store.manualTodos()) ?? []
-                if let idx = list.firstIndex(where: { $0.id == id }) {
-                    list[idx].isDone.toggle()
-                    try? store.saveManualTodos(list)
+            let result = Result { try change(store) }
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                self.finishTodoWrite()
+                if case .failure(let error) = result {
+                    self.log(.error, "待办未保存：\(error.localizedDescription)")
+                    self.todoState.writeError = "待办未保存，请重试。"
+                }
+                if let day {
+                    self.refreshDaySummariesAndTodosAsync(affectingDay: day)
+                } else {
+                    self.reloadTodos()
                 }
             }
-            await MainActor.run { [weak self] in
-                self?.refreshDaySummariesAndTodosAsync(affectingDay: itemDay)
+        }
+    }
+
+    func toggleTodo(_ entry: TodoEntry) {
+        switch entry.origin {
+        case .ai(let day, let start, let id):
+            writeTodo(affectingDay: day) { store in
+                _ = try store.setActionItemDone(day: day, conversationStartMS: start,
+                                                actionItemID: id, isDone: !entry.isDone)
+            }
+        case .manual(let id):
+            writeTodo { store in
+                try store.updateManualTodos { list in
+                    if let index = list.firstIndex(where: { $0.id == id }) {
+                        list[index].isDone.toggle()
+                    }
+                }
             }
         }
     }
 
     func toggleActionItem(in summary: ConversationSummaryRecord, item: ActionItem) {
-        let store = store
-        Task.detached(priority: .userInitiated) { [weak self] in
-            _ = try? store.setActionItemDone(
-                day: summary.day,
-                conversationStartMS: summary.conversationStartMS,
-                actionItemID: item.id,
-                isDone: !item.isDone
-            )
-            await MainActor.run { [weak self] in
-                self?.refreshDaySummariesAndTodosAsync(affectingDay: summary.day)
-            }
+        writeTodo(affectingDay: summary.day) { store in
+            _ = try store.setActionItemDone(day: summary.day, conversationStartMS: summary.conversationStartMS,
+                                            actionItemID: item.id, isDone: !item.isDone)
         }
     }
 
     func addManualTodo(_ task: String, owner: String = "我") {
         let trimmed = task.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
-        let store = store
-        Task.detached(priority: .userInitiated) { [weak self] in
-            var list = (try? store.manualTodos()) ?? []
-            list.insert(ManualTodoRecord(task: trimmed, owner: owner), at: 0)
-            try? store.saveManualTodos(list)
-            await MainActor.run { [weak self] in
-                self?.reloadTodos()
+        writeTodo { store in
+            try store.updateManualTodos { list in
+                list.insert(ManualTodoRecord(task: trimmed, owner: owner), at: 0)
             }
         }
     }
 
     func deleteTodo(_ entry: TodoEntry) {
-        let store = store
-        Task.detached(priority: .userInitiated) { [weak self] in
-            let itemDay: String
-            switch entry.origin {
-            case .ai(let d, let convStartMS, let actionItemID):
-                itemDay = d
-                _ = try? store.deleteActionItem(day: d, conversationStartMS: convStartMS, actionItemID: actionItemID)
-            case .manual(let id):
-                itemDay = ""
-                var list = (try? store.manualTodos()) ?? []
-                list.removeAll { $0.id == id }
-                try? store.saveManualTodos(list)
+        switch entry.origin {
+        case .ai(let day, let start, let id):
+            writeTodo(affectingDay: day) { store in
+                _ = try store.deleteActionItem(day: day, conversationStartMS: start, actionItemID: id)
             }
-            await MainActor.run { [weak self] in
-                self?.refreshDaySummariesAndTodosAsync(affectingDay: itemDay)
+        case .manual(let id):
+            writeTodo { store in
+                try store.updateManualTodos { $0.removeAll { $0.id == id } }
             }
         }
     }
@@ -957,7 +978,17 @@ final class TranscriptController: ObservableObject {
     }
 
     func summary(for entry: TodoEntry) -> ConversationSummaryRecord? {
-        guard case .ai(let itemDay, let convStartMS, _) = entry.origin else { return nil }
+        let itemDay: String
+        let convStartMS: Int64
+        switch entry.origin {
+        case .ai(let d, let startMS, _):
+            itemDay = d
+            convStartMS = startMS
+        case .manual:
+            guard let startMS = entry.conversationStartMS else { return nil }
+            itemDay = entry.day
+            convStartMS = startMS
+        }
         if itemDay == day, let cached = daySummariesMap[convStartMS] {
             return cached
         }
@@ -1099,55 +1130,6 @@ final class TranscriptController: ObservableObject {
             return existing
         }
         return addSpeaker(name: clean) ?? ensureSelfSpeaker()
-    }
-
-    /// Returns a source badge if this conversation includes Watch/iPhone audio or merged multi-device tracks.
-    func sourceBadge(for conversation: Conversation) -> (symbol: String, label: String, help: String)? {
-        guard let info = Self.sourceBadgeInfo(for: conversation, chunkDevices: chunkDevices) else { return nil }
-        return (info.symbol, info.label, info.help)
-    }
-
-    nonisolated private static func sourceBadgeInfo(
-        for conversation: Conversation,
-        chunkDevices: [Int64: String]
-    ) -> SourceBadgeInfo? {
-        var tiers: Set<RecordingSourceTier> = []
-        for segment in conversation.segments {
-            let merged = segment.mergedSourceTiers
-            if !merged.isEmpty {
-                tiers.formUnion(merged)
-            } else if let device = chunkDevices[segment.chunkID] {
-                tiers.insert(RecordingSourceTier.classify(deviceName: device))
-            }
-        }
-        if tiers.count >= 2 {
-            if tiers.contains(.mac) && tiers.contains(.watch) && !tiers.contains(.iphone) {
-                return SourceBadgeInfo(
-                    symbol: "applewatch.radiowaves.left.and.right",
-                    label: "Mac + Watch 已整合",
-                    help: "已按时间戳自动整合 Mac 与 Apple Watch 重叠录音并去重"
-                )
-            }
-            if tiers.contains(.mac) && tiers.contains(.iphone) && !tiers.contains(.watch) {
-                return SourceBadgeInfo(
-                    symbol: "iphone.and.arrow.forward",
-                    label: "Mac + iPhone 已整合",
-                    help: "已按时间戳自动整合 Mac 与 iPhone 重叠录音并去重"
-                )
-            }
-            return SourceBadgeInfo(
-                symbol: "waveform.badge.plus",
-                label: "多端已整合",
-                help: "已按时间戳自动整合多端重叠录音并去重"
-            )
-        }
-        if tiers.contains(.watch) {
-            return SourceBadgeInfo(symbol: "applewatch", label: "Apple Watch", help: "来自 Apple Watch 录音")
-        }
-        if tiers.contains(.iphone) {
-            return SourceBadgeInfo(symbol: "iphone", label: "iPhone", help: "来自 iPhone 录音")
-        }
-        return nil
     }
 
     // MARK: - Playback
@@ -1293,7 +1275,18 @@ final class TranscriptController: ObservableObject {
     }
 
     func formatConversation(_ conversation: Conversation) -> String {
-        conversation.segments.map { Self.formatSegment($0) }.joined(separator: "\n")
+        TranscriptTurnGrouper.groupSegments(conversation.segments)
+            .map { Self.formatTurn($0) }
+            .joined(separator: "\n")
+    }
+
+    static func formatTurn(_ turn: TranscriptSpeakerTurn) -> String {
+        let time = DayTime.clockString(forMS: turn.startMS)
+        let body = turn.joinedDisplayText
+        if let speaker = turn.displaySpeaker {
+            return "[\(time)] \(speaker)：\(body)"
+        }
+        return "[\(time)] \(body)"
     }
 
     static func formatSummaryText(
@@ -1373,12 +1366,14 @@ final class TranscriptController: ObservableObject {
 
     private func receive(track: LiveUtterance.SpeakerTrack, finalized: [LiveUtterance], volatile: LiveUtterance?) {
         guard isRecordingLive else { return }
-        let translations = Dictionary(uniqueKeysWithValues: (trackLines[track] ?? []).compactMap { line in
-            line.translatedText.map { (line.id, $0) }
-        })
+        let previous = Dictionary((trackLines[track] ?? []).map { ($0.id, $0) }, uniquingKeysWith: { _, last in last })
         trackLines[track] = (finalized + (volatile.map { [$0] } ?? [])).map { line in
             var result = line
-            result.translatedText = translations[line.id] ?? line.translatedText
+            if let saved = previous[line.id] {
+                result.translatedText = saved.translatedText ?? line.translatedText
+                result.speakerName = saved.speakerName ?? line.speakerName
+                result.speakerOrigin = saved.speakerOrigin ?? line.speakerOrigin
+            }
             return result
         }
         publishLines()
@@ -1394,10 +1389,22 @@ final class TranscriptController: ObservableObject {
     }
 
     func updateLiveTranslation(utteranceID: UUID, translatedText: String) {
+        updateLiveUtterance(utteranceID) { $0.translatedText = translatedText.isEmpty ? nil : translatedText }
+    }
+
+    func updateLiveSpeaker(utteranceID: UUID, name: String, origin: LiveParticipantSource) {
+        updateLiveUtterance(utteranceID) {
+            $0.speakerName = name
+            $0.speakerOrigin = origin
+        }
+    }
+
+    private func updateLiveUtterance(_ utteranceID: UUID, change: (inout LiveUtterance) -> Void) {
         for track in Array(trackLines.keys) {
             guard let index = trackLines[track]?.firstIndex(where: { $0.id == utteranceID }) else { continue }
-            trackLines[track]?[index].translatedText = translatedText.isEmpty ? nil : translatedText
+            change(&trackLines[track, default: []][index])
             publishLines()
+            scheduleLiveSnapshot()
             return
         }
     }
@@ -1434,7 +1441,7 @@ final class TranscriptController: ObservableObject {
     }
 
     private var shouldRunLiveTranscriber: Bool {
-        isRecordingLive && liveCaptionDemandCount > 0
+        isRecordingLive && (liveCaptionDemandCount > 0 || isCallLiveActive)
     }
 
     func beginLiveCaptionDemand() {
@@ -1502,37 +1509,104 @@ final class TranscriptController: ObservableObject {
         onLiveTurnUpdate?([], nil)
         liveSnapshotWork?.cancel()
         liveSnapshotWork = nil
-        DispatchQueue.global(qos: .utility).async {
-            try? FileManager.default.removeItem(at: StorageLayout.liveTranscriptURL)
+        writeLiveSnapshot()
+    }
+
+    private struct TodoFileStamp: Equatable {
+        let modified: Date
+        let size: UInt64
+
+        init?(_ path: String) {
+            guard let attributes = try? FileManager.default.attributesOfItem(atPath: path),
+                  let date = attributes[.modificationDate] as? Date,
+                  let bytes = attributes[.size] as? UInt64 else { return nil }
+            modified = date
+            size = bytes
+        }
+    }
+
+    private func todoFiles() -> [TodoFileStamp?] {
+        let path = store.url.path
+        return [TodoFileStamp(path), TodoFileStamp(path + "-wal")]
+    }
+
+    private func watchTodoFiles() {
+        todoFileStamp = todoFiles()
+        todoFileObserver = Timer.publish(every: 0.75, on: .main, in: .common)
+            .autoconnect()
+            .sink { [weak self] _ in
+                guard let self, self.pendingTodoWrites == 0 else { return }
+                let stamp = self.todoFiles()
+                guard stamp != self.todoFileStamp else { return }
+                self.todoFileStamp = stamp
+                // WAL changes can also be unrelated to todos. Only publish a changed list.
+                self.reloadTodos()
+            }
+    }
+
+    private func finishTodoWrite() {
+        pendingTodoWrites -= 1
+        // The local refresh that follows also reads any concurrent external writes.
+        if pendingTodoWrites == 0 { todoFileStamp = todoFiles() }
+    }
+
+    private func registerExternalStoreMutationObserver() {
+        guard externalStoreObserver == nil else { return }
+        externalStoreObserver = DistributedNotificationCenter.default().addObserver(
+            forName: Notification.Name(StorageLayout.storeDidMutateNotificationName),
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.reload()
+            }
         }
     }
 
     private func scheduleLiveSnapshot() {
-        liveSnapshotWork?.cancel()
+        // Read the latest lines when the timer fires. Continuous deltas must not
+        // postpone the write indefinitely, and a late annotation needs its own tick.
+        guard liveSnapshotWork == nil else { return }
+        liveSnapshotWork = Task { [weak self] in
+            do { try await Task.sleep(for: .milliseconds(400)) } catch { return }
+            guard let self, !Task.isCancelled else { return }
+            self.liveSnapshotWork = nil
+            self.writeLiveSnapshot()
+        }
+    }
+
+    private func writeLiveSnapshot() {
         let items = liveUtterances
         let url = StorageLayout.liveTranscriptURL
-        if items.isEmpty {
-            DispatchQueue.global(qos: .utility).async {
+        // Serialise writes and removal so a slow write can't revive a stopped session.
+        liveSnapshotQueue.async {
+            guard !items.isEmpty else {
                 try? FileManager.default.removeItem(at: url)
+                return
             }
-            return
-        }
-        let work = DispatchWorkItem {
             let payload: [String: Any] = [
                 "updatedAtMS": DayTime.nowMS(),
                 "day": DayTime.dayKey(for: Date()),
-                "utterances": items.map { [
-                    "startMS": $0.startMS,
-                    "text": $0.text,
-                    "isFinal": $0.isFinal,
-                ] },
+                "utterances": items.map { item -> [String: Any] in
+                    var dict: [String: Any] = [
+                        "startMS": item.startMS,
+                        "text": item.text,
+                        "isFinal": item.isFinal,
+                        "track": item.track == .me ? "me" : (item.track == .peer ? "peer" : "mixed"),
+                    ]
+                    if let name = item.speakerName, !name.isEmpty {
+                        dict["speakerName"] = name
+                    }
+                    if let zh = item.translatedText, !zh.isEmpty {
+                        dict["translatedText"] = zh
+                    }
+                    return dict
+                },
             ]
             if let data = try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]) {
                 try? data.write(to: url, options: .atomic)
             }
         }
-        liveSnapshotWork = work
-        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.4, execute: work)
     }
 
     /// Copies the last `minutes` of transcribed sentences (including live text) to the pasteboard.
@@ -2434,6 +2508,42 @@ final class TranscriptController: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + 8, execute: work)
     }
 
+    func assignSpeaker(_ speaker: SpeakerRecord?, toSegments segments: [SegmentRecord]) {
+        guard !segments.isEmpty else { return }
+        let linker = linker
+        let useLocalModel = diarizationSettings.provider == .localModel
+        Task {
+            var lastOutcome: SpeakerLinker.Outcome?
+            for segment in segments {
+                lastOutcome = try? await linker.label(segment, as: speaker)
+            }
+            refreshVoiceprintModelStatus()
+            loadSpeakers()
+            reload()
+            if let day = segments.first?.day {
+                syncDayTranscriptFile(day)
+            }
+            if let outcome = lastOutcome, outcome.newlyLinked > 0, let name = outcome.speakerName {
+                showLinkBanner(
+                    message: "已把当天另外 \(outcome.newlyLinked) 句声音相似的关联到「\(name)」",
+                    outcome: outcome
+                )
+            }
+            Task.detached(priority: .utility) { [weak self] in
+                if useLocalModel, speaker != nil, VoiceprintService.modelIsDownloaded {
+                    _ = try? await linker.makeMissingVoiceprints(limit: 400)
+                }
+                let changed = (try? await linker.relinkAll()) ?? 0
+                if changed > 0 {
+                    await MainActor.run { [weak self] in
+                        self?.reload()
+                        self?.syncAllTranscriptFiles()
+                    }
+                }
+            }
+        }
+    }
+
     func assignSpeaker(_ speaker: SpeakerRecord?, toConversation conversation: Conversation) {
         let linker = linker
         Task {
@@ -2698,6 +2808,58 @@ private final class AutoSummaryAttemptTracker: @unchecked Sendable {
 #if EARPIECE_HUD_TESTS
 // Run in an isolated test executable, without launching the app or starting audio capture.
 extension TranscriptController {
+    static func testLiveSnapshotAndMeetingRetry() async throws {
+        let previous = StorageLayout.applicationSupportDirectory
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        StorageLayout.useRoot(root)
+        defer {
+            StorageLayout.useRoot(previous)
+            try? FileManager.default.removeItem(at: root)
+        }
+        let store = try Store(url: StorageLayout.databaseURL)
+        let settings = SettingsStore(store: store)
+        var saved = AppSettings()
+        saved.peerLanguageMode = .chinese
+        try settings.save(saved)
+        let recorder = RecorderController(store: store, settingsStore: settings)
+        recorder.testMeetingRetry()
+        precondition(recorder.settings.peerLanguageMode == .chinese)
+
+        let controller = TranscriptController(store: store, settings: saved) { _, _ in }
+        let coordinator = CopilotCoordinator(recorder: recorder, transcript: controller)
+        await coordinator.testQueuedChatsStopWhenModelDisabled()
+        for index in 0..<12 { controller.addManualTodo("Task \(index)") }
+        for _ in 0..<200 where controller.pendingTodoWrites > 0 {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let todos = try store.manualTodos()
+        precondition(controller.todoState.writeError == nil && Set(todos.map(\.task)).count == 12)
+        controller.isRecordingLive = true
+        let peer = LiveUtterance(startMS: DayTime.nowMS(), text: "Which version?", isFinal: true, track: .peer)
+        controller.receive(track: .peer, finalized: [peer], volatile: nil)
+        await controller.liveSnapshotWork?.value
+        controller.liveSnapshotQueue.sync {}
+        precondition(FileManager.default.fileExists(atPath: StorageLayout.liveTranscriptURL.path))
+        controller.updateLiveTranslation(utteranceID: peer.id, translatedText: "哪个版本？")
+        controller.updateLiveSpeaker(utteranceID: peer.id, name: "Alice", origin: .voiceprint)
+        await controller.liveSnapshotWork?.value
+        controller.liveSnapshotQueue.sync {}
+        let mcp = EarpieceMCPServer.makeDefault(store: store)
+        let request = #"{"jsonrpc":"2.0","method":"tools/call","id":1,"params":{"name":"read_live_transcript","arguments":{}}}"#
+        let response = await mcp.handleMessageData(Data(request.utf8))
+        let text = String(decoding: response ?? Data(), as: UTF8.self)
+        precondition(text.contains("Alice") && text.contains("哪个版本？"))
+        controller.receive(track: .peer, finalized: [peer], volatile: nil)
+        precondition(controller.live.finalized.first?.speakerName == "Alice")
+        precondition(controller.live.finalized.first?.translatedText == "哪个版本？")
+        let pending = controller.liveSnapshotWork
+        controller.stopLiveSession()
+        await pending?.value
+        controller.liveSnapshotQueue.sync {}
+        precondition(!FileManager.default.fileExists(atPath: StorageLayout.liveTranscriptURL.path))
+    }
+
     static func testSenseVoiceIntegration() throws {
         let original = StorageLayout.applicationSupportDirectory
         let root = URL(fileURLWithPath: "/tmp/earpiece-sv-ui/\(UUID().uuidString)", isDirectory: true)
@@ -2751,6 +2913,7 @@ extension TranscriptController {
     }
 
     static func testCopilotIntegration() async throws {
+        try await testLiveSnapshotAndMeetingRetry()
         try await MeetingWindowInspector.testPollingLifecycle()
         try testSenseVoiceIntegration()
         let root = URL(fileURLWithPath: "/tmp/earpiece-w1-hud/\(UUID().uuidString)", isDirectory: true)

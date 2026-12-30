@@ -34,6 +34,9 @@ struct TodoListView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 0) {
                     headerBar
+                    if let error = todoState.writeError {
+                        Text(error).font(AearFont.meta).foregroundStyle(.red)
+                    }
 
                     // Filter segmented control + borderless quick-add input
                     HStack(spacing: 14) {
@@ -70,6 +73,10 @@ struct TodoListView: View {
                                     },
                                     onJumpToConversation: { summary in
                                         transcript.jumpToConversation(day: summary.day, conversationStartMS: summary.conversationStartMS)
+                                        onOpenRecords()
+                                    },
+                                    onJumpToMeeting: { day, startMS in
+                                        transcript.jumpToConversation(day: day, conversationStartMS: startMS)
                                         onOpenRecords()
                                     }
                                 )
@@ -204,6 +211,7 @@ private struct TodoListRowView: View {
     let isExpanded: Bool
     let onToggleSummary: () -> Void
     let onJumpToConversation: (ConversationSummaryRecord) -> Void
+    let onJumpToMeeting: (_ day: String, _ startMS: Int64) -> Void
 
     @State private var isHovered = false
     @State private var copied = false
@@ -243,18 +251,26 @@ private struct TodoListRowView: View {
                         .foregroundStyle(AearTheme.secondaryInk(scheme))
 
                     if let title = item.sourceTitle, !title.isEmpty {
-                        Button(action: onToggleSummary) {
+                        Button {
+                            if transcript.summary(for: item) != nil {
+                                onToggleSummary()
+                            } else if let startMS = item.conversationStartMS {
+                                onJumpToMeeting(item.day, startMS)
+                            }
+                        } label: {
                             HStack(spacing: 3) {
                                 Text("来源 · \(title)")
                                     .font(.system(size: 12.5, weight: .medium))
                                     .lineLimit(1)
-                                Image(systemName: isExpanded ? "chevron.up" : "chevron.right")
-                                    .font(.system(size: 9, weight: .semibold))
+                                if transcript.summary(for: item) != nil || item.conversationStartMS != nil {
+                                    Image(systemName: isExpanded ? "chevron.up" : "chevron.right")
+                                        .font(.system(size: 9, weight: .semibold))
+                                }
                             }
                             .foregroundStyle(AearTheme.ceruleanInk(scheme).opacity(item.isDone ? 0.65 : 1))
                         }
                         .buttonStyle(.plain)
-                        .help("点击展开或收起这场对话的 AI 总结")
+                        .help(transcript.summary(for: item) != nil ? "点击展开或收起这场对话的 AI 总结" : "点击跳转到该场会议记录")
                     } else if !item.isAI {
                         Text("· 手动添加")
                             .font(.system(size: 12.5))

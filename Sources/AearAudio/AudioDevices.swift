@@ -10,13 +10,28 @@ public struct InputDevice: Sendable, Identifiable, Equatable {
     public let manufacturer: String
     public let transport: String
     public let isDefault: Bool
+    public let isRunningSomewhere: Bool
 
     public var isVirtual: Bool {
-        transport == "虚拟" || transport == "聚合设备"
+        transport == "虚拟"
+            || transport == "聚合设备"
+            || AudioDevices.isInternalSystemTap(uid: uid, name: name)
     }
 
     public var isBluetooth: Bool {
         transport == "蓝牙"
+    }
+
+    public var isDedicatedWirelessMic: Bool {
+        AudioDevices.isWirelessMicOnlyDevice(name: name, uid: uid)
+    }
+
+    public var isKnownNonBluetoothHardware: Bool {
+        guard !isVirtual, !isBluetooth, transport != "未知" else { return false }
+        let isRawHex = transport.count == 8 && transport.unicodeScalars.allSatisfy {
+            ("0"..."9").contains($0) || ("a"..."f").contains($0) || ("A"..."F").contains($0)
+        }
+        return !isRawHex
     }
 
     public init(
@@ -26,7 +41,8 @@ public struct InputDevice: Sendable, Identifiable, Equatable {
         name: String,
         manufacturer: String,
         transport: String,
-        isDefault: Bool
+        isDefault: Bool,
+        isRunningSomewhere: Bool = false
     ) {
         self.id = id
         self.uid = uid
@@ -35,16 +51,88 @@ public struct InputDevice: Sendable, Identifiable, Equatable {
         self.manufacturer = manufacturer
         self.transport = transport
         self.isDefault = isDefault
+        self.isRunningSomewhere = isRunningSomewhere
+    }
+}
+
+public struct OutputDevice: Sendable, Identifiable, Equatable {
+    public let id: String
+    public let uid: String
+    public let deviceID: AudioDeviceID
+    public let name: String
+    public let manufacturer: String
+    public let transport: String
+    public let isDefault: Bool
+    public let isRunningSomewhere: Bool
+
+    public var isVirtual: Bool {
+        transport == "虚拟"
+            || transport == "聚合设备"
+            || AudioDevices.isInternalSystemTap(uid: uid, name: name)
+    }
+
+    public var isBluetooth: Bool {
+        transport == "蓝牙"
+    }
+
+    public var isWirelessMicReceiver: Bool {
+        AudioDevices.isWirelessMicOnlyDevice(name: name, uid: uid)
+    }
+
+    public init(
+        id: String,
+        uid: String,
+        deviceID: AudioDeviceID,
+        name: String,
+        manufacturer: String,
+        transport: String,
+        isDefault: Bool,
+        isRunningSomewhere: Bool = false
+    ) {
+        self.id = id
+        self.uid = uid
+        self.deviceID = deviceID
+        self.name = name
+        self.manufacturer = manufacturer
+        self.transport = transport
+        self.isDefault = isDefault
+        self.isRunningSomewhere = isRunningSomewhere
     }
 }
 
 /// Input devices as CoreAudio sees them — the same list AVAudioEngine picks from.
 public enum AudioDevices {
+    public static func isInternalSystemTap(uid: String, name: String) -> Bool {
+        let lowerUID = uid.lowercased()
+        return lowerUID.hasPrefix("com.four.aear.systap.")
+            || lowerUID.hasPrefix("com.four.earpiece.systap.")
+            || name == "A-ear System Audio"
+    }
+
+    /// Dedicated wireless lavalier microphone receivers that expose a dummy HFP output endpoint
+    /// without an actual speaker or earpiece (e.g. DJI Mic Mini, Rode Wireless GO, Hollyland Lark).
+    public static func isWirelessMicOnlyDevice(name: String, uid: String) -> Bool {
+        let haystack = "\(name) \(uid)".lowercased()
+        let markers = [
+            "dji mic",
+            "wireless go",
+            "wireless me",
+            "wireless pro",
+            "hollyland",
+            "lark m",
+            "lark max",
+            "lark c",
+            "boya",
+        ]
+        return markers.contains { haystack.contains($0) }
+    }
+
     public static func inputs() -> [InputDevice] {
         let defaultID = defaultInputID
         return allDeviceIDs()
             .filter { inputChannelCount($0) > 0 }
             .map { device($0, isDefault: $0 == defaultID) }
+            .filter { !isInternalSystemTap(uid: $0.uid, name: $0.name) }
             .sorted { lhs, rhs in
                 if lhs.isVirtual != rhs.isVirtual { return !lhs.isVirtual }
                 if lhs.isDefault != rhs.isDefault { return lhs.isDefault }
@@ -52,28 +140,115 @@ public enum AudioDevices {
             }
     }
 
-    /// Picks the best automatic microphone when the user chooses "follow system default".
-    /// Avoids switching Bluetooth headphones out of A2DP stereo music mode into HFP call mode
-    /// whenever a wired/USB or built-in physical microphone is also connected.
-    public static func preferredAutomaticInput(from candidates: [InputDevice]? = nil) -> InputDevice? {
-        let all = candidates ?? inputs()
+    public static func outputs() -> [OutputDevice] {
+        let defaultID = defaultOutputID
+        return allDeviceIDs()
+            .filter { outputChannelCount($0) > 0 }
+            .map { outputDevice($0, isDefault: $0 == defaultID) }
+            .filter { !isInternalSystemTap(uid: $0.uid, name: $0.name) }
+            .sorted { lhs, rhs in
+                let lhsReal = !lhs.isVirtual && !lhs.isWirelessMicReceiver
+                let rhsReal = !rhs.isVirtual && !rhs.isWirelessMicReceiver
+                if lhsReal != rhsReal { return lhsReal }
+                if lhs.isDefault != rhs.isDefault { return lhs.isDefault }
+                return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
+            }
+    }
+
+    /// Picks the best automatic microphone when the user chooses "auto-detect / follow system default".
+    /// During an active call, follows whichever physical microphone the call app is actively capturing
+    /// from (including Bluetooth headsets and wireless lavalier mics). Outside calls, preserves A2DP
+    /// stereo playback on Bluetooth headphones when a wired/built-in mic is connected.
+    public static func preferredAutomaticInput(from candidates: [InputDevice]? = nil, inCall: Bool = false) -> InputDevice? {
+        let all = (candidates ?? inputs()).filter { !isInternalSystemTap(uid: $0.uid, name: $0.name) }
         guard !all.isEmpty else { return nil }
-        if let sysDefault = all.first(where: { $0.isDefault && !$0.isVirtual }) {
-            if !sysDefault.isBluetooth {
+        if inCall {
+            if let activeDefault = all.first(where: { $0.isDefault && !$0.isVirtual && $0.isRunningSomewhere }) {
+                return activeDefault
+            }
+            if let activePhysical = all.first(where: { !$0.isVirtual && $0.isRunningSomewhere }) {
+                return activePhysical
+            }
+            if let sysDefault = all.first(where: { $0.isDefault && !$0.isVirtual }) {
                 return sysDefault
             }
-            if let nonBluetoothPhysical = all.first(where: { !$0.isVirtual && !$0.isBluetooth }) {
+        }
+        if let sysDefault = all.first(where: { $0.isDefault && !$0.isVirtual }) {
+            if !sysDefault.isBluetooth || sysDefault.isDedicatedWirelessMic {
+                return sysDefault
+            }
+            if let nonBluetoothPhysical = all.first(where: { $0.isKnownNonBluetoothHardware }) {
                 return nonBluetoothPhysical
             }
             return sysDefault
         }
-        if let nonBluetoothPhysical = all.first(where: { !$0.isVirtual && !$0.isBluetooth }) {
+        if let nonBluetoothPhysical = all.first(where: { $0.isKnownNonBluetoothHardware }) {
             return nonBluetoothPhysical
         }
         if let firstPhysical = all.first(where: { !$0.isVirtual }) {
             return firstPhysical
         }
         return all.first(where: { $0.isDefault }) ?? all.first
+    }
+
+    /// Picks the best real speaker or headphone output, avoiding dummy HFP outputs exposed by
+    /// wireless lavalier microphone receivers (e.g. DJI Mic Mini).
+    public static func preferredAutomaticOutput(from candidates: [OutputDevice]? = nil) -> OutputDevice? {
+        let all = (candidates ?? outputs()).filter { !isInternalSystemTap(uid: $0.uid, name: $0.name) }
+        guard !all.isEmpty else { return nil }
+        if let current = all.first(where: { $0.isDefault && !$0.isVirtual && !$0.isWirelessMicReceiver }) {
+            return current
+        }
+        if let builtIn = all.first(where: { !$0.isVirtual && !$0.isWirelessMicReceiver && $0.transport == "内置" }) {
+            return builtIn
+        }
+        if let directAudio = all.first(where: {
+            !$0.isVirtual && !$0.isWirelessMicReceiver && $0.transport != "HDMI" && $0.transport != "DisplayPort"
+        }) {
+            return directAudio
+        }
+        if let displayAudio = all.first(where: { !$0.isVirtual && !$0.isWirelessMicReceiver }) {
+            return displayAudio
+        }
+        return all.first(where: { !$0.isVirtual }) ?? all.first
+    }
+
+    public static var defaultOutputID: AudioDeviceID? {
+        var deviceID = AudioDeviceID(0)
+        var size = UInt32(MemoryLayout<AudioDeviceID>.size)
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &size, &deviceID) == noErr,
+              deviceID != 0 else { return nil }
+        return deviceID
+    }
+
+    public static var defaultOutputName: String {
+        guard let deviceID = defaultOutputID else { return "未设置" }
+        return name(of: deviceID)
+    }
+
+    @discardableResult
+    public static func setDefaultOutput(deviceID: AudioDeviceID) -> Bool {
+        guard deviceID != 0 else { return false }
+        var id = deviceID
+        let size = UInt32(MemoryLayout<AudioDeviceID>.size)
+        var outAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var sysAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDefaultSystemOutputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let s1 = AudioObjectSetPropertyData(AudioObjectID(kAudioObjectSystemObject), &outAddr, 0, nil, size, &id)
+        _ = AudioObjectSetPropertyData(AudioObjectID(kAudioObjectSystemObject), &sysAddr, 0, nil, size, &id)
+        return s1 == noErr
     }
 
     public static func deviceID(forUID uid: String) -> AudioDeviceID? {
@@ -148,9 +323,17 @@ public enum AudioDevices {
     }
 
     private static func inputChannelCount(_ deviceID: AudioDeviceID) -> Int {
+        channelCount(deviceID, scope: kAudioObjectPropertyScopeInput)
+    }
+
+    private static func outputChannelCount(_ deviceID: AudioDeviceID) -> Int {
+        channelCount(deviceID, scope: kAudioObjectPropertyScopeOutput)
+    }
+
+    private static func channelCount(_ deviceID: AudioDeviceID, scope: AudioObjectPropertyScope) -> Int {
         var address = AudioObjectPropertyAddress(
             mSelector: kAudioDevicePropertyStreamConfiguration,
-            mScope: kAudioObjectPropertyScopeInput,
+            mScope: scope,
             mElement: kAudioObjectPropertyElementMain
         )
         var size: UInt32 = 0
@@ -163,6 +346,10 @@ public enum AudioDevices {
         return buffers.reduce(0) { $0 + Int($1.mNumberChannels) }
     }
 
+    private static func isDeviceRunningSomewhere(_ deviceID: AudioDeviceID) -> Bool {
+        integer(deviceID, kAudioDevicePropertyDeviceIsRunningSomewhere) != 0
+    }
+
     private static func device(_ deviceID: AudioDeviceID, isDefault: Bool) -> InputDevice {
         let uid = string(deviceID, kAudioDevicePropertyDeviceUID, fallback: String(deviceID))
         return InputDevice(
@@ -172,7 +359,22 @@ public enum AudioDevices {
             name: string(deviceID, kAudioObjectPropertyName, fallback: "设备 \(deviceID)"),
             manufacturer: string(deviceID, kAudioObjectPropertyManufacturer, fallback: ""),
             transport: transportName(integer(deviceID, kAudioDevicePropertyTransportType)),
-            isDefault: isDefault
+            isDefault: isDefault,
+            isRunningSomewhere: isDeviceRunningSomewhere(deviceID)
+        )
+    }
+
+    private static func outputDevice(_ deviceID: AudioDeviceID, isDefault: Bool) -> OutputDevice {
+        let uid = string(deviceID, kAudioDevicePropertyDeviceUID, fallback: String(deviceID))
+        return OutputDevice(
+            id: uid,
+            uid: uid,
+            deviceID: deviceID,
+            name: string(deviceID, kAudioObjectPropertyName, fallback: "设备 \(deviceID)"),
+            manufacturer: string(deviceID, kAudioObjectPropertyManufacturer, fallback: ""),
+            transport: transportName(integer(deviceID, kAudioDevicePropertyTransportType)),
+            isDefault: isDefault,
+            isRunningSomewhere: isDeviceRunningSomewhere(deviceID)
         )
     }
 
@@ -205,19 +407,24 @@ public enum AudioDevices {
         return value
     }
 
-    private static func transportName(_ code: UInt32) -> String {
+    public static func transportName(_ code: UInt32) -> String {
         switch code {
-        case 0: return "未知"
-        case 0x626C7420: return "内置"       // 'blt '
-        case 0x75736220: return "USB"        // 'usb '
-        case 0x76697274: return "虚拟"       // 'virt'
-        case 0x61676772: return "聚合设备"   // 'aggr'
-        case 0x626C7565: return "蓝牙"       // 'blue'
-        case 0x68646D69: return "HDMI"       // 'hdmi'
-        case 0x64707274: return "DisplayPort" // 'dprt'
-        case 0x74686E64: return "雷雳"       // 'thnd'
-        case 0x61766220: return "AVB"        // 'avb '
-        case 0x61697270: return "AirPlay"    // 'airp'
+        case kAudioDeviceTransportTypeUnknown: return "未知"
+        case kAudioDeviceTransportTypeBuiltIn, 0x626C7420: return "内置"
+        case kAudioDeviceTransportTypeUSB: return "USB"
+        case kAudioDeviceTransportTypeVirtual: return "虚拟"
+        case kAudioDeviceTransportTypeAggregate, 0x61676772: return "聚合设备"
+        case kAudioDeviceTransportTypeBluetooth,
+             kAudioDeviceTransportTypeBluetoothLE: return "蓝牙"
+        case kAudioDeviceTransportTypeHDMI: return "HDMI"
+        case kAudioDeviceTransportTypeDisplayPort: return "DisplayPort"
+        case kAudioDeviceTransportTypeThunderbolt, 0x74686E64: return "雷雳"
+        case kAudioDeviceTransportTypeAVB, 0x61766220: return "AVB"
+        case kAudioDeviceTransportTypeAirPlay: return "AirPlay"
+        case kAudioDeviceTransportTypePCI: return "PCI"
+        case kAudioDeviceTransportTypeFireWire: return "FireWire"
+        case kAudioDeviceTransportTypeContinuityCaptureWired,
+             kAudioDeviceTransportTypeContinuityCaptureWireless: return "连续互通"
         default: return String(format: "%08x", code)
         }
     }
@@ -228,6 +435,7 @@ public enum AudioDevices {
 public final class InputDeviceObserver: @unchecked Sendable {
     private static let selectors: [AudioObjectPropertySelector] = [
         kAudioHardwarePropertyDefaultInputDevice,
+        kAudioHardwarePropertyDefaultOutputDevice,
         kAudioHardwarePropertyDevices,
     ]
 

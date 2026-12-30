@@ -194,6 +194,7 @@ public struct CopilotInsightSnapshot: Equatable, Sendable {
     public var isStreaming: Bool
     public var lastUpdatedMS: Int64
     public var lastTriggerReason: String
+    public var activeSearchStatus: String = ""
 
     public init(
         focus: String = "",
@@ -203,7 +204,8 @@ public struct CopilotInsightSnapshot: Equatable, Sendable {
         interjectionCue: String = "",
         isStreaming: Bool = false,
         lastUpdatedMS: Int64 = 0,
-        lastTriggerReason: String = ""
+        lastTriggerReason: String = "",
+        activeSearchStatus: String = ""
     ) {
         self.focus = focus
         self.subtext = subtext
@@ -213,6 +215,7 @@ public struct CopilotInsightSnapshot: Equatable, Sendable {
         self.isStreaming = isStreaming
         self.lastUpdatedMS = lastUpdatedMS
         self.lastTriggerReason = lastTriggerReason
+        self.activeSearchStatus = activeSearchStatus
     }
 }
 
@@ -221,8 +224,10 @@ public struct CopilotTurn: Equatable, Sendable, Identifiable {
 
     public var id: String
     public var startMS: Int64
+    public var endMS: Int64
     public var role: Role
     public var text: String
+    public var draftTail: String?
     public var translatedText: String?
     public var isFinal: Bool
     public var speakerName: String?
@@ -232,8 +237,10 @@ public struct CopilotTurn: Equatable, Sendable, Identifiable {
     public init(
         id: String = UUID().uuidString,
         startMS: Int64,
+        endMS: Int64? = nil,
         role: Role,
         text: String,
+        draftTail: String? = nil,
         translatedText: String? = nil,
         isFinal: Bool = true,
         speakerName: String? = nil,
@@ -242,8 +249,10 @@ public struct CopilotTurn: Equatable, Sendable, Identifiable {
     ) {
         self.id = id
         self.startMS = startMS
+        self.endMS = endMS ?? startMS
         self.role = role
         self.text = text
+        self.draftTail = draftTail
         self.translatedText = translatedText
         self.isFinal = isFinal
         self.speakerName = speakerName

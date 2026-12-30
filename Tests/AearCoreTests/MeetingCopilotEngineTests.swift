@@ -59,6 +59,104 @@ final class MeetingCopilotEngineTests: XCTestCase {
         return engine
     }
 
+    private actor DelayedToolCall: LLMStreamingTransport {
+        private var continuation: AsyncThrowingStream<LLMStreamEvent, Error>.Continuation?
+        private(set) var count = 0
+
+        func stream(_ request: URLRequest) async throws -> AsyncThrowingStream<String, Error> {
+            throw URLError(.unsupportedURL)
+        }
+
+        func streamEvents(_ request: URLRequest) async throws -> AsyncThrowingStream<LLMStreamEvent, Error> {
+            count += 1
+            let pair = AsyncThrowingStream<LLMStreamEvent, Error>.makeStream()
+            if count == 1 {
+                continuation = pair.continuation
+            } else {
+                pair.continuation.yield(.textDelta("done"))
+                pair.continuation.finish()
+            }
+            return pair.stream
+        }
+
+        func release() {
+            continuation?.yield(.toolCallDelta(index: 0, id: "late", name: "manage_todos",
+                argumentsDelta: #"{"action":"add","task":"late write"}"#))
+            continuation?.yield(.finish(reason: "tool_calls"))
+            continuation?.finish()
+        }
+    }
+
+    func testLateToolCallAfterDisableKeyChangeOrCallerCancellation() async throws {
+        enum Change: CaseIterable { case disable, key, cancel }
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try Store(url: root.appendingPathComponent("test.sqlite3"))
+        for change in Change.allCases {
+            let transport = DelayedToolCall()
+            let engine = MeetingCopilotEngine(workspaceIndexer: WorkspaceIndexer(), store: store, streamingTransport: transport)
+            await engine.configure(brief: nil, userRoleBrief: "", peerLanguageMode: .chinese, settings: settings, apiKey: nil)
+            let send = Task { await engine.sendChatMessage("add a todo") }
+            try await eventually { await transport.count == 1 }
+            switch change {
+            case .disable, .key:
+                var updated = settings
+                updated.enabled = change != .disable
+                await engine.configure(brief: nil, userRoleBrief: "", peerLanguageMode: .chinese,
+                                       settings: updated, apiKey: change == .key ? "new" : nil)
+            case .cancel:
+                send.cancel()
+            }
+            await transport.release()
+            await send.value
+            let count = await transport.count
+            let messages = await engine.currentChatMessages()
+            XCTAssertEqual(count, 1, "\(change)")
+            XCTAssertEqual(messages.last?.isStreaming, false)
+            XCTAssertTrue(try store.manualTodos().isEmpty, "\(change)")
+        }
+    }
+
+    func testMissingOrMismatchedBriefNeverReadsPreviousWorkspace() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try "func invoiceLookup() { return 7134991 }".write(to: root.appendingPathComponent("A.swift"),
+                                                             atomically: true, encoding: .utf8)
+        try "A-only instructions".write(to: root.appendingPathComponent("AGENTS.md"), atomically: true, encoding: .utf8)
+        let index = WorkspaceIndexer()
+        let a = index.index(profile: .init(name: "A", folderPaths: [root.path]))
+        let b = WorkspaceIndexer().index(profile: .init(name: "B", folderPaths: []))
+        let engine = MeetingCopilotEngine(workspaceIndexer: index, store: nil, streamingTransport: Mock())
+        await engine.configure(brief: a, userRoleBrief: "", peerLanguageMode: .chinese, settings: settings, apiKey: nil)
+        await engine.sendChatMessage("invoiceLookup")
+        let initial = await engine.lastBuiltChatSystemPrompt()
+        XCTAssertTrue(initial.contains("A-only instructions"))
+        for brief in [nil, b] {
+            await engine.configure(brief: brief, userRoleBrief: "", peerLanguageMode: .chinese, settings: settings, apiKey: nil)
+            let (updates, sink) = AsyncStream<CopilotInsightSnapshot>.makeStream()
+            await engine.setOnSnapshotUpdate { sink.yield($0) }
+            let history = await engine.currentChatMessages()
+            XCTAssertTrue(history.isEmpty)
+            await engine.ingestTurn(.init(startMS: DayTime.nowMS(), role: .peer, text: "invoiceLookup？"))
+            let auto = await engine.lastBuiltPrompts()
+            XCTAssertFalse(try XCTUnwrap(auto?.user).contains("7134991"))
+            await engine.manualLookupOrAsk("invoiceLookup")
+            let manual = await engine.lastBuiltPrompts()
+            XCTAssertFalse(try XCTUnwrap(manual?.user).contains("7134991"))
+            await engine.setOnSnapshotUpdate(nil)
+            sink.finish()
+            for await update in updates {
+                XCTAssertTrue(update.activeSearchStatus.isEmpty, "No files or meeting store to query")
+            }
+            await engine.sendChatMessage("invoiceLookup")
+            let prompt = await engine.lastBuiltChatSystemPrompt()
+            XCTAssertFalse(prompt.contains("A-only instructions"))
+            XCTAssertFalse(prompt.contains(root.path))
+        }
+    }
+
     private func requestPrompts(_ request: URLRequest) throws -> (system: String, user: String) {
         let body = try JSONSerialization.jsonObject(with: XCTUnwrap(request.httpBody)) as? [String: Any]
         let messages = try XCTUnwrap(body?["messages"] as? [[String: Any]])
@@ -162,6 +260,69 @@ final class MeetingCopilotEngineTests: XCTestCase {
         XCTAssertTrue(empty.isEmpty)
     }
 
+    func testLiveGrepThenReadStreamsStatusAndMergesCitations() async throws {
+        actor Transport: LLMStreamingTransport {
+            var requests: [URLRequest] = []
+
+            func stream(_ request: URLRequest) async throws -> AsyncThrowingStream<String, Error> {
+                throw URLError(.unsupportedURL)
+            }
+
+            func streamEvents(_ request: URLRequest) async throws -> AsyncThrowingStream<LLMStreamEvent, Error> {
+                requests.append(request)
+                let round = requests.count
+                return AsyncThrowingStream { sink in
+                    switch round {
+                    case 1:
+                        sink.yield(.toolCallDelta(index: 0, id: "g", name: "grep",
+                                                  argumentsDelta: #"{"pattern":"graceSeconds"}"#))
+                        sink.yield(.finish(reason: "tool_calls"))
+                    case 2:
+                        sink.yield(.toolCallDelta(index: 0, id: "r", name: "read",
+                                                  argumentsDelta: #"{"path":"Policy.swift"}"#))
+                        sink.yield(.finish(reason: "tool_calls"))
+                    default:
+                        sink.yield(.textDelta("[FOCUS]超时"))
+                        sink.yield(.textDelta("[EVIDENCE]宽限 15 秒[REPLY_A]确认 | 15 秒[CUE]现在"))
+                        sink.yield(.finish(reason: "stop"))
+                    }
+                    sink.finish()
+                }
+            }
+        }
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let index = WorkspaceIndexer()
+        let brief = index.index(profile: .init(name: "Policy", folderPaths: [root.path]))
+        try "let graceSeconds = 15".write(to: root.appendingPathComponent("Policy.swift"), atomically: true, encoding: .utf8)
+        let transport = Transport()
+        let engine = MeetingCopilotEngine(workspaceIndexer: index, store: nil, streamingTransport: transport)
+        await engine.configure(brief: brief, userRoleBrief: "", peerLanguageMode: .chinese, settings: settings, apiKey: nil)
+        let (updates, sink) = AsyncStream<CopilotInsightSnapshot>.makeStream()
+        await engine.setOnSnapshotUpdate { sink.yield($0) }
+        await engine.manualLookupOrAsk("宽限多久？")
+        sink.finish()
+        var events = [CopilotInsightSnapshot]()
+        for await value in updates { events.append(value) }
+        XCTAssertTrue(events.contains { $0.isStreaming && $0.activeSearchStatus.contains("grep") && $0.activeSearchStatus.contains("graceSeconds") })
+        XCTAssertTrue(events.contains { $0.activeSearchStatus.contains("read Policy.swift") })
+        XCTAssertTrue(events.contains { $0.isStreaming && $0.focus == "超时" && $0.evidence == nil })
+        let final = try XCTUnwrap(events.last)
+        XCTAssertFalse(final.isStreaming)
+        XCTAssertEqual(final.activeSearchStatus, "")
+        XCTAssertEqual(final.evidence?.citations, ["Policy.swift:1", "Policy.swift:1-1"])
+        XCTAssertEqual(final.interjectionCue, "现在")
+        let requests = await transport.requests
+        XCTAssertEqual(requests.count, 3)
+        let bodies = try requests.map { try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap($0.httpBody)) as? [String: Any]) }
+        XCTAssertEqual((bodies.first?["tools"] as? [Any])?.count, 2)
+        XCTAssertNil(bodies.last?["tools"])
+        let messages = try XCTUnwrap(bodies.last?["messages"] as? [[String: Any]])
+        XCTAssertEqual(messages.compactMap { $0["tool_call_id"] as? String }, ["g", "r"])
+        XCTAssertTrue((messages.last?["content"] as? String)?.contains("graceSeconds = 15") == true)
+    }
+
     func testLocalEvidence() async throws {
         let root = URL(fileURLWithPath: "/tmp/earpiece-copilot-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
@@ -183,8 +344,18 @@ final class MeetingCopilotEngineTests: XCTestCase {
         await engine.configure(brief: brief, userRoleBrief: "财务", peerLanguageMode: .chinese,
                                settings: settings, apiKey: nil)
         for manual in [false, true] {
+            let (stream, sink) = AsyncStream<CopilotInsightSnapshot>.makeStream()
+            await engine.setOnSnapshotUpdate { sink.yield($0) }
             if manual { await engine.manualLookupOrAsk("invoiceLookup") }
             else { await engine.ingestTurn(.init(startMS: DayTime.nowMS(), role: .peer, text: "invoiceLookup？")) }
+            await engine.setOnSnapshotUpdate(nil)
+            sink.finish()
+            var updates = [CopilotInsightSnapshot]()
+            for await event in stream { updates.append(event) }
+            XCTAssertEqual(updates.first?.activeSearchStatus, "正在查询本地资料…")
+            XCTAssertTrue(updates.first?.isStreaming == true)
+            XCTAssertTrue(updates.dropFirst().first?.activeSearchStatus.isEmpty == true)
+            XCTAssertTrue(updates.last?.activeSearchStatus.isEmpty == true)
             let prompts = await engine.lastBuiltPrompts()
             let user = try XCTUnwrap(prompts?.user)
             XCTAssertTrue(user.contains("<retrieved_evidence>"))
@@ -194,6 +365,8 @@ final class MeetingCopilotEngineTests: XCTestCase {
             XCTAssertGreaterThanOrEqual(snapshot.evidence?.citations.count ?? 0, 2)
         }
 
+        let directRequests = await mock.requests
+        XCTAssertEqual(directRequests.count, 2)
         let question = "刚才那个人说的啥意思"
         XCTAssertTrue(index.search(query: question).isEmpty)
         await engine.resetSession()

@@ -164,6 +164,16 @@ final class MeetingParticipantTests: XCTestCase {
         let decoded = try JSONDecoder().decode(AppSettings.self, from: JSONEncoder().encode(settings))
         XCTAssertEqual(decoded.userNameAliases, settings.userNameAliases)
         XCTAssertFalse(decoded.autoLearnMeetingVoiceprints)
+
+        // Effective aliases fall back to system user name only when user left aliases blank.
+        XCTAssertEqual(
+            SelfMentionDetector.effectiveAliases("", fallbackSelfSpeakerName: nil, systemFallbacks: ["Four"]),
+            ["Four"]
+        )
+        XCTAssertEqual(
+            SelfMentionDetector.effectiveAliases("建明", fallbackSelfSpeakerName: nil, systemFallbacks: ["Four"]),
+            ["建明"]
+        )
     }
 
     private actor Mock: LLMStreamingTransport {

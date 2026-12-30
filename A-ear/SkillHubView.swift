@@ -31,10 +31,37 @@ struct SkillHubContent: View {
     @ObservedObject var recorder: RecorderController
     @ObservedObject var transcript: TranscriptController
 
+    @State private var copiedDSHCommand = false
     @State private var draftSkill = ""
     @State private var copiedSkill = false
     @State private var savedFeedback = false
     @State private var showAdvancedPaths = false
+    @State private var mcpStatusMessage: String?
+    @State private var mcpStatusIsError = false
+    @State private var isInstallingMCP = false
+    @State private var copiedMCPJSON = false
+    @State private var showMCPDetails = false
+
+    private var mcpExecutablePath: String {
+        let preferred = "/Applications/Earpiece.app/Contents/MacOS/Earpiece"
+        if FileManager.default.isExecutableFile(atPath: preferred) {
+            return preferred
+        }
+        return Bundle.main.executablePath ?? preferred
+    }
+
+    private var mcpJSONSnippet: String {
+        """
+        {
+          "mcpServers": {
+            "earpiece": {
+              "command": "\(mcpExecutablePath)",
+              "args": ["--mcp-server"]
+            }
+          }
+        }
+        """
+    }
 
     private var hasUnsavedChanges: Bool {
         draftSkill != recorder.activeSkillMarkdown
@@ -42,6 +69,9 @@ struct SkillHubContent: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
+            dshPluginCard
+            mcpServerCard
+
             GlassCard(cornerRadius: 16, padding: 20) {
                 VStack(alignment: .leading, spacing: 14) {
                     HStack {
@@ -249,5 +279,248 @@ struct SkillHubContent: View {
     private func copy(_ text: String) {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(text, forType: .string)
+    }
+
+    private var dshPluginCard: some View {
+        let command = "dsh plugin --profile web add -w @vibeinging/dsh-earpiece"
+        return GlassCard(cornerRadius: 16, padding: 20) {
+            VStack(alignment: .leading, spacing: 14) {
+                Text("DSH 插件 · 给 DeepSeek Harness 装上本地耳朵")
+                    .font(AearFont.cardTitle)
+                Text("在终端运行下方命令，DSH 就能读取本机的实时转写和历史纪要，勾选耳返待办。配合 dsh-session-teams，还能把任务分给多个窗口并行处理。")
+                    .font(AearFont.callout)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Text(verbatim: command)
+                    .font(AearFont.mono)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+                Button {
+                    copy(command)
+                    copiedDSHCommand = true
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) { copiedDSHCommand = false }
+                } label: {
+                    Label(copiedDSHCommand ? "已复制" : "一键复制安装命令",
+                          systemImage: copiedDSHCommand ? "checkmark" : "doc.on.doc")
+                        .font(AearFont.calloutMedium)
+                        .foregroundStyle(copiedDSHCommand ? AearTheme.pineGreen : AearTheme.cerulean)
+                        .padding(.horizontal, 13)
+                        .padding(.vertical, 9)
+                        .background(AearTheme.ceruleanSoft, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                }
+                .buttonStyle(.plain)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    // MARK: - MCP Server Integration Card
+
+    private let mcpToolLabels = [
+        "read_live_transcript",
+        "search_meetings",
+        "read_meeting",
+        "search_by_speaker",
+        "manage_todos",
+        "manage_notes",
+        "update_meeting_summary",
+        "calendar",
+        "schedule_reminder",
+    ]
+
+    private var mcpServerCard: some View {
+        GlassCard(cornerRadius: 16, padding: 20) {
+            VStack(alignment: .leading, spacing: 14) {
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack(spacing: 8) {
+                        Text("MCP Server · 一键接入 Codex / Claude Code / Cursor")
+                            .font(AearFont.cardTitle)
+                        Text("9 个工具")
+                            .font(AearFont.metaMedium)
+                            .foregroundStyle(AearTheme.cerulean)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 2)
+                            .background(AearTheme.ceruleanSoft, in: Capsule())
+                    }
+                    Text("将耳返以标准 stdio JSON-RPC 2.0 MCP Server 暴露给外部编码与办公 Agent：实时读取进行中的会议原话、跨会议检索、按人查原话、直接写入待办/速记/日历与系统提醒（修改实时同步回本窗口）。")
+                        .font(AearFont.callout)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                HStack(spacing: 10) {
+                    Button {
+                        installMCP(for: .codex)
+                    } label: {
+                        HStack(spacing: 6) {
+                            if isInstallingMCP {
+                                ProgressView().controlSize(.mini)
+                            } else {
+                                Image(systemName: "terminal.fill")
+                                    .font(.system(size: 12))
+                            }
+                            Text("一键接入 Codex")
+                                .font(AearFont.calloutMedium)
+                        }
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 15)
+                        .padding(.vertical, 9)
+                        .background(AearTheme.cerulean, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(isInstallingMCP)
+
+                    Button {
+                        installMCP(for: .claudeCode)
+                    } label: {
+                        Label("接入 Claude Code", systemImage: "sparkles")
+                            .font(AearFont.calloutMedium)
+                            .padding(.horizontal, 13)
+                            .padding(.vertical, 9)
+                            .background(Color.primary.opacity(0.055), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(AearTheme.glassBorder, lineWidth: 1))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(isInstallingMCP)
+
+                    Button {
+                        copy(mcpJSONSnippet)
+                        copiedMCPJSON = true
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) { copiedMCPJSON = false }
+                    } label: {
+                        Label(copiedMCPJSON ? "已复制 JSON" : "复制通用 MCP JSON", systemImage: copiedMCPJSON ? "checkmark" : "doc.on.doc")
+                            .font(AearFont.calloutMedium)
+                            .foregroundStyle(copiedMCPJSON ? AearTheme.pineGreen : Color.primary)
+                            .padding(.horizontal, 13)
+                            .padding(.vertical, 9)
+                            .background(Color.primary.opacity(0.055), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(AearTheme.glassBorder, lineWidth: 1))
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                if let mcpStatusMessage {
+                    HStack(spacing: 6) {
+                        Image(systemName: mcpStatusIsError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
+                            .foregroundStyle(mcpStatusIsError ? AearTheme.coralAmber : AearTheme.pineGreen)
+                        Text(mcpStatusMessage)
+                            .font(AearFont.callout)
+                            .foregroundStyle(.secondary)
+                            .textSelection(.enabled)
+                    }
+                }
+
+                DisclosureGroup("查看 MCP 启动命令与工具列表", isExpanded: $showMCPDetails) {
+                    VStack(alignment: .leading, spacing: 10) {
+                        infoRow("Stdio 命令", "\(mcpExecutablePath) --mcp-server")
+                        Text("已暴露工具：" + mcpToolLabels.joined(separator: " · "))
+                            .font(AearFont.mono)
+                            .foregroundStyle(.secondary)
+                            .textSelection(.enabled)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Text(mcpJSONSnippet)
+                            .font(AearFont.mono)
+                            .textSelection(.enabled)
+                            .padding(10)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    }
+                    .padding(.top, 6)
+                }
+                .font(AearFont.meta)
+                .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private enum MCPTarget {
+        case codex
+        case claudeCode
+    }
+
+    private func installMCP(for target: MCPTarget) {
+        let exe = mcpExecutablePath
+        isInstallingMCP = true
+        mcpStatusMessage = nil
+        mcpStatusIsError = false
+
+        Task.detached(priority: .userInitiated) {
+            let home = NSHomeDirectory()
+            let candidates: [String]
+            let displayName: String
+            switch target {
+            case .codex:
+                displayName = "Codex"
+                candidates = [
+                    "/opt/homebrew/bin/codex",
+                    "/usr/local/bin/codex",
+                    "\(home)/.local/bin/codex",
+                    "\(home)/.npm-global/bin/codex",
+                ]
+            case .claudeCode:
+                displayName = "Claude Code"
+                candidates = [
+                    "/opt/homebrew/bin/claude",
+                    "/usr/local/bin/claude",
+                    "\(home)/.local/bin/claude",
+                    "\(home)/.npm-global/bin/claude",
+                ]
+            }
+
+            guard let cliPath = candidates.first(where: { FileManager.default.isExecutableFile(atPath: $0) }) else {
+                await MainActor.run {
+                    self.isInstallingMCP = false
+                    self.mcpStatusIsError = true
+                    self.mcpStatusMessage = "未在本机找到 \(displayName) 命令行；可点击「复制通用 MCP JSON」手动粘贴配置。"
+                }
+                return
+            }
+
+            func runCLI(_ args: [String]) -> (status: Int32, stderr: String) {
+                let proc = Process()
+                proc.executableURL = URL(fileURLWithPath: cliPath)
+                proc.arguments = args
+                let errPipe = Pipe()
+                proc.standardOutput = Pipe()
+                proc.standardError = errPipe
+                do {
+                    try proc.run()
+                    proc.waitUntilExit()
+                    let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+                    return (proc.terminationStatus, String(decoding: errData, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines))
+                } catch {
+                    return (-1, error.localizedDescription)
+                }
+            }
+
+            switch target {
+            case .codex:
+                _ = runCLI(["mcp", "remove", "earpiece"])
+                let res = runCLI(["mcp", "add", "earpiece", "--", exe, "--mcp-server"])
+                await MainActor.run {
+                    self.isInstallingMCP = false
+                    if res.status == 0 {
+                        self.mcpStatusIsError = false
+                        self.mcpStatusMessage = "已成功接入 Codex MCP（server 名称：earpiece，重启或新开 Codex 会话即可生效）。"
+                    } else {
+                        self.mcpStatusIsError = true
+                        self.mcpStatusMessage = "接入 Codex 失败：\(res.stderr.isEmpty ? "exit \(res.status)" : res.stderr)"
+                    }
+                }
+            case .claudeCode:
+                _ = runCLI(["mcp", "remove", "-s", "user", "earpiece"])
+                let res = runCLI(["mcp", "add", "-s", "user", "earpiece", "--", exe, "--mcp-server"])
+                await MainActor.run {
+                    self.isInstallingMCP = false
+                    if res.status == 0 {
+                        self.mcpStatusIsError = false
+                        self.mcpStatusMessage = "已成功接入 Claude Code MCP（user scope：earpiece）。"
+                    } else {
+                        self.mcpStatusIsError = true
+                        self.mcpStatusMessage = "接入 Claude Code 失败：\(res.stderr.isEmpty ? "exit \(res.status)" : res.stderr)"
+                    }
+                }
+            }
+        }
     }
 }

@@ -1,141 +1,11 @@
 import AVFoundation
 import AearAudio
 import AearCore
+import CoreAudio
 import Foundation
-import Network
 import XCTest
 
 final class EndToEndFeatureTests: XCTestCase {
-    func testLanSyncServerEndToEndSecurityAndUpload() throws {
-        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("aear-e2e-lan-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: tmp) }
-
-        let pairingCode = LanSecurity.generatePairingCode()
-        let readyExp = expectation(description: "server ready")
-        let chunkExp = expectation(description: "chunk received")
-        var serverPort: UInt16 = 0
-        var receivedChunk: LanSyncServer.IncomingChunk?
-
-        let server = LanSyncServer(
-            pairingCode: pairingCode,
-            advertiseBonjour: false,
-            isRecordingProvider: { true },
-            destinationRoot: { _ in tmp.appendingPathComponent("lan-recv", isDirectory: true) },
-            onChunk: { chunk in
-                receivedChunk = chunk
-                chunkExp.fulfill()
-            }
-        )
-        server.start { port in
-            serverPort = port
-            readyExp.fulfill()
-        }
-        defer { server.stop() }
-        wait(for: [readyExp], timeout: 5)
-        XCTAssertGreaterThan(serverPort, 0)
-
-        func sendTLS(code: String, payload: Data) -> String? {
-            let q = DispatchQueue(label: "e2e.tls")
-            let sem = DispatchSemaphore(value: 0)
-            var out: String?
-            let conn = NWConnection(
-                host: .ipv4(.loopback),
-                port: NWEndpoint.Port(rawValue: serverPort)!,
-                using: LanSecurity.makeTLSParameters(pairingCode: code)
-            )
-            conn.stateUpdateHandler = { state in
-                switch state {
-                case .ready:
-                    conn.send(content: payload, completion: .contentProcessed { err in
-                        if err != nil { conn.cancel(); sem.signal(); return }
-                        conn.receive(minimumIncompleteLength: 1, maximumLength: 4096) { data, _, _, _ in
-                            out = data.map { String(decoding: $0, as: UTF8.self) }
-                            conn.cancel()
-                            sem.signal()
-                        }
-                    })
-                case .failed, .cancelled:
-                    sem.signal()
-                default:
-                    break
-                }
-            }
-            conn.start(queue: q)
-            _ = sem.wait(timeout: .now() + 4)
-            return out
-        }
-
-        // 1. Authenticated GET /health reports recording:true
-        let health = sendTLS(code: pairingCode, payload: Data("GET /health HTTP/1.1\r\nHost: aear.local\r\nConnection: close\r\n\r\n".utf8))
-        XCTAssertEqual(health?.contains("\"recording\":true"), true)
-
-        // 2. Valid M4A upload with HMAC-SHA256 succeeds (200 OK)
-        var validM4A = Data([0x00, 0x00, 0x00, 0x18])
-        validM4A.append(Data("ftypM4A ".utf8))
-        validM4A.append(Data(repeating: 0x55, count: 256))
-        let ts = String(Int64(Date().timeIntervalSince1970))
-        let nonce1 = "0123456789abcdef0123456789abcdef"
-        let startMS = String(DayTime.nowMS())
-        let durMS = "60000"
-        let sig1 = LanSecurity.signRequest(
-            pairingCode: pairingCode, method: "POST", path: "/upload",
-            timestamp: ts, nonce: nonce1, startMS: startMS, durationMS: durMS, fileExt: "m4a", body: validM4A
-        )
-        var uploadReq = Data([
-            "POST /upload HTTP/1.1",
-            "Host: aear.local",
-            "Content-Length: \(validM4A.count)",
-            "X-Start-MS: \(startMS)",
-            "X-Duration-MS: \(durMS)",
-            "X-Device: Apple%20Watch",
-            "X-File-Ext: m4a",
-            "X-Timestamp: \(ts)",
-            "X-Nonce: \(nonce1)",
-            "X-Signature: \(sig1)",
-            "Connection: close",
-            "",
-            "",
-        ].joined(separator: "\r\n").utf8)
-        uploadReq.append(validM4A)
-
-        let upResp = sendTLS(code: pairingCode, payload: uploadReq)
-        XCTAssertEqual(upResp?.contains("200 OK"), true)
-        wait(for: [chunkExp], timeout: 3)
-        XCTAssertEqual(receivedChunk?.deviceName, "Apple Watch")
-
-        // 3. Replay attack (same nonce) rejected with 401 replay
-        let replayResp = sendTLS(code: pairingCode, payload: uploadReq)
-        XCTAssertEqual(replayResp?.contains("401 Unauthorized"), true)
-        XCTAssertEqual(replayResp?.contains("replay"), true)
-
-        // 4. Shell script masquerading as .m4a rejected with 415 audio_format
-        let fakeScript = Data("#!/bin/sh\necho pwned\n".utf8)
-        let nonce2 = "fedcba9876543210fedcba9876543210"
-        let sig2 = LanSecurity.signRequest(
-            pairingCode: pairingCode, method: "POST", path: "/upload",
-            timestamp: ts, nonce: nonce2, startMS: startMS, durationMS: durMS, fileExt: "m4a", body: fakeScript
-        )
-        var badReq = Data([
-            "POST /upload HTTP/1.1",
-            "Host: aear.local",
-            "Content-Length: \(fakeScript.count)",
-            "X-Start-MS: \(startMS)",
-            "X-Duration-MS: \(durMS)",
-            "X-Device: Apple%20Watch",
-            "X-File-Ext: m4a",
-            "X-Timestamp: \(ts)",
-            "X-Nonce: \(nonce2)",
-            "X-Signature: \(sig2)",
-            "Connection: close",
-            "",
-            "",
-        ].joined(separator: "\r\n").utf8)
-        badReq.append(fakeScript)
-        let badResp = sendTLS(code: pairingCode, payload: badReq)
-        XCTAssertEqual(badResp?.contains("415 Unsupported Media Type"), true)
-    }
-
     func testDualTrackStereoWriteCompressAndSplitIsolation() throws {
         let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("aear-e2e-dual-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
@@ -446,6 +316,94 @@ final class EndToEndFeatureTests: XCTestCase {
         )
         let pickedWiredDefault = AudioDevices.preferredAutomaticInput(from: [usbMic, builtInDefault])
         XCTAssertEqual(pickedWiredDefault?.uid, "blt-1")
+    }
+
+    func testSystemAudioTapAggregateNeverHijacksBluetoothMicrophone() {
+        XCTAssertEqual(AudioDevices.transportName(kAudioDeviceTransportTypeAggregate), "聚合设备")
+        XCTAssertEqual(AudioDevices.transportName(kAudioDeviceTransportTypeBuiltIn), "内置")
+        XCTAssertEqual(AudioDevices.transportName(kAudioDeviceTransportTypeBluetoothLE), "蓝牙")
+
+        let djiMic = InputDevice(
+            id: "4C-43-F6-41-A5-D6:input",
+            uid: "4C-43-F6-41-A5-D6:input",
+            deviceID: 132,
+            name: "DJI Mic Mini-41A5D6",
+            manufacturer: "DJI",
+            transport: "蓝牙",
+            isDefault: true
+        )
+        let tapWithRawHex = InputDevice(
+            id: "com.four.aear.systap.test-1",
+            uid: "com.four.aear.systap.test-1",
+            deviceID: 185,
+            name: "A-ear System Audio",
+            manufacturer: "Apple Inc.",
+            transport: "67727570",
+            isDefault: false
+        )
+        let tapWithAggregateLabel = InputDevice(
+            id: "com.four.aear.systap.test-2",
+            uid: "com.four.aear.systap.test-2",
+            deviceID: 186,
+            name: "A-ear System Audio",
+            manufacturer: "Apple Inc.",
+            transport: "聚合设备",
+            isDefault: false
+        )
+        let unknownDriver = InputDevice(
+            id: "unknown-driver",
+            uid: "unknown-driver",
+            deviceID: 190,
+            name: "Mystery Virtual Driver",
+            manufacturer: "ThirdParty",
+            transport: "未知",
+            isDefault: false
+        )
+
+        XCTAssertTrue(tapWithRawHex.isVirtual)
+        XCTAssertTrue(tapWithAggregateLabel.isVirtual)
+        XCTAssertEqual(AudioDevices.preferredAutomaticInput(from: [djiMic, tapWithRawHex])?.uid, djiMic.uid)
+        XCTAssertEqual(AudioDevices.preferredAutomaticInput(from: [djiMic, tapWithAggregateLabel])?.uid, djiMic.uid)
+        XCTAssertEqual(AudioDevices.preferredAutomaticInput(from: [djiMic, unknownDriver])?.uid, djiMic.uid)
+    }
+
+    func testInCallAutoMicAndWirelessMicOutputHijackDetection() {
+        let usbMic = InputDevice(
+            id: "usb-1", uid: "usb-1", deviceID: 10,
+            name: "MN108", manufacturer: "Anker", transport: "USB", isDefault: false, isRunningSomewhere: false
+        )
+        let airPods = InputDevice(
+            id: "bt-ap", uid: "bt-ap", deviceID: 20,
+            name: "AirPods Pro", manufacturer: "Apple", transport: "蓝牙", isDefault: true, isRunningSomewhere: true
+        )
+        let djiMic = InputDevice(
+            id: "bt-dji", uid: "4C-43-F6-41-A5-D6:input", deviceID: 132,
+            name: "DJI Mic Mini-41A5D6", manufacturer: "DJI", transport: "蓝牙", isDefault: true, isRunningSomewhere: false
+        )
+
+        // During an active call, follow the Bluetooth headset actively capturing call audio.
+        XCTAssertEqual(AudioDevices.preferredAutomaticInput(from: [airPods, usbMic], inCall: true)?.uid, airPods.uid)
+        // Dedicated wireless lavalier mic is respected even outside calls.
+        XCTAssertEqual(AudioDevices.preferredAutomaticInput(from: [djiMic, usbMic], inCall: false)?.uid, djiMic.uid)
+
+        // Wireless mic dummy HFP output should never win over a real Mac speaker.
+        let djiFakeOut = OutputDevice(
+            id: "4C-43-F6-41-A5-D6:output", uid: "4C-43-F6-41-A5-D6:output", deviceID: 126,
+            name: "DJI Mic Mini-41A5D6", manufacturer: "DJI", transport: "蓝牙", isDefault: true
+        )
+        let macSpeaker = OutputDevice(
+            id: "BuiltInSpeakerDevice", uid: "BuiltInSpeakerDevice", deviceID: 105,
+            name: "Mac mini扬声器", manufacturer: "Apple", transport: "内置", isDefault: false
+        )
+        let hdmiMonitor = OutputDevice(
+            id: "hdmi-1", uid: "hdmi-1", deviceID: 51,
+            name: "DELL U2414H", manufacturer: "Dell", transport: "HDMI", isDefault: false
+        )
+        XCTAssertTrue(djiFakeOut.isWirelessMicReceiver)
+        XCTAssertEqual(
+            AudioDevices.preferredAutomaticOutput(from: [djiFakeOut, hdmiMonitor, macSpeaker])?.uid,
+            macSpeaker.uid
+        )
     }
 
     func testMeetingDetectorIgnoresNonCallSystemDaemons() {

@@ -16,33 +16,24 @@
 	<string>$(PRODUCT_NAME)</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
-	<key>EarpieceUpdateRepository</key>
-	<string>vibeinging/Earpiece</string>
 	<key>CFBundleShortVersionString</key>
 	<string>$(MARKETING_VERSION)</string>
 	<key>CFBundleVersion</key>
 	<string>$(CURRENT_PROJECT_VERSION)</string>
+	<key>EarpieceUpdateRepository</key>
+	<string>vibeinging/Earpiece</string>
 	<key>LSHasLocalizedDisplayName</key>
 	<true/>
 	<key>LSUIElement</key>
 	<true/>
-	<key>NSAppTransportSecurity</key>
-	<dict>
-		<key>NSAllowsLocalNetworking</key>
-		<true/>
-	</dict>
 	<key>NSAudioCaptureUsageDescription</key>
 	<string>耳返在你开启「同时录制电脑系统声音」或检测到腾讯会议、飞书会议时，采集电脑播放的对方声音用于本机转写。</string>
-	<key>NSBonjourServices</key>
-	<array>
-		<string>_earpiece._tcp</string>
-	</array>
 	<key>NSCalendarsFullAccessUsageDescription</key>
 	<string>耳返读取本机日历中的会议标题与参会人，自动标注时间轴上的会议名称并提供说话人快捷选项，不上云。</string>
-	<key>NSLocalNetworkUsageDescription</key>
-	<string>耳返通过局域网接收来自你 iPhone 与 Apple Watch 的录音块，全在本机处理，不上传云端。</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>耳返在你开启录音时录下周围的声音，用于本机转写和总结。</string>
+	<key>NSRemindersFullAccessUsageDescription</key>
+	<string>耳返在你要求创建定时待办提醒时写入系统「提醒事项」，由系统按时提醒你。</string>
 	<key>NSSpeechRecognitionUsageDescription</key>
 	<string>耳返用系统自带的语音识别在本机把录音转成文字。</string>
 </dict>

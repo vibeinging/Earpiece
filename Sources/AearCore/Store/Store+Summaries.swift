@@ -40,7 +40,7 @@ public struct ActionItem: Codable, Equatable, Hashable, Sendable, Identifiable {
     }
 }
 
-/// A user-created manual todo item persisted locally alongside AI-extracted action items.
+/// A user-created or AI-agent-created todo item persisted locally alongside AI-extracted action items.
 public struct ManualTodoRecord: Codable, Equatable, Hashable, Sendable, Identifiable {
     public var id: String
     public var task: String
@@ -48,6 +48,8 @@ public struct ManualTodoRecord: Codable, Equatable, Hashable, Sendable, Identifi
     public var day: String
     public var createdMS: Int64
     public var isDone: Bool
+    public var sourceTitle: String?
+    public var conversationStartMS: Int64?
 
     public init(
         id: String = UUID().uuidString,
@@ -55,7 +57,9 @@ public struct ManualTodoRecord: Codable, Equatable, Hashable, Sendable, Identifi
         owner: String = "我",
         day: String = DayTime.dayKey(for: Date()),
         createdMS: Int64 = DayTime.nowMS(),
-        isDone: Bool = false
+        isDone: Bool = false,
+        sourceTitle: String? = nil,
+        conversationStartMS: Int64? = nil
     ) {
         self.id = id
         self.task = task
@@ -63,6 +67,8 @@ public struct ManualTodoRecord: Codable, Equatable, Hashable, Sendable, Identifi
         self.day = day
         self.createdMS = createdMS
         self.isDone = isDone
+        self.sourceTitle = sourceTitle
+        self.conversationStartMS = conversationStartMS
     }
 }
 
@@ -347,39 +353,56 @@ public extension Store {
 
     @discardableResult
     func setActionItemDone(day: String, conversationStartMS: Int64, actionItemID: String, isDone: Bool) throws -> Bool {
-        let summaries = try conversationSummaries(onDay: day)
-        guard var target = summaries.first(where: { $0.conversationStartMS == conversationStartMS }),
-              let idx = target.actionItems.firstIndex(where: { $0.id == actionItemID }) else {
-            return false
+        try updateActionItem(day: day, startMS: conversationStartMS, itemID: actionItemID) { target, idx in
+            target.actionItems[idx].isDone = isDone
         }
-        target.actionItems[idx].isDone = isDone
-        target.updatedMS = DayTime.nowMS()
-        try upsertConversationSummary(target)
-        return true
     }
 
     @discardableResult
     func deleteActionItem(day: String, conversationStartMS: Int64, actionItemID: String) throws -> Bool {
-        let summaries = try conversationSummaries(onDay: day)
-        guard var target = summaries.first(where: { $0.conversationStartMS == conversationStartMS }),
-              let idx = target.actionItems.firstIndex(where: { $0.id == actionItemID }) else {
-            return false
+        try updateActionItem(day: day, startMS: conversationStartMS, itemID: actionItemID) { target, idx in
+            let removed = target.actionItems.remove(at: idx)
+            let trimmedTask = removed.task.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedTask.isEmpty,
+               !target.dismissedActionTasks.contains(where: { ConversationSummaryRecord.tasksMatch($0, trimmedTask) }) {
+                target.dismissedActionTasks.append(trimmedTask)
+            }
         }
-        let removed = target.actionItems.remove(at: idx)
-        let trimmedTask = removed.task.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmedTask.isEmpty,
-           !target.dismissedActionTasks.contains(where: { ConversationSummaryRecord.tasksMatch($0, trimmedTask) }) {
-            target.dismissedActionTasks.append(trimmedTask)
+    }
+
+    private func updateActionItem(
+        day: String, startMS: Int64, itemID: String, change: (inout ConversationSummaryRecord, Int) -> Void
+    ) throws -> Bool {
+        var changed = false
+        try transaction {
+            let summaries = try conversationSummaries(onDay: day)
+            guard var target = summaries.first(where: { $0.conversationStartMS == startMS }),
+                  let idx = target.actionItems.firstIndex(where: { $0.id == itemID }) else { return }
+            change(&target, idx)
+            target.updatedMS = DayTime.nowMS()
+            try Task.checkCancellation()
+            try upsertConversationSummary(target)
+            changed = true
         }
-        target.updatedMS = DayTime.nowMS()
-        try upsertConversationSummary(target)
-        return true
+        return changed
     }
 
     func manualTodos() throws -> [ManualTodoRecord] {
         let rows: [String] = try db.query("SELECT value FROM meta WHERE key = 'manual_todos'", []) { $0.text(0) }
         guard let raw = rows.first, let data = raw.data(using: .utf8) else { return [] }
-        return (try? JSONDecoder().decode([ManualTodoRecord].self, from: data)) ?? []
+        return try JSONDecoder().decode([ManualTodoRecord].self, from: data)
+    }
+
+    /// Acquire the SQLite write lock before reading so other clients cannot overwrite a concurrent edit.
+    func updateManualTodos(_ change: (inout [ManualTodoRecord]) throws -> Void) throws {
+        try transaction {
+            try Task.checkCancellation()
+            let original = try manualTodos()
+            var items = original
+            try change(&items)
+            try Task.checkCancellation()
+            if items != original { try saveManualTodos(items) }
+        }
     }
 
     func saveManualTodos(_ items: [ManualTodoRecord]) throws {

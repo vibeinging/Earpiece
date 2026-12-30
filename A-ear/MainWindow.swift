@@ -14,12 +14,14 @@ enum TimelineSelection: Equatable {
 struct MainWindow: View {
     enum Section: Hashable, CaseIterable {
         case records
+        case chat
         case todos
         case settings
 
         var title: String {
             switch self {
             case .records: return "记录与纪要"
+            case .chat: return "问 AI"
             case .todos: return "待办清单"
             case .settings: return "备战与设置"
             }
@@ -28,6 +30,7 @@ struct MainWindow: View {
         var symbol: String {
             switch self {
             case .records: return "doc.text"
+            case .chat: return "sparkles"
             case .todos: return "checkmark.circle"
             case .settings: return "slider.horizontal.3"
             }
@@ -65,9 +68,13 @@ struct MainWindow: View {
         .ignoresSafeArea(.container, edges: .top)
         .frame(minWidth: 980, minHeight: 640)
         .background(
-            Button("") { showGlobalSearch = true }
-                .keyboardShortcut("k", modifiers: .command)
-                .hidden()
+            Group {
+                Button("") { showGlobalSearch = true }
+                    .keyboardShortcut("k", modifiers: .command)
+                Button("") { section = .chat }
+                    .keyboardShortcut("j", modifiers: .command)
+            }
+            .hidden()
         )
         .sheet(isPresented: $showGlobalSearch) {
             SearchView(
@@ -80,6 +87,11 @@ struct MainWindow: View {
                 onClose: { showGlobalSearch = false }
             )
             .frame(width: 640, height: 540)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: RecorderController.openAudioSettingsNotification)) { _ in
+            section = .settings
+            NSApp.setActivationPolicy(.regular)
+            NSApp.activate(ignoringOtherApps: true)
         }
     }
 
@@ -176,7 +188,9 @@ struct MainWindow: View {
                     .font(.system(size: 14, weight: selected ? .semibold : .regular))
                     .foregroundStyle(selected ? Color.primary : Color.primary.opacity(0.86))
                 Spacer()
-                if item == .todos {
+                if item == .chat && copilot.isAppChatStreaming {
+                    ProgressView().controlSize(.mini)
+                } else if item == .todos {
                     SidebarTodoNavBadge(todoState: transcript.todoState)
                 } else if item == .settings {
                     SidebarUpdateDot(updater: updater)
@@ -207,7 +221,27 @@ struct MainWindow: View {
                 selection: $timelineSelection,
                 inlineFilter: $inlineFilter,
                 openSettings: { section = .settings },
-                openSearch: { showGlobalSearch = true }
+                openSearch: { showGlobalSearch = true },
+                onAskMeeting: { meta, day in
+                    copilot.setFocusedMeeting(.init(
+                        day: day,
+                        conversationStartMS: meta.conversation.startMS,
+                        title: meta.displayTitle,
+                        summary: meta.summary?.summary ?? ""
+                    ))
+                    section = .chat
+                }
+            )
+        case .chat:
+            AppAgentChatView(
+                recorder: recorder,
+                transcript: transcript,
+                copilot: copilot,
+                openSettings: { section = .settings },
+                onJumpToMeeting: { day, startMS in
+                    transcript.jumpToConversation(day: day, conversationStartMS: startMS)
+                    section = .records
+                }
             )
         case .todos:
             TodoListView(
@@ -707,6 +741,52 @@ private struct SidebarFooterStatus: View {
                     onOpenPrivacy: { recorder.openSystemAudioPrivacySettings() }
                 )
             }
+
+            AudioQuickSetupMenu(controller: recorder) {
+                HStack(spacing: 6) {
+                    Image(systemName: recorder.isEffectiveCallMicMuted ? "mic.slash.fill" : "mic.fill")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(
+                            recorder.hasAudioRoutingWarning
+                                ? Color.orange
+                                : (recorder.isEffectiveCallMicMuted ? AearTheme.coralAmber : AearTheme.ceruleanInk(scheme))
+                        )
+                    Text(recorder.isEffectiveCallMicMuted ? "已闭麦" : recorder.displayedInputName)
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+
+                    Text("·")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(AearTheme.secondaryInk(scheme).opacity(0.6))
+
+                    Image(systemName: recorder.isSystemAudioActive ? "headphones" : "speaker.wave.2")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(AearTheme.secondaryInk(scheme))
+                    Text(recorder.displayedOutputName)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(AearTheme.secondaryInk(scheme))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+
+                    Spacer(minLength: 2)
+
+                    Image(systemName: "chevron.up.chevron.down")
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(AearTheme.secondaryInk(scheme).opacity(0.75))
+                }
+                .padding(.horizontal, 9)
+                .padding(.vertical, 6)
+                .background(
+                    recorder.hasAudioRoutingWarning
+                        ? Color.orange.opacity(0.11)
+                        : Color.primary.opacity(scheme == .dark ? 0.06 : 0.045),
+                    in: RoundedRectangle(cornerRadius: 9, style: .continuous)
+                )
+                .contentShape(Rectangle())
+            }
+            .help("麦克风：\(recorder.displayedInputName)\n外放：\(recorder.displayedOutputName)\n点击自动检测或快捷切换")
 
             HStack(spacing: 8) {
                 Button(action: openSettings) {

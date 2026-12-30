@@ -717,7 +717,7 @@ struct InputDeviceMenu<Label: View>: View {
 
     private func deviceButton(_ device: InputDevice) -> some View {
         let selected = controller.settings.inputDeviceUID == device.uid
-        let title = "\(device.name)（\(device.transport)）"
+        let title = "\(device.name)（\(device.transport)）\(device.isRunningSomewhere ? " · 通话中" : "")"
         return Button {
             controller.selectInputDevice(uid: device.uid, name: device.name)
         } label: {
@@ -727,5 +727,135 @@ struct InputDeviceMenu<Label: View>: View {
                 Text(title)
             }
         }
+    }
+}
+
+/// Unified quick-action audio menu mounted in both Stealth HUD and MainWindow sidebar
+/// so users can auto-detect or switch microphone, speaker output, and dual-track capture in 1 click.
+struct AudioQuickSetupMenu<Label: View>: View {
+    @ObservedObject var controller: RecorderController
+    @ViewBuilder var label: () -> Label
+
+    var body: some View {
+        Menu {
+            Button {
+                controller.autoDetectAudioDevices()
+            } label: {
+                SwiftUI.Label("自动检测麦克风与外放", systemImage: "wand.and.stars")
+            }
+
+            Divider()
+
+            Section("麦克风（左轨 · 我）") {
+                let autoName = AudioDevices.preferredAutomaticInput(
+                    from: controller.inputDevices,
+                    inCall: controller.activeMeeting != nil
+                )?.name ?? AudioDevices.defaultInputName
+                Button {
+                    controller.selectInputDevice(uid: nil, name: nil)
+                } label: {
+                    if controller.settings.inputDeviceUID == nil {
+                        SwiftUI.Label("自动检测（\(autoName)）", systemImage: "checkmark")
+                    } else {
+                        Text("自动检测（\(autoName)）")
+                    }
+                }
+
+                ForEach(controller.inputDevices.filter { !$0.isVirtual }) { device in
+                    let selected = controller.settings.inputDeviceUID == device.uid
+                    let title = "\(device.name)（\(device.transport)）\(device.isRunningSomewhere ? " · 通话中" : "")"
+                    Button {
+                        controller.selectInputDevice(uid: device.uid, name: device.name)
+                    } label: {
+                        if selected {
+                            SwiftUI.Label(title, systemImage: "checkmark")
+                        } else {
+                            Text(title)
+                        }
+                    }
+                }
+
+                if controller.isSystemAudioActive {
+                    Button {
+                        controller.toggleCallMicMute()
+                    } label: {
+                        SwiftUI.Label(
+                            controller.isEffectiveCallMicMuted ? "恢复麦克风双轨收音" : "闭麦听会（仅录对方声音）",
+                            systemImage: controller.isEffectiveCallMicMuted ? "mic.fill" : "mic.slash"
+                        )
+                    }
+                }
+            }
+
+            Divider()
+
+            Section("外放设备与对方声音（右轨 · 对方）") {
+                let realOutputs = controller.outputDevices.filter { !$0.isVirtual && !$0.isWirelessMicReceiver }
+                let shownOutputs = realOutputs.isEmpty ? controller.outputDevices.filter { !$0.isVirtual } : realOutputs
+                ForEach(shownOutputs) { out in
+                    let title = "\(out.name)（\(out.transport)）"
+                    Button {
+                        controller.selectOutputDevice(out)
+                    } label: {
+                        if out.isDefault {
+                            SwiftUI.Label(title, systemImage: "checkmark")
+                        } else {
+                            Text(title)
+                        }
+                    }
+                }
+
+                Divider()
+
+                Button {
+                    if controller.isManualSystemAudioOverrideActive {
+                        controller.setManualSystemAudioOverride(false)
+                    }
+                    controller.setSystemAudioMode(.autoInMeeting)
+                } label: {
+                    if controller.settings.systemAudioMode == .autoInMeeting && !controller.isManualSystemAudioOverrideActive {
+                        SwiftUI.Label("通话自动录对方声音（推荐）", systemImage: "checkmark")
+                    } else {
+                        Text("通话自动录对方声音（推荐）")
+                    }
+                }
+
+                Button {
+                    controller.toggleManualSystemAudio()
+                } label: {
+                    if controller.isManualSystemAudioOverrideActive {
+                        SwiftUI.Label("正在录电脑外放（点击关闭）", systemImage: "checkmark")
+                    } else {
+                        Text("立即录电脑外放（讲座/视频）")
+                    }
+                }
+
+                Button {
+                    if controller.isManualSystemAudioOverrideActive {
+                        controller.setManualSystemAudioOverride(false)
+                    }
+                    controller.setSystemAudioMode(.off)
+                } label: {
+                    if controller.settings.systemAudioMode == .off && !controller.isManualSystemAudioOverrideActive {
+                        SwiftUI.Label("仅录麦克风（关闭系统声音）", systemImage: "checkmark")
+                    } else {
+                        Text("仅录麦克风（关闭系统声音）")
+                    }
+                }
+            }
+
+            Divider()
+
+            Button("测试系统声音权限") {
+                controller.testAndAuthorizeSystemAudio()
+            }
+            Button("音频与权限设置…") {
+                controller.openAudioSettingsInApp()
+            }
+        } label: {
+            label()
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
     }
 }

@@ -78,7 +78,7 @@ public struct Conversation: Equatable, Sendable, Identifiable {
 public enum ConversationGrouper {
     /// Silence at least this long between two sentences starts a new conversation.
     public static let defaultGapMS: Int64 = 5 * 60_000
-    /// Shorter gap threshold when switching between Mac and Watch/iPhone recording sources.
+    /// Shorter gap threshold when the recording origin changes.
     public static let deviceSwitchGapMS: Int64 = 2 * 60_000
     /// Minimum silence after a calendar meeting or call ends before auto-summarizing.
     public static let postMeetingGraceMS: Int64 = 30_000
@@ -171,7 +171,7 @@ public enum ConversationGrouper {
     /// 1. Calendar/context windows (forces split across back-to-back meetings, preserves pauses inside one meeting).
     /// 2. Dual-track call/meeting chunks (entering or hanging up a call splits the occasion; if an
     ///    ambient segment collides inside an active call's time span, the call context takes priority).
-    /// 3. Time gap fallback (5 min default; 2 min if switching between Mac and mobile/Watch origin).
+    /// 3. Time gap fallback (5 min default; 2 min when the recording origin changes).
     public static func group(
         _ segments: [SegmentRecord],
         gapMS: Int64 = defaultGapMS,

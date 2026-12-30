@@ -176,13 +176,14 @@ public final class LiveTranscriber: @unchecked Sendable {
     private var lastSpeechHostTime: UInt64 = 0
 
     private static let speechRMSThreshold: Float = 0.004
+    private static let speechContinueRMSThreshold: Float = 0.0022
     private static let machSecondsPerTick: Double = {
         var info = mach_timebase_info_data_t()
         mach_timebase_info(&info)
         guard info.denom > 0 else { return 1e-9 }
         return Double(info.numer) / Double(info.denom) / 1_000_000_000
     }()
-    private static let hangoverTicks: UInt64 = UInt64(2.0 / machSecondsPerTick)
+    private static let hangoverTicks: UInt64 = UInt64(2.5 / machSecondsPerTick)
 
     public init(locale: Locale = Locale(identifier: "zh-CN"), track: LiveUtterance.SpeakerTrack = .mixed) {
         self.currentLocale = locale
@@ -343,7 +344,7 @@ public final class LiveTranscriber: @unchecked Sendable {
     private func runSession(id: UUID, anchorMS: Int64, locale: Locale) async {
         if usesSenseVoice(modelDownloaded: SenseVoiceService.modelIsDownloaded) {
             do {
-                try await runSenseVoiceSession(id: id, anchorMS: anchorMS)
+                try await runSenseVoiceSession(id: id, anchorMS: anchorMS, locale: locale)
                 return
             } catch {
                 guard !Task.isCancelled else { return }
@@ -370,14 +371,19 @@ public final class LiveTranscriber: @unchecked Sendable {
         }
 
         private static let samplesPerMS = 16
-        private static let finalSilence = 450 * samplesPerMS
         private static let maximumLength = 20_000 * samplesPerMS
-        private static let draftInterval = 750 * samplesPerMS
+        private let finalSilence: Int
+        private let draftInterval: Int
         private var samples: [Float] = []
         private var utteranceWallStartMS: Int64 = 0
         private var lastSpeechEndMS: Int64 = 0
         private var trailingSilence = 0
         private var newSpeech = 0
+
+        init(finalSilenceMS: Int = 900, draftIntervalMS: Int = 750) {
+            self.finalSilence = max(160, finalSilenceMS) * Self.samplesPerMS
+            self.draftInterval = max(160, draftIntervalMS) * Self.samplesPerMS
+        }
 
         mutating func append(_ packet: UnsafeBufferPointer<Float>, wallStartMS: Int64) -> [Window] {
             guard let base = packet.baseAddress else { return [] }
@@ -388,7 +394,10 @@ public final class LiveTranscriber: @unchecked Sendable {
                 var count = min(160, packet.count - offset, Self.maximumLength - samples.count)
                 var rms: Float = 0
                 vDSP_rmsqv(base + offset, 1, &rms, vDSP_Length(count))
-                let voiced = rms >= LiveTranscriber.speechRMSThreshold
+                let threshold = samples.isEmpty
+                    ? LiveTranscriber.speechRMSThreshold
+                    : LiveTranscriber.speechContinueRMSThreshold
+                let voiced = rms >= threshold
                 if samples.isEmpty {
                     guard voiced else { offset += count; continue }
                     utteranceWallStartMS = wallStartMS + Int64(offset / Self.samplesPerMS)
@@ -398,13 +407,13 @@ public final class LiveTranscriber: @unchecked Sendable {
                     newSpeech += count
                     lastSpeechEndMS = wallStartMS + Int64((offset + count) / Self.samplesPerMS)
                 } else {
-                    count = min(count, Self.finalSilence - trailingSilence)
+                    count = min(count, finalSilence - trailingSilence)
                     trailingSilence += count
                 }
                 samples.append(contentsOf: UnsafeBufferPointer(start: base + offset, count: count))
                 offset += count
-                let final = trailingSilence >= Self.finalSilence || samples.count >= Self.maximumLength
-                if final || newSpeech >= Self.draftInterval {
+                let final = trailingSilence >= finalSilence || samples.count >= Self.maximumLength
+                if final || newSpeech >= draftInterval {
                     windows.append(Window(samples: samples, startMS: utteranceWallStartMS,
                                           endMS: max(utteranceWallStartMS, lastSpeechEndMS), isFinal: final))
                     newSpeech = 0
@@ -418,12 +427,14 @@ public final class LiveTranscriber: @unchecked Sendable {
         }
     }
 
-    private func runSenseVoiceSession(id: UUID, anchorMS: Int64) async throws {
+    private func runSenseVoiceSession(id: UUID, anchorMS: Int64, locale: Locale) async throws {
         let (stream, continuation) = AsyncStream.makeStream(of: TimedPCM.self, bufferingPolicy: .bufferingNewest(512))
         defer { continuation.finish() }
         guard installStream(id: id, format: AudioSettings.pcmFormat, converter: nil, continuation: continuation)
         else { return }
 
+        let languageHint: SenseVoiceService.LanguageHint =
+            locale.language.languageCode?.identifier.lowercased() == "en" ? .englishPreferred : .chineseEnglish
         var buffer = SenseVoiceBuffer()
         for await packet in stream {
             try Task.checkCancellation()
@@ -434,7 +445,9 @@ public final class LiveTranscriber: @unchecked Sendable {
             }
             for window in windows {
                 try Task.checkCancellation()
-                let result = try await SenseVoiceService.shared.transcribeSamples(window.samples, corrector: currentCorrector)
+                let result = try await SenseVoiceService.shared.transcribeSamples(
+                    window.samples, corrector: currentCorrector, languageHint: languageHint
+                )
                 try Task.checkCancellation()
                 guard !result.isNonSpeech, !TranscriptText.spokenText(result.text).isEmpty else {
                     clearVolatile(sessionID: id)

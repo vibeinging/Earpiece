@@ -4,11 +4,13 @@ import SwiftUI
 
 fileprivate enum TimelineTaggingTarget: Identifiable {
     case segment(SegmentRecord)
+    case turn([SegmentRecord])
     case conversation(Conversation)
 
     var id: String {
         switch self {
         case .segment(let s): return "seg-\(s.id)"
+        case .turn(let segs): return "turn-\(segs.first?.id ?? 0)"
         case .conversation(let c): return "conv-\(c.startMS)"
         }
     }
@@ -27,6 +29,7 @@ struct TranscriptTimelineView: View {
     @Binding var inlineFilter: String
     var openSettings: () -> Void
     var openSearch: () -> Void = {}
+    var onAskMeeting: ((ConversationItemMeta, String) -> Void)? = nil
 
     @State private var taggingTarget: TimelineTaggingTarget?
     @State private var newSpeakerName = ""
@@ -65,12 +68,13 @@ struct TranscriptTimelineView: View {
                                 isPlayerSingleSentence: transcript.player.isSingleSentence,
                                 speakers: transcript.speakers,
                                 hasSelfVoiceprint: transcript.hasSelfVoiceprint,
-                                userAliases: SelfMentionDetector.parseAliases(
+                                userAliases: SelfMentionDetector.effectiveAliases(
                                     recorder.settings.userNameAliases,
                                     fallbackSelfSpeakerName: transcript.speakers.first(where: \.isSelf)?.name
                                 ),
                                 onTagTarget: { taggingTarget = $0 },
-                                onEnrollSelf: { enrollingSpeaker = transcript.ensureSelfSpeaker() }
+                                onEnrollSelf: { enrollingSpeaker = transcript.ensureSelfSpeaker() },
+                                onAskAI: onAskMeeting
                             )
                         } else {
                             TimelineEmptyMessage(
@@ -461,6 +465,8 @@ struct TranscriptTimelineView: View {
         switch target {
         case .segment(let segment):
             transcript.assignSpeaker(speaker, to: segment)
+        case .turn(let segments):
+            transcript.assignSpeaker(speaker, toSegments: segments)
         case .conversation(let conversation):
             transcript.assignSpeaker(speaker, toConversation: conversation)
         }
@@ -508,12 +514,14 @@ private struct ConversationDetailPane: View {
     let userAliases: [String]
     let onTagTarget: (TimelineTaggingTarget) -> Void
     let onEnrollSelf: () -> Void
+    let onAskAI: ((ConversationItemMeta, String) -> Void)?
 
     @State private var copied = false
     @State private var copiedSummary = false
     @State private var isAnnotating = false
     @State private var annotationDraft = ""
     @State private var isTranscriptExpanded = true
+    @AppStorage("earpiece.transcriptParagraphMode") private var paragraphMode = true
 
     private var conversationDay: String {
         meta.conversation.segments.first?.day ?? transcript.day
@@ -647,6 +655,26 @@ private struct ConversationDetailPane: View {
             }
             .buttonStyle(.plain)
             .help(isPinnedToPrep ? "已关联到当前会前备战预设，点击移出" : "把这场会议加入副驾的会前备战知识库")
+
+            // Ask built-in Mini-Pi Agent about this meeting
+            if let onAskAI {
+                Button {
+                    onAskAI(meta, conversationDay)
+                } label: {
+                    HStack(spacing: 4.5) {
+                        Image(systemName: "sparkles")
+                            .font(.system(size: 11.5, weight: .semibold))
+                        Text("问 AI")
+                            .font(.system(size: 12.5, weight: .medium))
+                    }
+                    .foregroundStyle(AearTheme.ceruleanInk(scheme))
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 5.5)
+                    .background(AearTheme.ceruleanTintFill(scheme), in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .help("在主窗口打开「问 AI」并关联本场会议上下文（⌘J）")
+            }
 
             // Generate / Regenerate AI summary pill
             Button {
@@ -1024,51 +1052,99 @@ private struct ConversationDetailPane: View {
     // MARK: - Section 4: Two-Column Bilingual Transcript
 
     private func transcriptSection(attendees: [String]) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
+        let turns = TranscriptTurnGrouper.groupSegments(meta.conversation.segments)
+        return VStack(alignment: .leading, spacing: 10) {
             sectionDivider
 
-            Button {
-                withAnimation(.easeInOut(duration: 0.16)) {
-                    isTranscriptExpanded.toggle()
+            HStack(spacing: 8) {
+                Button {
+                    withAnimation(.easeInOut(duration: 0.16)) {
+                        isTranscriptExpanded.toggle()
+                    }
+                } label: {
+                    HStack(spacing: 7) {
+                        Text("原话逐字稿")
+                            .font(AearFont.sectionTitle)
+                            .foregroundStyle(.primary)
+                        Text(
+                            paragraphMode && turns.count < meta.conversation.segments.count
+                                ? "\(turns.count) 段 · \(meta.conversation.segments.count) 句"
+                                : "\(meta.conversation.segments.count) 句"
+                        )
+                            .font(AearFont.meta)
+                            .foregroundStyle(AearTheme.secondaryInk(scheme))
+                        Image(systemName: isTranscriptExpanded ? "chevron.down" : "chevron.right")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(AearTheme.secondaryInk(scheme))
+                    }
+                    .contentShape(Rectangle())
                 }
-            } label: {
-                HStack(spacing: 7) {
-                    Text("原话逐字稿")
-                        .font(AearFont.sectionTitle)
-                        .foregroundStyle(.primary)
-                    Text("\(meta.conversation.segments.count) 句")
-                        .font(AearFont.meta)
+                .buttonStyle(.plain)
+
+                Spacer()
+
+                if isTranscriptExpanded && turns.count < meta.conversation.segments.count {
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.15)) {
+                            paragraphMode.toggle()
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: paragraphMode ? "text.alignleft" : "list.bullet")
+                                .font(.system(size: 10.5, weight: .medium))
+                            Text(paragraphMode ? "段落聚合" : "逐句明细")
+                                .font(.system(size: 11.5, weight: .medium))
+                        }
                         .foregroundStyle(AearTheme.secondaryInk(scheme))
-                    Image(systemName: isTranscriptExpanded ? "chevron.down" : "chevron.right")
-                        .font(.system(size: 10.5, weight: .semibold))
-                        .foregroundStyle(AearTheme.secondaryInk(scheme))
-                    Spacer()
-                    Label("点击时间回听原声", systemImage: "waveform")
-                        .font(.system(size: 12))
-                        .foregroundStyle(AearTheme.secondaryInk(scheme))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(AearTheme.neutralPillFill(scheme), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .help(paragraphMode ? "当前按发言人段落聚合阅读，点击切换为逐句时间轴明细" : "当前为逐句时间轴明细，点击切回段落聚合阅读")
                 }
-                .padding(.top, 16)
-                .contentShape(Rectangle())
+
+                Label("点击时间回听原声", systemImage: "waveform")
+                    .font(.system(size: 12))
+                    .foregroundStyle(AearTheme.secondaryInk(scheme))
             }
-            .buttonStyle(.plain)
+            .padding(.top, 16)
 
             if isTranscriptExpanded {
                 LazyVStack(alignment: .leading, spacing: 6) {
-                    ForEach(meta.conversation.segments) { segment in
-                        TimelineSentenceRow(
-                            segment: segment,
-                            transcript: transcript,
-                            conversation: meta.conversation,
-                            attendees: attendees,
-                            speakers: speakers,
-                            hasSelfVoiceprint: hasSelfVoiceprint,
-                            userAliases: userAliases,
-                            isPlaying: nowPlayingID == segment.id,
-                            isPlayerPlaying: isPlayerPlaying,
-                            isPlayerSingleSentence: isPlayerSingleSentence,
-                            onTagSegment: { onTagTarget(.segment(segment)) },
-                            onEnrollSelf: onEnrollSelf
-                        )
+                    if paragraphMode {
+                        ForEach(turns) { turn in
+                            TimelineTurnRow(
+                                turn: turn,
+                                transcript: transcript,
+                                attendees: attendees,
+                                speakers: speakers,
+                                hasSelfVoiceprint: hasSelfVoiceprint,
+                                userAliases: userAliases,
+                                nowPlayingID: nowPlayingID,
+                                isPlayerPlaying: isPlayerPlaying,
+                                isPlayerSingleSentence: isPlayerSingleSentence,
+                                onTagTurn: { onTagTarget(.turn(turn.segments)) },
+                                onEnrollSelf: onEnrollSelf
+                            )
+                        }
+                    } else {
+                        ForEach(meta.conversation.segments) { segment in
+                            TimelineSentenceRow(
+                                segment: segment,
+                                transcript: transcript,
+                                conversation: meta.conversation,
+                                attendees: attendees,
+                                speakers: speakers,
+                                hasSelfVoiceprint: hasSelfVoiceprint,
+                                userAliases: userAliases,
+                                isPlaying: nowPlayingID == segment.id,
+                                isPlayerPlaying: isPlayerPlaying,
+                                isPlayerSingleSentence: isPlayerSingleSentence,
+                                onTagSegment: { onTagTarget(.segment(segment)) },
+                                onEnrollSelf: onEnrollSelf
+                            )
+                        }
                     }
                 }
                 .padding(.top, 2)
@@ -1172,25 +1248,74 @@ private struct LiveDetailPane: View {
                     .padding(.vertical, 18)
 
                 LazyVStack(alignment: .leading, spacing: 10) {
-                    if live.isEmpty {
+                    let rawTurns = live.utterances.map { item in
+                        CopilotTurn(
+                            id: item.id.uuidString,
+                            startMS: item.startMS,
+                            endMS: max(item.startMS, item.endMS),
+                            role: item.track == .me ? .me : item.track == .peer ? .peer : .mixed,
+                            text: item.text,
+                            translatedText: item.translatedText,
+                            isFinal: item.isFinal,
+                            speakerName: item.speakerName,
+                            speakerOrigin: item.speakerOrigin
+                        )
+                    }
+                    let coalesced = TranscriptTurnGrouper.coalesceCopilotTurns(rawTurns, maxPauseMS: 4_500, maxChars: 240)
+                    if coalesced.isEmpty {
                         Text("正在监听麦克风 / 通话声音，开口后 1–2 秒内会逐句显示在这里…")
                             .font(AearFont.body)
                             .foregroundStyle(AearTheme.secondaryInk(scheme))
                             .padding(.top, 12)
                     } else {
-                        ForEach(live.utterances) { item in
-                            HStack(alignment: .firstTextBaseline, spacing: 12) {
+                        ForEach(coalesced) { item in
+                            let roleLabel: String = {
+                                if let name = item.speakerName?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {
+                                    return name
+                                }
+                                switch item.role {
+                                case .me: return "我"
+                                case .peer: return "对方"
+                                case .mixed: return "现场"
+                                }
+                            }()
+                            HStack(alignment: .top, spacing: 12) {
                                 Text(DayTime.clockString(forMS: item.startMS))
                                     .font(AearFont.mono)
-                                    .foregroundStyle(item.isFinal ? AearTheme.secondaryInk(scheme) : AearTheme.ceruleanInk(scheme))
+                                    .foregroundStyle((item.isFinal && item.draftTail == nil) ? AearTheme.secondaryInk(scheme) : AearTheme.ceruleanInk(scheme))
                                     .frame(width: 72, alignment: .leading)
-                                Text(item.text)
+                                    .padding(.top, 2)
+
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text(roleLabel)
+                                        .font(.system(size: 13.5, weight: .semibold))
+                                        .foregroundStyle(item.role == .me ? AearTheme.ceruleanInk(scheme) : Color.primary)
+
+                                    Group {
+                                        if let tail = item.draftTail, !tail.isEmpty {
+                                            Text(item.text).foregroundStyle(Color.primary)
+                                                + Text(TranscriptTurnGrouper.paragraphJoinPrefix(after: item.text) + tail)
+                                                    .foregroundStyle(AearTheme.ceruleanInk(scheme))
+                                        } else {
+                                            Text(item.text)
+                                                .foregroundStyle(item.isFinal ? Color.primary : AearTheme.ceruleanInk(scheme))
+                                        }
+                                    }
                                     .font(AearFont.body)
-                                    .foregroundStyle(item.isFinal ? Color.primary : AearTheme.ceruleanInk(scheme))
+                                    .lineSpacing(4)
                                     .textSelection(.enabled)
                                     .frame(maxWidth: .infinity, alignment: .leading)
+
+                                    if let translated = item.translatedText, !translated.isEmpty {
+                                        Text(translated)
+                                            .font(AearFont.callout)
+                                            .foregroundStyle(AearTheme.secondaryInk(scheme))
+                                            .lineSpacing(3.5)
+                                            .textSelection(.enabled)
+                                    }
+                                }
                             }
-                            .padding(.vertical, 4)
+                            .padding(.vertical, 6)
                         }
                     }
                 }
@@ -1313,6 +1438,338 @@ private struct TimelineEmptyMessage: View {
             }
         }
         .padding()
+    }
+}
+
+// MARK: - Grouped Speaker Turn Paragraph Row (Feishu / Otter / Granola UX)
+
+private struct TimelineTurnRow: View {
+    @Environment(\.colorScheme) private var scheme
+    let turn: TranscriptSpeakerTurn
+    let transcript: TranscriptController
+    let attendees: [String]
+    let speakers: [SpeakerRecord]
+    let hasSelfVoiceprint: Bool
+    let userAliases: [String]
+    let nowPlayingID: Int64?
+    let isPlayerPlaying: Bool
+    let isPlayerSingleSentence: Bool
+    let onTagTurn: () -> Void
+    let onEnrollSelf: () -> Void
+
+    @State private var isHovered = false
+
+    private var primary: SegmentRecord { turn.primarySegment }
+    private var isSelfTurn: Bool { turn.isSelf }
+
+    private var activePlayingSegment: SegmentRecord? {
+        guard let nowPlayingID else { return nil }
+        return turn.segments.first(where: { $0.id == nowPlayingID })
+            ?? turn.backchannels.first(where: { $0.id == nowPlayingID })
+    }
+
+    private var isPlayingTurn: Bool { activePlayingSegment != nil }
+
+    private var hasTranslation: Bool {
+        turn.joinedTranslatedText != nil
+    }
+
+    private var hasAIRefined: Bool {
+        turn.segments.contains(where: \.isAIRefined)
+    }
+
+    private var mentionsMe: Bool {
+        guard !isSelfTurn, !userAliases.isEmpty else { return false }
+        return SelfMentionDetector.mentionsSelf(in: turn.joinedDisplayText, aliases: userAliases) != nil
+    }
+
+    private var looksLikeQuestionToMe: Bool {
+        guard !isSelfTurn else { return false }
+        let text = turn.joinedDisplayText
+        return mentionsMe && (text.contains("？") || text.contains("?") || text.contains("吗") || text.contains("吧"))
+    }
+
+    private var paragraphAttributedText: AttributedString {
+        var combined = AttributedString()
+        var previousRaw = ""
+        for seg in turn.segments {
+            let trimmed = seg.displayText.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            if !previousRaw.isEmpty {
+                if TranscriptTurnGrouper.isIncompleteClauseEnding(previousRaw), previousRaw.last == "。" {
+                    if let lastIdx = combined.characters.indices.last {
+                        combined.replaceSubrange(lastIdx..<combined.endIndex, with: AttributedString("，"))
+                    }
+                } else {
+                    let sep = TranscriptTurnGrouper.paragraphJoinPrefix(after: previousRaw)
+                    if !sep.isEmpty {
+                        combined.append(AttributedString(sep))
+                    }
+                }
+            }
+            var slice = AttributedString(trimmed)
+            if nowPlayingID == seg.id {
+                slice.foregroundColor = AearTheme.ceruleanInk(scheme)
+                slice.backgroundColor = AearTheme.cerulean.opacity(scheme == .dark ? 0.24 : 0.13)
+            }
+            combined.append(slice)
+            previousRaw = trimmed
+        }
+        return combined
+    }
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 10) {
+            Button {
+                transcript.play(primary)
+            } label: {
+                Text(DayTime.clockString(forMS: turn.startMS))
+                    .font(AearFont.mono)
+                    .foregroundStyle(isPlayingTurn ? AearTheme.ceruleanInk(scheme) : AearTheme.secondaryInk(scheme))
+                    .monospacedDigit()
+                    .frame(width: 72, alignment: .leading)
+                    .padding(.top, 2)
+            }
+            .buttonStyle(.plain)
+            .help("从这段开始连续播放")
+
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(spacing: 6) {
+                    turnSpeakerHeaderControl
+
+                    if primary.speakerSource == .auto && primary.displaySpeaker != nil {
+                        Text("声纹自动认出")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(AearTheme.secondaryInk(scheme).opacity(0.85))
+                    }
+
+                    if looksLikeQuestionToMe {
+                        TahoeTagPill(text: "问你的", style: .blue)
+                    }
+                    if mentionsMe {
+                        TahoeTagPill(text: "点名我", style: .orange)
+                    }
+                    if hasTranslation {
+                        TahoeTagPill(text: "EN 同传", style: .neutral)
+                    }
+                    if hasAIRefined {
+                        Image(systemName: "sparkles")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(AearTheme.cerulean.opacity(0.75))
+                            .help("本段含 AI 融合纠错内容")
+                    }
+
+                    Spacer(minLength: 4)
+
+                    if isHovered || isPlayingTurn {
+                        if turn.segments.count > 1 {
+                            HStack(spacing: 4) {
+                                ForEach(Array(turn.segments.prefix(4))) { seg in
+                                    let active = nowPlayingID == seg.id
+                                    Button {
+                                        transcript.play(seg)
+                                    } label: {
+                                        Text(String(DayTime.clockString(forMS: seg.startMS).suffix(5)))
+                                            .font(.system(size: 10.5, weight: active ? .semibold : .regular, design: .monospaced))
+                                            .foregroundStyle(active ? AearTheme.ceruleanInk(scheme) : AearTheme.secondaryInk(scheme))
+                                            .padding(.horizontal, 5)
+                                            .padding(.vertical, 1.5)
+                                            .background(
+                                                active ? AearTheme.ceruleanTintFill(scheme) : AearTheme.neutralPillFill(scheme),
+                                                in: Capsule()
+                                            )
+                                    }
+                                    .buttonStyle(.plain)
+                                    .help("跳转到 \(DayTime.clockString(forMS: seg.startMS))：\(seg.displayText.prefix(24))")
+                                }
+                            }
+                        } else {
+                            Button {
+                                transcript.play(primary, onlyThis: true)
+                            } label: {
+                                Image(systemName: isPlayingTurn && isPlayerSingleSentence && isPlayerPlaying
+                                      ? "speaker.wave.2.fill" : "play.circle")
+                                    .font(.system(size: 14, weight: .medium))
+                                    .foregroundStyle(AearTheme.cerulean)
+                            }
+                            .buttonStyle(.plain)
+                            .help("单独听这一句")
+                        }
+                    }
+                }
+
+                Text(paragraphAttributedText)
+                    .font(.system(size: 14.5))
+                    .foregroundStyle(.primary)
+                    .lineSpacing(4.5)
+                    .multilineTextAlignment(.leading)
+                    .textSelection(.enabled)
+
+                if let translation = turn.joinedTranslatedText {
+                    Text(translation)
+                        .font(AearFont.callout)
+                        .foregroundStyle(AearTheme.secondaryInk(scheme))
+                        .lineSpacing(3.5)
+                        .multilineTextAlignment(.leading)
+                        .textSelection(.enabled)
+                        .accessibilityLabel("中文译文，\(translation)")
+                }
+
+                if !turn.backchannels.isEmpty {
+                    HStack(spacing: 6) {
+                        Image(systemName: "bubble.left")
+                            .font(.system(size: 9.5, weight: .medium))
+                            .foregroundStyle(AearTheme.secondaryInk(scheme).opacity(0.7))
+                        ForEach(turn.backchannels) { bc in
+                            let bcActive = nowPlayingID == bc.id
+                            let bcSpeaker = bc.displaySpeaker ?? "对方"
+                            Button {
+                                transcript.play(bc, onlyThis: true)
+                            } label: {
+                                Text("\(bcSpeaker)：\(bc.displayText)")
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(bcActive ? AearTheme.ceruleanInk(scheme) : AearTheme.secondaryInk(scheme).opacity(0.85))
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 2)
+                                    .background(
+                                        bcActive ? AearTheme.ceruleanTintFill(scheme) : AearTheme.subtleFill(scheme),
+                                        in: Capsule()
+                                    )
+                            }
+                            .buttonStyle(.plain)
+                            .help("插话附和（\(DayTime.clockString(forMS: bc.startMS))），点击单独回听")
+                        }
+                    }
+                    .padding(.top, 2)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 9)
+        .background(
+            isPlayingTurn
+                ? AearTheme.ceruleanTintFill(scheme).opacity(0.65)
+                : (isHovered ? AearTheme.subtleFill(scheme).opacity(0.7) : Color.clear),
+            in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+        )
+        .contentShape(Rectangle())
+        .onTapGesture { transcript.play(primary) }
+        .onHover { inside in
+            if isHovered != inside { isHovered = inside }
+        }
+        .id(turn.id)
+        .contextMenu {
+            Button("从这段开始连续播放") { transcript.play(primary) }
+            if turn.segments.count == 1 {
+                Button("单独听这一句") { transcript.play(primary, onlyThis: true) }
+            } else {
+                Menu("跳转到段内单句播放") {
+                    ForEach(turn.segments) { seg in
+                        Button("[\(DayTime.clockString(forMS: seg.startMS))] \(seg.displayText.prefix(24))") {
+                            transcript.play(seg)
+                        }
+                    }
+                }
+            }
+            Divider()
+            Button("拷贝整段话") { copyText(turn.joinedDisplayText) }
+            Button("拷贝带时间戳的原话") { copyText(TranscriptController.formatTurn(turn)) }
+            Divider()
+            Menu("标记这段说话人") {
+                turnSpeakerMenuItems
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var turnSpeakerHeaderControl: some View {
+        if let speaker = primary.displaySpeaker {
+            Menu {
+                if primary.speakerSource == .auto {
+                    Button("确认是「\(speaker)」") {
+                        for seg in turn.segments { transcript.confirmSuggestion(for: seg) }
+                    }
+                    Divider()
+                }
+                turnSpeakerMenuItems
+            } label: {
+                Text(speaker)
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(isSelfTurn ? AearTheme.ceruleanInk(scheme) : Color.primary)
+            }
+            .menuStyle(.button)
+            .buttonStyle(.plain)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .help(primary.speakerSource == .auto ? "声纹自动认出，点击确认或修改这段说话人" : "点击修改这段说话人")
+        } else if let suggested = primary.suggestedSpeaker {
+            HStack(spacing: 4) {
+                Menu {
+                    turnSpeakerMenuItems
+                } label: {
+                    Text("\(suggested)?")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(AearTheme.secondaryInk(scheme))
+                }
+                .menuStyle(.button)
+                .buttonStyle(.plain)
+                .menuIndicator(.hidden)
+
+                Button {
+                    for seg in turn.segments { transcript.confirmSuggestion(for: seg) }
+                } label: {
+                    Image(systemName: "checkmark")
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundStyle(AearTheme.pineGreenInk(scheme))
+                        .frame(width: 16, height: 16)
+                        .background(AearTheme.pineGreenTintFill(scheme), in: Circle())
+                }
+                .buttonStyle(.plain)
+                .help("确认是「\(suggested)」")
+            }
+            .padding(.leading, 8)
+            .padding(.trailing, 4)
+            .padding(.vertical, 2)
+            .background(AearTheme.neutralPillFill(scheme), in: Capsule())
+            .fixedSize()
+        } else if isHovered || isPlayingTurn {
+            Menu {
+                turnSpeakerMenuItems
+            } label: {
+                Label("标注说话人", systemImage: "person.crop.circle.badge.plus")
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(AearTheme.secondaryInk(scheme))
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background(AearTheme.neutralPillFill(scheme), in: Capsule())
+            }
+            .menuStyle(.button)
+            .buttonStyle(.plain)
+            .menuIndicator(.hidden)
+            .fixedSize()
+        }
+    }
+
+    private var turnSpeakerMenuItems: some View {
+        SpeakerMenuItems(
+            attendees: attendees,
+            speakers: speakers,
+            hasSelfVoiceprint: hasSelfVoiceprint,
+            onAssign: { speaker in
+                transcript.assignSpeaker(speaker, toSegments: turn.segments)
+            },
+            onEnrollSelf: onEnrollSelf,
+            onEnsureAttendee: { attendee in
+                transcript.assignSpeaker(transcript.ensureSpeaker(named: attendee), toSegments: turn.segments)
+            },
+            onCreateNew: onTagTurn
+        )
+    }
+
+    private func copyText(_ text: String) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
     }
 }
 

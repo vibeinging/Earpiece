@@ -134,7 +134,7 @@ public final class Store: @unchecked Sendable {
         """,
     ]
 
-    private static let chunkColumns = "id, startMS, durationMS, day, filePath, byteCount, deviceName, droppedFrames, audioState, origin"
+    static let chunkColumns = "id, startMS, durationMS, day, filePath, byteCount, deviceName, droppedFrames, audioState, origin"
 
     public init(url: URL) throws {
         self.url = url
@@ -272,8 +272,7 @@ public final class Store: @unchecked Sendable {
         return rows.first ?? 0
     }
 
-    /// Total covered recording time of a day in milliseconds, merging overlapping intervals
-    /// across simultaneous devices (Mac + Watch/iPhone).
+    /// Total recorded milliseconds for the day, counting overlapping intervals once.
     public func coveredRecordedMS(onDay day: String) throws -> Int64 {
         TranscriptMerger.mergedDurationMS(of: try chunks(onDay: day))
     }
@@ -283,7 +282,7 @@ public final class Store: @unchecked Sendable {
         return Int(rows.first ?? 0)
     }
 
-    private static func read(_ s: SQLiteStatement) -> ChunkRecord {
+    static func read(_ s: SQLiteStatement) -> ChunkRecord {
         ChunkRecord(
             id: s.integer(0),
             startMS: s.integer(1),
@@ -923,6 +922,112 @@ public final class Store: @unchecked Sendable {
                 updatedMS: s.integer(4)
             )
         }
+    }
+
+    /// Aggregates utterance counts per speaker label/ID across non-merged segments (newest/most frequent first).
+    public func speakerUtteranceCounts(sinceDay: String? = nil) throws -> [(label: String, speakerID: String?, count: Int)] {
+        let profileNames = Dictionary(uniqueKeysWithValues: (try? speakers()).map { list in
+            list.map { ($0.id, $0.name) }
+        } ?? [])
+        let sql: String
+        let values: [SQLValue]
+        if let sinceDay, !sinceDay.isEmpty {
+            sql = """
+            SELECT COALESCE(NULLIF(TRIM(speakerLabel), ''), speakerID, ''), speakerID, COUNT(*)
+            FROM segments
+            WHERE mergedIntoID IS NULL AND day >= ?
+              AND (NULLIF(TRIM(speakerLabel), '') IS NOT NULL OR speakerID IS NOT NULL)
+            GROUP BY COALESCE(NULLIF(TRIM(speakerLabel), ''), speakerID, ''), speakerID
+            ORDER BY COUNT(*) DESC
+            LIMIT 80
+            """
+            values = [.text(sinceDay)]
+        } else {
+            sql = """
+            SELECT COALESCE(NULLIF(TRIM(speakerLabel), ''), speakerID, ''), speakerID, COUNT(*)
+            FROM segments
+            WHERE mergedIntoID IS NULL
+              AND (NULLIF(TRIM(speakerLabel), '') IS NOT NULL OR speakerID IS NOT NULL)
+            GROUP BY COALESCE(NULLIF(TRIM(speakerLabel), ''), speakerID, ''), speakerID
+            ORDER BY COUNT(*) DESC
+            LIMIT 80
+            """
+            values = []
+        }
+        let raw: [(String, String?, Int)] = try db.query(sql, values) { s in
+            let sid = s.isNull(1) ? nil : s.text(1)
+            let rawLabel = s.text(0)
+            let resolvedLabel = sid.flatMap { profileNames[$0] } ?? rawLabel
+            return (resolvedLabel, sid, Int(s.integer(2)))
+        }
+        var merged: [String: (label: String, speakerID: String?, count: Int)] = [:]
+        for (label, sid, count) in raw where !label.isEmpty {
+            let key = label.lowercased()
+            if var existing = merged[key] {
+                existing.count += count
+                if existing.speakerID == nil { existing.speakerID = sid }
+                merged[key] = existing
+            } else {
+                merged[key] = (label, sid, count)
+            }
+        }
+        return merged.values.sorted { $0.count == $1.count ? $0.label < $1.label : $0.count > $1.count }
+    }
+
+    /// Searches non-merged segments spoken by a speaker matching `speakerQuery` (by profile name,
+    /// `speakerLabel`, or `"我"`/`"spk_self"`), optionally filtered by keywords and date cutoff.
+    public func searchSegmentsBySpeaker(
+        speakerQuery: String,
+        textQuery: String? = nil,
+        sinceDay: String? = nil,
+        limit: Int = 40
+    ) throws -> [SegmentRecord] {
+        let trimmedSpeaker = speakerQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedSpeaker.isEmpty, limit > 0 else { return [] }
+
+        let allProfiles = (try? speakers()) ?? []
+        var matchedIDs = allProfiles
+            .filter { $0.name.localizedCaseInsensitiveContains(trimmedSpeaker) || (trimmedSpeaker == "我" && $0.isSelf) }
+            .map(\.id)
+        if trimmedSpeaker == "我" || trimmedSpeaker.lowercased() == "me" || trimmedSpeaker.lowercased() == "self" {
+            if !matchedIDs.contains("spk_self") { matchedIDs.append("spk_self") }
+        }
+
+        var conditions = ["mergedIntoID IS NULL"]
+        var values: [SQLValue] = []
+
+        let escapedSpeaker = trimmedSpeaker
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "%", with: "\\%")
+            .replacingOccurrences(of: "_", with: "\\_")
+        var speakerParts = ["COALESCE(speakerLabel, '') LIKE ? ESCAPE '\\'"]
+        values.append(.text("%\(escapedSpeaker)%"))
+        if !matchedIDs.isEmpty {
+            let placeholders = Array(repeating: "?", count: matchedIDs.count).joined(separator: ",")
+            speakerParts.append("speakerID IN (\(placeholders))")
+            values.append(contentsOf: matchedIDs.map(SQLValue.text))
+        }
+        conditions.append("(\(speakerParts.joined(separator: " OR ")))")
+
+        if let sinceDay, !sinceDay.isEmpty {
+            conditions.append("day >= ?")
+            values.append(.text(sinceDay))
+        }
+
+        if let textQuery {
+            let tokens = Self.searchTokens(from: textQuery)
+            for token in tokens {
+                let escaped = token
+                    .replacingOccurrences(of: "\\", with: "\\\\")
+                    .replacingOccurrences(of: "%", with: "\\%")
+                    .replacingOccurrences(of: "_", with: "\\_")
+                conditions.append("(text LIKE ? ESCAPE '\\' OR COALESCE(refinedText, '') LIKE ? ESCAPE '\\' OR COALESCE(translatedText, '') LIKE ? ESCAPE '\\')")
+                values.append(contentsOf: Array(repeating: .text("%\(escaped)%"), count: 3))
+            }
+        }
+
+        let sql = "SELECT \(Self.segmentColumns) FROM segments WHERE \(conditions.joined(separator: " AND ")) ORDER BY startMS DESC, id DESC LIMIT \(max(1, min(limit, 200)))"
+        return try db.query(sql, values, Self.readSegment)
     }
 
     private static func readTranscript(_ s: SQLiteStatement) -> TranscriptRecord {

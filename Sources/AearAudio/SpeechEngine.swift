@@ -767,6 +767,8 @@ public struct SpeechEngine: Sendable {
         let windows = Self.senseVoiceWindows(
             speech: speech, pauses: pauses, durationMS: durationMS, skipsSilent: skipsSilentChunks
         )
+        let languageHint: SenseVoiceService.LanguageHint =
+            locale.language.languageCode?.identifier.lowercased() == "en" ? .englishPreferred : .chineseEnglish
         var segments: [TranscribedSegment] = []
         var dropped = 0
         for window in windows {
@@ -775,7 +777,7 @@ public struct SpeechEngine: Sendable {
             let end = min(Int(window.endMS) * 16, samples.count)
             guard start < end else { continue }
             let result = try await SenseVoiceService.shared.transcribeSamples(
-                Array(samples[start..<end]), corrector: currentCorrector
+                Array(samples[start..<end]), corrector: currentCorrector, languageHint: languageHint
             )
             guard !result.isNonSpeech, !TranscriptText.spokenText(result.text).isEmpty else {
                 dropped += 1
@@ -783,6 +785,7 @@ public struct SpeechEngine: Sendable {
             }
             segments.append(TranscribedSegment(startMS: window.startMS, endMS: window.endMS, text: result.text))
         }
+        segments = Self.coalesceFragmentedSegments(segments)
         return FileTranscription(
             engine: .senseVoice, localeIdentifier: locale.identifier, durationMS: durationMS,
             elapsedMS: Int64(Date().timeIntervalSince(startedAt) * 1000), segments: segments,
@@ -791,14 +794,17 @@ public struct SpeechEngine: Sendable {
     }
 
     static func senseVoiceWindows(
-        speech: [SpeechSpan], pauses: [PauseSpan], durationMS: Int64, skipsSilent: Bool
+        speech: [SpeechSpan], pauses: [PauseSpan], durationMS: Int64, skipsSilent: Bool,
+        mergeGapMS: Int64 = 750
     ) -> [(startMS: Int64, endMS: Int64)] {
         var merged: [(startMS: Int64, endMS: Int64)] = []
         for span in speech.sorted(by: { $0.startMS < $1.startMS }) {
             let start = max(0, span.startMS)
             let end = min(durationMS, span.endMS)
             guard start < end else { continue }
-            if let last = merged.last, start - last.endMS < 320 {
+            if let last = merged.last,
+               start - last.endMS < mergeGapMS,
+               (mergeGapMS <= 350 || max(last.endMS, end) - last.startMS <= 18_000) {
                 merged[merged.count - 1].endMS = max(last.endMS, end)
             } else {
                 merged.append((start, end))
@@ -806,6 +812,71 @@ public struct SpeechEngine: Sendable {
         }
         if merged.isEmpty, !skipsSilent, durationMS > 0 { merged.append((0, durationMS)) }
         return splitWindows(merged, pauses: pauses, maxWindowMS: 24_000)
+    }
+
+    /// Coalesces consecutive mono-track fragments that belong to the same spoken sentence when
+    /// brief mid-sentence pauses, dangling connectors ("那个", "就是", "然后"), or continuation
+    /// clauses were split into multiple VAD windows.
+    public static func coalesceFragmentedSegments(
+        _ segments: [TranscribedSegment],
+        maxGapMS: Int64 = 1_100,
+        maxMergedDurationMS: Int64 = 24_000
+    ) -> [TranscribedSegment] {
+        guard segments.count > 1 else { return segments }
+        var out: [TranscribedSegment] = []
+        out.reserveCapacity(segments.count)
+        let terminalPunctuation: Set<Character> = ["。", "？", "！", ".", "?", "!"]
+        let strongTerminal: Set<Character> = ["？", "！", "?", "!"]
+
+        for seg in segments {
+            guard var prev = out.last else {
+                out.append(seg)
+                continue
+            }
+            let gap = seg.startMS - prev.endMS
+            let combinedDuration = seg.endMS - prev.startMS
+            let prevTrimmed = prev.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            let nextTrimmed = seg.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            let prevLast = prevTrimmed.last
+            let endsWithTerminal = prevLast.map { terminalPunctuation.contains($0) } ?? false
+            let endsWithStrong = prevLast.map { strongTerminal.contains($0) } ?? false
+            let prevSpokenCount = TranscriptText.spokenText(prevTrimmed).count
+            let nextSpokenCount = TranscriptText.spokenText(nextTrimmed).count
+
+            let shouldMerge: Bool = {
+                guard gap >= -100,
+                      combinedDuration <= maxMergedDurationMS,
+                      prevSpokenCount + nextSpokenCount <= 160 else { return false }
+                if !endsWithTerminal && gap <= 1_400 {
+                    return true
+                }
+                if !endsWithStrong,
+                   TranscriptTurnGrouper.isIncompleteClauseEnding(prevTrimmed),
+                   gap <= 3_200 {
+                    return true
+                }
+                if !endsWithStrong,
+                   TranscriptTurnGrouper.hasContinuationOpening(nextTrimmed),
+                   gap <= 1_600 {
+                    return true
+                }
+                if !endsWithStrong,
+                   gap <= min(maxGapMS, 850),
+                   (prevSpokenCount <= 12 || nextSpokenCount <= 12) {
+                    return true
+                }
+                return false
+            }()
+
+            if shouldMerge {
+                prev.endMS = max(prev.endMS, seg.endMS)
+                prev.text = TranscriptTurnGrouper.joinClauseFragments(prevTrimmed, nextTrimmed)
+                out[out.count - 1] = prev
+            } else {
+                out.append(seg)
+            }
+        }
+        return out
     }
 
     func defaultReportEngine() async -> SpeechEngineKind {

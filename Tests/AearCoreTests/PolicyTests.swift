@@ -203,7 +203,6 @@ final class PolicyTests: AearTestCase {
         XCTAssertTrue(ConversationGrouper.isLocalMeetingDeviceName("MacBook Pro 麦克风 · 腾讯会议"))
         XCTAssertTrue(ConversationGrouper.isLocalMeetingDeviceName("TRTC Audio Device"))
         XCTAssertFalse(ConversationGrouper.isLocalMeetingDeviceName("MN108(0.0.3)"))
-        XCTAssertFalse(ConversationGrouper.isLocalMeetingDeviceName("Apple Watch"))
 
         let t0: Int64 = 1_798_014_793_356
         let c1 = ChunkRecord(id: 1868, startMS: t0, durationMS: 302_836, day: "2026-12-23", filePath: "/tmp/1.caf", byteCount: 100, deviceName: "MN108(0.0.3)")

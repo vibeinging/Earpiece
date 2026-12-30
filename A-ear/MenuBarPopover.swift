@@ -381,6 +381,17 @@ struct MenuBarPopover: View {
 
             Spacer(minLength: 4)
 
+            Button {
+                open(.chat)
+            } label: {
+                Image(systemName: "sparkles")
+                    .font(.system(size: 14))
+                    .foregroundStyle(AearTheme.cerulean)
+                    .padding(6)
+            }
+            .buttonStyle(.plain)
+            .help("在主窗口打开「问 AI」（⌘J）")
+
             MenuBarTodoToggleButton(todoState: transcript.todoState) {
                 transcript.setFloatingTodoVisible(!transcript.isFloatingTodoVisible)
             }
@@ -574,7 +585,20 @@ private struct MenuBarLiveCaptionBody: View {
     @ObservedObject var live: LiveTranscriptState
 
     var body: some View {
-        let shown = Array(live.utterances.suffix(4))
+        let rawTurns = live.utterances.map { item in
+            CopilotTurn(
+                id: item.id.uuidString,
+                startMS: item.startMS,
+                endMS: max(item.startMS, item.endMS),
+                role: item.track == .me ? .me : item.track == .peer ? .peer : .mixed,
+                text: item.text,
+                translatedText: item.translatedText,
+                isFinal: item.isFinal,
+                speakerName: item.speakerName,
+                speakerOrigin: item.speakerOrigin
+            )
+        }
+        let shown = Array(TranscriptTurnGrouper.coalesceCopilotTurns(rawTurns, maxPauseMS: 4_500, maxChars: 180).suffix(4))
         if shown.isEmpty {
             Text("正在收音，开口后将在此实时显示字幕…")
                 .font(AearFont.meta)
@@ -586,13 +610,19 @@ private struct MenuBarLiveCaptionBody: View {
                     HStack(alignment: .firstTextBaseline, spacing: 8) {
                         Text(String(DayTime.clockString(forMS: item.startMS).prefix(5)))
                             .font(AearFont.mono)
-                            .foregroundStyle(item.isFinal ? Color.secondary : AearTheme.cerulean)
-                        Text(item.text)
-                            .font(AearFont.callout)
-                            .foregroundStyle(item.isFinal ? Color.primary : AearTheme.cerulean)
-                            .lineLimit(2)
-                            .truncationMode(.tail)
-                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .foregroundStyle((item.isFinal && item.draftTail == nil) ? Color.secondary : AearTheme.cerulean)
+                        Group {
+                            if let tail = item.draftTail, !tail.isEmpty {
+                                Text(item.text).foregroundStyle(Color.primary)
+                                    + Text(TranscriptTurnGrouper.paragraphJoinPrefix(after: item.text) + tail).foregroundStyle(AearTheme.cerulean)
+                            } else {
+                                Text(item.text).foregroundStyle(item.isFinal ? Color.primary : AearTheme.cerulean)
+                            }
+                        }
+                        .font(AearFont.callout)
+                        .lineLimit(3)
+                        .truncationMode(.tail)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                     }
                 }
             }

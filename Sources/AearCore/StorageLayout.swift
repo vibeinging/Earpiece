@@ -87,6 +87,21 @@ public enum StorageLayout {
     /// can read what was just said without waiting for the 5-minute chunk to seal.
     public static var liveTranscriptURL: URL { applicationSupportDirectory.appendingPathComponent("live.json") }
 
+    /// Cross-process notification posted when an in-app agent or external MCP client mutates
+    /// todos, notes, or meeting summaries in SQLite so the running Earpiece GUI refreshes immediately.
+    public static let storeDidMutateNotificationName = "com.four.earpiece.storeDidMutate"
+
+    public static func postStoreDidMutate() {
+        #if os(macOS)
+        DistributedNotificationCenter.default().postNotificationName(
+            Notification.Name(storeDidMutateNotificationName),
+            object: nil,
+            userInfo: nil,
+            deliverImmediately: true
+        )
+        #endif
+    }
+
     /// `<root>/2026-12-04`.
     public static func dayDirectory(root: URL, day: String) -> URL {
         root.appendingPathComponent(day, isDirectory: true)

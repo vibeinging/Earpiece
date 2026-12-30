@@ -6,6 +6,12 @@ import Foundation
 public actor SenseVoiceService {
     public static let shared = SenseVoiceService()
 
+    public enum LanguageHint: Sendable, Equatable {
+        case chineseOnly
+        case chineseEnglish
+        case englishPreferred
+    }
+
     public struct SegmentResult: Sendable, Equatable {
         public var text: String
         public var detectedLanguage: String?
@@ -50,8 +56,20 @@ public actor SenseVoiceService {
         return total
     }
 
-    private var manager: SenseVoiceManager?
-    private var loading: Task<SenseVoiceManager, Error>?
+    private struct ManagerBundle {
+        let models: SenseVoiceModels
+        let auto: SenseVoiceManager
+        let zh: SenseVoiceManager
+
+        init(models: SenseVoiceModels) {
+            self.models = models
+            self.auto = SenseVoiceManager(models: models, language: 0, textNorm: 14)
+            self.zh = SenseVoiceManager(models: models, language: 3, textNorm: 14)
+        }
+    }
+
+    private var bundle: ManagerBundle?
+    private var loading: Task<ManagerBundle, Error>?
     private var activeRequests = 0
     private var idleUnloadTask: Task<Void, Never>?
     /// Automatically unloads ~450 MB model weights from unified memory after 10 minutes of
@@ -60,7 +78,7 @@ public actor SenseVoiceService {
 
     private func scheduleIdleUnload() {
         idleUnloadTask?.cancel()
-        guard manager != nil else { return }
+        guard bundle != nil else { return }
         idleUnloadTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: Self.idleUnloadSeconds * 1_000_000_000)
             guard !Task.isCancelled else { return }
@@ -70,13 +88,13 @@ public actor SenseVoiceService {
 
     private func unloadIfIdle() {
         guard activeRequests == 0, loading == nil else { return }
-        manager = nil
+        bundle = nil
         idleUnloadTask = nil
     }
 
     public func prepare(progress: (@Sendable (Double) -> Void)? = nil) async throws {
         try Task.checkCancellation()
-        if manager != nil { progress?(1); return }
+        if bundle != nil { progress?(1); return }
         progress?(0)
         if let loading {
             _ = try await loading.value
@@ -104,11 +122,11 @@ public actor SenseVoiceService {
                     if let lastError { throw lastError }
                 }
                 let models = try Self.loadOptimizedModels(from: dir, precision: precision)
-                return SenseVoiceManager(models: models, language: 0, textNorm: 14)
+                return ManagerBundle(models: models)
             }
             loading = task
             defer { loading = nil }
-            manager = try await task.value
+            bundle = try await task.value
         }
         try Task.checkCancellation()
         scheduleIdleUnload()
@@ -122,13 +140,17 @@ public actor SenseVoiceService {
         }
         idleUnloadTask?.cancel()
         idleUnloadTask = nil
-        manager = nil
+        bundle = nil
         if FileManager.default.fileExists(atPath: Self.modelDirectory.path) {
             try FileManager.default.removeItem(at: Self.modelDirectory)
         }
     }
 
-    public func transcribeSamples(_ samples: [Float], corrector: GlossaryCorrector? = nil) async throws -> SegmentResult {
+    public func transcribeSamples(
+        _ samples: [Float],
+        corrector: GlossaryCorrector? = nil,
+        languageHint: LanguageHint = .chineseEnglish
+    ) async throws -> SegmentResult {
         try Task.checkCancellation()
         guard !samples.isEmpty else { return SegmentResult(text: "", isNonSpeech: true) }
         activeRequests += 1
@@ -141,15 +163,15 @@ public actor SenseVoiceService {
         }
 
         // Only explicit preparation may download. A broken local cache must allow Apple fallback.
-        let recognizer: SenseVoiceManager
-        if let manager {
-            recognizer = manager
+        let recognizers: ManagerBundle
+        if let bundle {
+            recognizers = bundle
         } else if let loading {
-            recognizer = try await loading.value
+            recognizers = try await loading.value
         } else {
             let models = try Self.loadOptimizedModels(from: Self.modelDirectory, precision: Self.preferredPrecision)
-            recognizer = SenseVoiceManager(models: models, language: 0, textNorm: 14)
-            manager = recognizer
+            recognizers = ManagerBundle(models: models)
+            bundle = recognizers
         }
 
         var texts: [String] = []
@@ -157,9 +179,27 @@ public actor SenseVoiceService {
         var allNonSpeech = true
         for range in Self.splitLongSamples(samples) {
             try Task.checkCancellation()
-            let audio = range == samples.indices ? samples : Array(samples[range])
-            let result = try await recognizer.transcribeDetailed(audio: audio)
+            let rawAudio = range == samples.indices ? samples : Array(samples[range])
+            let padded = Self.padForPreprocessor(rawAudio)
+            guard !padded.isEmpty else { continue }
+
+            let useChinesePrimary = (languageHint == .chineseOnly)
+                || (languageHint == .chineseEnglish && rawAudio.count < 28_800)
+            var result = try await (useChinesePrimary ? recognizers.zh : recognizers.auto).transcribeDetailed(audio: padded)
             try Task.checkCancellation()
+
+            if !useChinesePrimary {
+                let unexpectedLanguage = (result.language == "ja" || result.language == "ko")
+                    || Self.containsKanaOrHangul(result.text)
+                let collapsedEnglish = languageHint != .englishPreferred
+                    && result.language == "en"
+                    && Self.looksLikeCollapsedEnglishHallucination(result.text, sampleCount: rawAudio.count)
+                if unexpectedLanguage || collapsedEnglish {
+                    result = try await recognizers.zh.transcribeDetailed(audio: padded)
+                    try Task.checkCancellation()
+                }
+            }
+
             if Self.isNonSpeechHallucination(
                 text: result.text, detectedLanguage: result.language,
                 topEventTag: result.event?.tag, topEventProbability: result.event?.probability ?? 0
@@ -167,10 +207,23 @@ public actor SenseVoiceService {
                 if language == nil { language = result.language }
                 continue
             }
+
+            let cleaned = Self.stripKanaAndHangul(result.text).trimmingCharacters(in: .whitespacesAndNewlines)
+            let spoken = TranscriptText.spokenText(cleaned)
+            if spoken.isEmpty {
+                if language == nil { language = result.language }
+                continue
+            }
+            if rawAudio.count < 25_600,
+               spoken.count == 1,
+               spoken.unicodeScalars.allSatisfy(\.isASCII) {
+                if language == nil { language = result.language }
+                continue
+            }
+
             if allNonSpeech || language == nil { language = result.language }
             allNonSpeech = false
-            let text = result.text.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !text.isEmpty { texts.append(text) }
+            texts.append(cleaned)
         }
         let text = texts.joined(separator: " ")
         return SegmentResult(text: corrector?.correct(text) ?? text, detectedLanguage: language, isNonSpeech: allNonSpeech)
@@ -223,10 +276,68 @@ public actor SenseVoiceService {
         return SenseVoiceModels(preprocessor: preprocessor, encoder: encoder, vocabulary: vocabulary)
     }
 
+    /// Aligns waveform length to the CoreML SenseVoicePreprocessor traced LFR remainder
+    /// (`num_fbank_frames % 6 == 1` -> `samples.count % 960 == 560`, >= 4,400 samples) so
+    /// unaligned Silero VAD / streaming buffers never corrupt tail LFR frames & global CMVN.
+    public static func padForPreprocessor(_ samples: [Float]) -> [Float] {
+        guard !samples.isEmpty else { return [] }
+        var targetCount = max(samples.count, 4_400)
+        let rem = targetCount % 960
+        let pad = (560 - rem + 960) % 960
+        targetCount += pad
+        if targetCount == samples.count { return samples }
+        var out = samples
+        out.reserveCapacity(targetCount)
+        out.append(contentsOf: repeatElement(Float(0), count: targetCount - samples.count))
+        return out
+    }
+
+    public static func containsKanaOrHangul(_ text: String) -> Bool {
+        text.unicodeScalars.contains(where: isKanaOrHangulScalar)
+    }
+
+    public static func stripKanaAndHangul(_ text: String) -> String {
+        guard containsKanaOrHangul(text) else { return text }
+        return String(String.UnicodeScalarView(text.unicodeScalars.filter { !isKanaOrHangulScalar($0) }))
+    }
+
+    private static func isKanaOrHangulScalar(_ scalar: UnicodeScalar) -> Bool {
+        let v = scalar.value
+        return (0x3040...0x309F).contains(v)
+            || (0x30A0...0x30FF).contains(v)
+            || (0x31F0...0x31FF).contains(v)
+            || (0xFF66...0xFF9F).contains(v)
+            || (0xAC00...0xD7AF).contains(v)
+            || (0x1100...0x11FF).contains(v)
+            || (0x3130...0x318F).contains(v)
+    }
+
+    public static func looksLikeCollapsedEnglishHallucination(_ text: String, sampleCount: Int) -> Bool {
+        guard sampleCount >= 28_800 else { return false }
+        let spoken = TranscriptText.spokenText(text)
+        guard !spoken.isEmpty else { return true }
+        let hasCJK = spoken.unicodeScalars.contains { (0x4E00...0x9FFF).contains($0.value) }
+        if hasCJK { return false }
+        if spoken.count <= 4 { return true }
+        let words = text.lowercased()
+            .components(separatedBy: CharacterSet.alphanumerics.inverted)
+            .filter { !$0.isEmpty }
+        guard words.count <= 2 else { return false }
+        let fillers: Set<String> = [
+            "the", "so", "okay", "ok", "yes", "yeah", "i", "a", "an", "oh", "o", "s",
+            "it", "he", "she", "we", "you", "and", "but", "or", "to", "in", "is", "no",
+        ]
+        return words.allSatisfy { fillers.contains($0) }
+    }
+
     public static func isNonSpeechHallucination(
         text: String, detectedLanguage: String?, topEventTag: String?, topEventProbability: Float
     ) -> Bool {
         if detectedLanguage == "nospeech" { return true }
+        if topEventProbability >= 0.68, let topEventTag,
+           ["Speech_Noise", "Event_UNK"].contains(topEventTag) {
+            return text.lazy.filter { !$0.isPunctuation && !$0.isWhitespace }.prefix(2).count <= 1
+        }
         guard topEventProbability >= 0.72, let topEventTag,
               ["BGM", "Cough", "Sneeze", "Breath", "Applause", "Cry"].contains(topEventTag)
         else { return false }

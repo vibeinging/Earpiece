@@ -15,6 +15,7 @@ private actor CaptureSession {
 
     func start(
         deviceUID: String?,
+        inCall: Bool,
         replayFile: URL?,
         onConfigurationChange: @escaping @Sendable () -> Void
     ) throws -> String {
@@ -22,7 +23,7 @@ private actor CaptureSession {
         if let replayFile {
             source = try FileCaptureSource(fileURL: replayFile, speed: 1, repeatForever: true)
         } else {
-            let engineSource = EngineCaptureSource(deviceUID: deviceUID)
+            let engineSource = EngineCaptureSource(deviceUID: deviceUID, inCall: inCall)
             engineSource.onConfigurationChange = onConfigurationChange
             source = engineSource
         }
@@ -137,7 +138,6 @@ final class RecorderController: ObservableObject {
 
     @Published private(set) var status: Status = .idle {
         didSet {
-            lanRecordingState.set(status == .recording)
             updateFreshnessTimer()
         }
     }
@@ -158,6 +158,11 @@ final class RecorderController: ObservableObject {
     @Published private(set) var migrationStatusMessage: String?
     /// All currently connected macOS input devices (physical mics first, virtual last).
     @Published private(set) var inputDevices: [InputDevice] = []
+    /// All currently connected macOS output devices (real speakers/headphones first).
+    @Published private(set) var outputDevices: [OutputDevice] = []
+    /// Optional target tab when opening Settings from quick audio controls.
+    @Published var requestedSettingsTab: String?
+    static let openAudioSettingsNotification = Notification.Name("com.four.earpiece.openAudioSettings")
     /// Isolated live audio meter & stall state observed only by compact meter views.
     let meter = AudioMeterState()
     /// Active online meeting (Tencent Meeting / Feishu / Zoom / etc.) detected via CoreAudio.
@@ -170,8 +175,6 @@ final class RecorderController: ObservableObject {
     @Published private(set) var systemAudioTestMessage: String?
     /// Persisted flag set once macOS System Audio Capture has successfully started or probed.
     @Published private(set) var hasVerifiedSystemAudio: Bool = UserDefaults.standard.bool(forKey: "aear.hasVerifiedSystemAudio")
-    /// Pairing code stored in macOS Keychain for mutually authenticated TLS-PSK LAN sync.
-    @Published private(set) var lanPairingCode: String = ""
     /// Feedback shown after cleaning historical silent audio chunks.
     @Published private(set) var silentCleanupMessage: String?
     private var lastScheduleActive: Bool?
@@ -193,8 +196,6 @@ final class RecorderController: ObservableObject {
     private let systemAudioTap: SystemAudioTap
     private let systemAudio: SystemAudioController
     private var systemAudioGeneration: UInt64 = 0
-    private var lanSyncServer: LanSyncServer?
-    private let lanRecordingState = AtomicFlagBox()
     private let callActiveState = AtomicFlagBox()
     private var manualOverrideRecording = false
     /// Published mirror of `manualOverrideRecording` so UI distinguishes ad-hoc recording from call recording.
@@ -363,7 +364,7 @@ final class RecorderController: ObservableObject {
             }
             return settings.inputDeviceName ?? "指定麦克风"
         }
-        return AudioDevices.preferredAutomaticInput(from: inputDevices)?.name
+        return AudioDevices.preferredAutomaticInput(from: inputDevices, inCall: activeMeeting != nil)?.name
             ?? (deviceName.isEmpty ? "选择收音设备" : deviceName)
     }
 
@@ -374,8 +375,24 @@ final class RecorderController: ObservableObject {
             }
             return (settings.inputDeviceName ?? "指定麦克风") + "（未连接）"
         }
-        let autoPicked = AudioDevices.preferredAutomaticInput(from: inputDevices)?.name ?? AudioDevices.defaultInputName
-        return "跟随系统默认（\(autoPicked)）"
+        let autoPicked = AudioDevices.preferredAutomaticInput(from: inputDevices, inCall: activeMeeting != nil)?.name
+            ?? AudioDevices.defaultInputName
+        return "自动检测（\(autoPicked)）"
+    }
+
+    var displayedOutputName: String {
+        outputDevices.first(where: \.isDefault)?.name ?? AudioDevices.defaultOutputName
+    }
+
+    var isAutoInputMode: Bool {
+        settings.inputDeviceUID == nil
+    }
+
+    var hasAudioRoutingWarning: Bool {
+        isUsingFallbackInput
+            || meter.isAudioStalled
+            || systemAudioError != nil
+            || (outputDevices.first(where: \.isDefault)?.isWirelessMicReceiver == true)
     }
 
     var isUsingFallbackInput: Bool {
@@ -385,10 +402,28 @@ final class RecorderController: ObservableObject {
 
     func refreshInputDevices() {
         maintenanceQueue.async { [weak self] in
-            let devices = AudioDevices.inputs()
+            let inputs = AudioDevices.inputs()
+            var outputs = AudioDevices.outputs()
+            var healedNote: String?
+            if let currentOut = outputs.first(where: \.isDefault),
+               currentOut.isWirelessMicReceiver,
+               let fallbackOut = AudioDevices.preferredAutomaticOutput(from: outputs),
+               fallbackOut.deviceID != currentOut.deviceID,
+               AudioDevices.setDefaultOutput(deviceID: fallbackOut.deviceID) {
+                outputs = AudioDevices.outputs()
+                healedNote = "检测到无线麦「\(currentOut.name)」占用了系统外放，已自动切回「\(fallbackOut.name)」"
+            }
             Task { @MainActor [weak self] in
-                guard let self, self.inputDevices != devices else { return }
-                self.inputDevices = devices
+                guard let self else { return }
+                if self.inputDevices != inputs {
+                    self.inputDevices = inputs
+                }
+                if self.outputDevices != outputs {
+                    self.outputDevices = outputs
+                }
+                if let healedNote {
+                    self.log(.deviceChanged, healedNote)
+                }
             }
         }
     }
@@ -398,6 +433,52 @@ final class RecorderController: ObservableObject {
             $0.inputDeviceUID = uid
             $0.inputDeviceName = name
         }
+    }
+
+    func selectOutputDevice(_ device: OutputDevice) {
+        let targetID = device.deviceID
+        let targetName = device.name
+        maintenanceQueue.async { [weak self] in
+            let ok = AudioDevices.setDefaultOutput(deviceID: targetID)
+            let refreshed = AudioDevices.outputs()
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.outputDevices = refreshed
+                if ok {
+                    self.log(.deviceChanged, "切换外放设备：\(targetName)")
+                } else {
+                    self.logProblem("无法切换外放设备到「\(targetName)」")
+                }
+            }
+        }
+    }
+
+    /// One-click automatic detection & calibration for both microphone and speaker/system audio.
+    func autoDetectAudioDevices() {
+        if settings.inputDeviceUID != nil {
+            updateSettings {
+                $0.inputDeviceUID = nil
+                $0.inputDeviceName = nil
+            }
+        }
+        if settings.systemAudioMode == .off {
+            setSystemAudioMode(.autoInMeeting)
+        }
+        refreshInputDevices()
+        let newKey = effectiveDeviceKey
+        if status == .recording, !newKey.isEmpty, newKey != deviceKey {
+            deviceKey = newKey
+            nextAttemptAt = .distantPast
+            requestRestart()
+            reconcile()
+        }
+        reconcileSystemAudio()
+        log(.deviceChanged, "已自动检测并校准麦克风与外放设备")
+    }
+
+    func openAudioSettingsInApp() {
+        requestedSettingsTab = "recording"
+        NotificationCenter.default.post(name: Self.openAudioSettingsNotification, object: nil)
     }
 
     var defaultSkillMarkdown: String {
@@ -698,13 +779,10 @@ final class RecorderController: ObservableObject {
         }
         let roots = Self.recoveryRoots(for: initial.primaryLocation)
         let store = store
-        let shouldLoadLanCode = initial.lanSyncEnabled
         maintenanceQueue.async {
-            let pairingCode = shouldLoadLanCode ? LanSecurity.loadOrCreatePairingCode() : ""
             let recovered = Self.recoverLeftovers(in: roots)
             let repaired = ChunkIndexRepair.repair(store: store, roots: roots, inspect: ChunkFile.durationMS(of:))
             Task { @MainActor in
-                self.lanPairingCode = pairingCode
                 self.finishedLaunch(initial: initial, recovered: recovered, repaired: repaired)
             }
         }
@@ -767,8 +845,6 @@ final class RecorderController: ObservableObject {
         isCallMicMuted = false
         isHardwareInputMuted = false
         recorder.isMicrophoneMuted = false
-        lanSyncServer?.stop()
-        lanSyncServer = nil
         deviceObserver.stop()
         hotkey?.unregister()
         hotkey = nil
@@ -820,9 +896,6 @@ final class RecorderController: ObservableObject {
             Timer.scheduledTimer(withTimeInterval: 10, repeats: true) { [weak self] _ in
                 Task { @MainActor in self?.watchdogTick() }
             },
-            Timer.scheduledTimer(withTimeInterval: 15, repeats: true) { [weak self] _ in
-                Task { @MainActor in self?.pollICloudInbox() }
-            },
             Timer.scheduledTimer(withTimeInterval: 300, repeats: true) { [weak self] _ in
                 Task { @MainActor in self?.maintenance() }
             },
@@ -842,6 +915,14 @@ final class RecorderController: ObservableObject {
                 if hadMeeting != hasMeeting {
                     self.onActiveMeetingChanged?(hasMeeting)
                 }
+                self.refreshInputDevices()
+                if self.settings.inputDeviceUID == nil, self.status == .recording {
+                    let callKey = self.effectiveDeviceKey
+                    if !callKey.isEmpty, callKey != self.deviceKey {
+                        self.deviceKey = callKey
+                        self.requestRestart()
+                    }
+                }
                 self.reconcileScreenLockHold()
                 self.reconcile()
                 self.reconcileSystemAudio()
@@ -852,8 +933,6 @@ final class RecorderController: ObservableObject {
                 }
             }
         }
-        startLanSyncServer()
-        pollICloudInbox()
     }
 
     // MARK: - What the user asks for
@@ -1220,7 +1299,6 @@ final class RecorderController: ObservableObject {
             if previous != nil { maintenance() }
         }
         if previous?.hotkey != next.hotkey { registerHotkey() }
-        if previous != nil, previous?.lanSyncEnabled != next.lanSyncEnabled { reconcileLanSyncServer() }
         if previous != nil, previous?.recordingSchedule != next.recordingSchedule, next.recordingMode == .continuous {
             applyScheduleChange(next.recordingSchedule)
         }
@@ -1284,7 +1362,7 @@ final class RecorderController: ObservableObject {
         case .continuous:
             wantsCapture = wantsRecording
         case .meetingsOnly:
-            wantsCapture = (wantsRecording && activeMeeting != nil) || manualOverrideRecording
+            wantsCapture = (wantsRecording && (activeMeeting != nil || verification.replayFile != nil)) || manualOverrideRecording
         }
         let shouldRecord = wantsCapture && storageHold == nil && !sleeping && !screenLockHoldActive
         let isRunning = recorder.isRecording
@@ -1319,7 +1397,38 @@ final class RecorderController: ObservableObject {
         restartsRequested += 1
     }
 
+    #if EARPIECE_HUD_TESTS
+    private var testOperation: ((Operation) -> Void)?
+
+    func testMeetingRetry() {
+        var attempts = 0
+        testOperation = { if $0 == .start { attempts += 1 } }
+        defer { testOperation = nil }
+        settings.recordingMode = .meetingsOnly
+        wantsRecording = true
+        let call = ActiveMeeting(app: .zoom, processObjectIDs: [])
+        activeMeeting = call
+        finished(.start, .failure(NSError(domain: "retry-test", code: 1)))
+        activeMeeting = nil
+        reconcile()
+        precondition(status == .standby)
+        activeMeeting = call
+        reconcile()
+        watchdogTick()
+        precondition(attempts == 0)
+        nextAttemptAt = .distantPast
+        watchdogTick()
+        precondition(attempts == 1)
+        activeMeeting = nil
+        watchdogTick()
+        precondition(attempts == 1)
+    }
+    #endif
+
     private func perform(_ operation: Operation) {
+        #if EARPIECE_HUD_TESTS
+        if let testOperation { testOperation(operation); return }
+        #endif
         busy = true
         // This stop serves every restart asked for so far.
         restartsServed = restartsRequested
@@ -1369,9 +1478,11 @@ final class RecorderController: ObservableObject {
                 }
                 do {
                     let chosenUID = settings.inputDeviceUID
+                    let inCall = activeMeeting != nil
                     let replayURL = verification.replayFile
                     let name = try await session.start(
                         deviceUID: chosenUID,
+                        inCall: inCall,
                         replayFile: replayURL,
                         onConfigurationChange: { [weak self] in
                             Task { @MainActor in self?.engineConfigurationChanged() }
@@ -1399,7 +1510,7 @@ final class RecorderController: ObservableObject {
         if let file = verification.replayFile {
             return try FileCaptureSource(fileURL: file, speed: 1, repeatForever: true)
         }
-        let source = EngineCaptureSource(deviceUID: settings.inputDeviceUID)
+        let source = EngineCaptureSource(deviceUID: settings.inputDeviceUID, inCall: activeMeeting != nil)
         source.onConfigurationChange = { [weak self] in
             Task { @MainActor in self?.engineConfigurationChanged() }
         }
@@ -1469,7 +1580,7 @@ final class RecorderController: ObservableObject {
         if let uid = settings.inputDeviceUID, let chosenID = AudioDevices.deviceID(forUID: uid) {
             return String(chosenID)
         }
-        if let autoDevice = AudioDevices.preferredAutomaticInput() {
+        if let autoDevice = AudioDevices.preferredAutomaticInput(inCall: activeMeeting != nil) {
             return String(autoDevice.deviceID)
         }
         return AudioDevices.defaultInputID.map(String.init) ?? ""
@@ -1553,10 +1664,6 @@ final class RecorderController: ObservableObject {
         }
     }
 
-    var lanFingerprint: String {
-        lanPairingCode.isEmpty ? "----" : LanSecurity.fingerprint(for: lanPairingCode)
-    }
-
     var needsOnboarding: Bool {
         if settings.hasCompletedOnboarding { return false }
         let existingChunks = (try? store.chunkCount()) ?? 0
@@ -1567,135 +1674,6 @@ final class RecorderController: ObservableObject {
         updateSettings { $0.hasCompletedOnboarding = true }
         if startRecording, !wantsRecording {
             resumeByUser()
-        }
-    }
-
-    func regenerateLanPairingCode() {
-        maintenanceQueue.async { [weak self] in
-            let fresh = LanSecurity.generatePairingCode()
-            KeychainSecret.save(fresh, account: LanSecurity.keychainAccount)
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                self.lanPairingCode = fresh
-                self.reconcileLanSyncServer()
-                self.log(.recovered, "已重新生成局域网配对码（指纹 \(self.lanFingerprint)），旧设备需重新配对")
-            }
-        }
-    }
-
-    private func startLanSyncServer() {
-        reconcileLanSyncServer()
-    }
-
-    func reconcileLanSyncServer() {
-        lanSyncServer?.stop()
-        lanSyncServer = nil
-        guard settings.lanSyncEnabled else { return }
-        if lanPairingCode.isEmpty {
-            maintenanceQueue.async { [weak self] in
-                let code = LanSecurity.loadOrCreatePairingCode()
-                Task { @MainActor [weak self] in
-                    guard let self else { return }
-                    self.lanPairingCode = code
-                    self.reconcileLanSyncServer()
-                }
-            }
-            return
-        }
-        let storage = storage
-        let stateBox = lanRecordingState
-        let server = LanSyncServer(
-            pairingCode: lanPairingCode,
-            isRecordingProvider: { stateBox.value },
-            destinationRoot: { startMS in
-                storage.dayDirectory(forMS: startMS)
-                    ?? StorageLayout.dayDirectory(root: StorageLayout.defaultRecordingsDirectory, day: DayTime.dayKey(forMS: startMS))
-            },
-            onChunk: { [weak self] incoming in
-                Task { @MainActor [weak self] in
-                    self?.indexLanChunk(incoming)
-                }
-            }
-        )
-        server.start()
-        lanSyncServer = server
-    }
-
-    private func pollICloudInbox() {
-        guard settings.iCloudInboxEnabled else { return }
-        let storage = storage
-        maintenanceQueue.async { [weak self] in
-            let drained = ICloudInbox.drainReadyItems { startMS in
-                storage.dayDirectory(forMS: startMS)
-                    ?? StorageLayout.dayDirectory(root: StorageLayout.defaultRecordingsDirectory, day: DayTime.dayKey(forMS: startMS))
-            }
-            guard !drained.isEmpty else { return }
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                for item in drained {
-                    self.indexLanChunk(LanSyncServer.IncomingChunk(
-                        fileURL: item.fileURL,
-                        startMS: item.startMS,
-                        durationMS: item.durationMS,
-                        day: item.day,
-                        deviceName: item.deviceName,
-                        byteCount: item.byteCount
-                    ))
-                }
-            }
-        }
-    }
-
-    private func indexLanChunk(_ incoming: LanSyncServer.IncomingChunk) {
-        let existing = (try? store.chunks(onDay: incoming.day)) ?? []
-        let resolvedDurationMS: Int64
-        if incoming.durationMS <= 1_000, let probed = ChunkFile.durationMS(of: incoming.fileURL) {
-            resolvedDurationMS = max(incoming.durationMS, probed, 1_000)
-        } else {
-            resolvedDurationMS = max(incoming.durationMS, 1_000)
-        }
-
-        var overlappedRatio: Double?
-        switch LanChunkDeduplicator.evaluate(
-            startMS: incoming.startMS,
-            durationMS: resolvedDurationMS,
-            deviceName: incoming.deviceName,
-            existingChunks: existing
-        ) {
-        case .duplicate:
-            try? FileManager.default.removeItem(at: incoming.fileURL)
-            return
-        case .overlapped(let ratio):
-            // Keep overlapping chunks so Mac can transcribe and merge by timestamp, preserving
-            // unique hallway phrases or clearer recordings instead of discarding blindly.
-            overlappedRatio = ratio
-        case .accept:
-            break
-        }
-
-        var record = ChunkRecord(
-            startMS: incoming.startMS,
-            durationMS: resolvedDurationMS,
-            day: incoming.day,
-            filePath: incoming.fileURL.path,
-            byteCount: incoming.byteCount,
-            deviceName: incoming.deviceName
-        )
-        do {
-            try store.insertChunk(&record)
-        } catch {
-            logProblem("接收来自 \(incoming.deviceName) 的录音入库失败：\(error.localizedDescription)")
-            return
-        }
-        onChunkIndexed?()
-        if incoming.day == DayTime.dayKey(for: Date()) {
-            refreshCounters()
-        }
-        if let overlappedRatio {
-            let pct = Int((overlappedRatio * 100).rounded())
-            log(.recovered, "已接收 \(incoming.deviceName) 录音（\(DayTime.durationString(ms: resolvedDurationMS))，与已有录音重叠 \(pct)%），转写后将按时间戳整合优化")
-        } else {
-            log(.recovered, "已接收 \(incoming.deviceName) 录音（\(DayTime.durationString(ms: resolvedDurationMS))），由 Mac 转写")
         }
     }
 
@@ -1926,7 +1904,11 @@ final class RecorderController: ObservableObject {
             if screenLockHoldActive { return }
             // The microphone or the disk may be back.
             break
-        case .idle, .standby:
+        case .standby:
+            // A new call may have begun during the previous start's retry delay.
+            // The detector won't emit another event while that call continues.
+            guard activeMeeting != nil || manualOverrideRecording else { return }
+        case .idle:
             return
         }
         reconcile()

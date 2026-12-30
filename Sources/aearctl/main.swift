@@ -53,6 +53,8 @@ func usage() {
                                            把数据库里的转写同步导出到 transcripts/YYYY-MM-DD/
     export-skill [--out DIR] [--data-dir DIR]
                                            导出供外部 Agent 使用的 earpiece Skill（默认到 ~/.agents/skills/earpiece）
+    daemon [--data-dir DIR]                通过标准输入输出控制录音和待办（NDJSON）
+    mcp [--data-dir DIR]                   以标准 stdio JSON-RPC 2.0 启动耳返 MCP Server（供 Codex / Claude Code / Cursor 接入）
     """)
 }
 
@@ -590,6 +592,23 @@ func exportSkill() -> Int32 {
     }
 }
 
+func runMCP() async -> Int32 {
+    if let dir = arguments.value("--data-dir") {
+        StorageLayout.useRoot(URL(fileURLWithPath: dir, isDirectory: true))
+    } else {
+        StorageLayout.migrateLegacyDataDirectoryIfNeeded()
+    }
+    do {
+        let store = try Store()
+        let server = EarpieceMCPServer.makeDefault(store: store)
+        await server.runStdio()
+        return 0
+    } catch {
+        note("启动 MCP Server 失败：\(error.localizedDescription)")
+        return 1
+    }
+}
+
 switch command {
 case "probe": exit(await probe())
 case "setup": exit(await setup())
@@ -602,6 +621,13 @@ case "recover": exit(recover())
 case "drain": exit(await drain())
 case "export": exit(exportTranscripts())
 case "export-skill": exit(exportSkill())
+case "daemon":
+    if arguments.flag("--data-dir") && arguments.value("--data-dir") == nil {
+        note("--data-dir 需要目录路径")
+        exit(2)
+    }
+    exit(await runDaemon(dataDirectory: arguments.value("--data-dir")))
+case "mcp": exit(await runMCP())
 case "demo-seed": exit(demoSeed())
 case "voiceprints": exit(await voiceprints())
 case "--help", "help": usage(); exit(0)

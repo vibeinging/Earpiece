@@ -1,6 +1,5 @@
 import AearAudio
 import AearCore
-import CoreImage.CIFilterBuiltins
 import SwiftUI
 
 /// Grouped Liquid Glass settings workspace with generous readable typography,
@@ -21,10 +20,9 @@ struct SettingsPane: View {
     @State private var apiKeySaved = false
     @State private var llmAPIKey = ""
     @State private var llmKeySaved = false
-    @State private var copiedPairingCode = false
-    @State private var showFullPairingCode = false
-    @State private var showPairingQR = false
-    @State private var showMultiDeviceSync = false
+    @State private var showCopilotAdvanced = false
+    @State private var showLLMAutomation = false
+    @State private var showSilentAudioAdvanced = false
     @State private var selectedTab: SettingsTab = .intelligence
 
     private enum SettingsTab: String, CaseIterable, Identifiable {
@@ -40,7 +38,7 @@ struct SettingsPane: View {
             case .intelligence: return "备战与 AI"
             case .recording: return "录音与通话"
             case .storage: return "存储与更新"
-            case .advanced: return "高级扩展"
+            case .advanced: return "Agent 与 MCP"
             }
         }
 
@@ -125,7 +123,6 @@ struct SettingsPane: View {
                         retentionAndTranscriptionCard
                     case .advanced:
                         SkillHubContent(recorder: controller, transcript: transcript)
-                        multiDeviceSyncSection
                         eventsCard
                     }
                 }
@@ -154,6 +151,18 @@ struct SettingsPane: View {
             }.value
             if onlineAPIKey.isEmpty { onlineAPIKey = loadedOnline }
             if llmAPIKey.isEmpty { llmAPIKey = loadedLLM }
+        }
+        .onAppear {
+            if controller.requestedSettingsTab == "recording" {
+                selectedTab = .recording
+                controller.requestedSettingsTab = nil
+            }
+        }
+        .onChange(of: controller.requestedSettingsTab) { _, target in
+            if target == "recording" {
+                selectedTab = .recording
+                controller.requestedSettingsTab = nil
+            }
         }
         .onChange(of: updater.pendingOpenUpdateTab) { _, shouldOpen in
             if shouldOpen {
@@ -294,18 +303,25 @@ struct SettingsPane: View {
 
                         Divider().opacity(0.4)
 
-                        Toggle("多设备重叠录音转写后自动 AI 融合纠错", isOn: setting(\.llm.autoOptimizeOverlaps))
-                            .font(AearFont.callout)
-                            .toggleStyle(.switch)
+                        DisclosureGroup("自动化策略", isExpanded: $showLLMAutomation) {
+                            VStack(alignment: .leading, spacing: 10) {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Toggle("情景结束后自动生成 AI 纪要与待办", isOn: setting(\.llm.autoSummarizeConversations))
+                                        .font(AearFont.callout)
+                                        .toggleStyle(.switch)
+                                    Text("通话挂断、日历会议结束或对话安静 5 分钟后自动总结 1 次，自动过滤零碎闲聊，不重复消耗 Token。")
+                                        .font(AearFont.meta)
+                                        .foregroundStyle(.secondary)
+                                }
 
-                        VStack(alignment: .leading, spacing: 3) {
-                            Toggle("情景结束后自动生成 AI 纪要与待办", isOn: setting(\.llm.autoSummarizeConversations))
-                                .font(AearFont.callout)
-                                .toggleStyle(.switch)
-                            Text("通话挂断、日历会议结束或对话安静 5 分钟后自动总结 1 次，自动过滤零碎闲聊，不重复消耗 Token。")
-                                .font(AearFont.meta)
-                                .foregroundStyle(.secondary)
+                                Toggle("自动用 AI 校对重叠录音的转写", isOn: setting(\.llm.autoOptimizeOverlaps))
+                                    .font(AearFont.callout)
+                                    .toggleStyle(.switch)
+                            }
+                            .padding(.top, 8)
                         }
+                        .font(AearFont.metaMedium)
+                        .foregroundStyle(.secondary)
                     }
                     .padding(14)
                     .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
@@ -315,16 +331,34 @@ struct SettingsPane: View {
     }
 
     private var copilotCard: some View {
-        GlassCard(cornerRadius: 16, padding: 20) {
+        let systemAliasHint = SelfMentionDetector.systemDefaultAliases().joined(separator: ", ")
+        let aliasPlaceholder = systemAliasHint.isEmpty
+            ? "例如：建明, 武建明, Four"
+            : "默认已识别：\(systemAliasHint)（可补充花名，逗号分隔）"
+
+        return GlassCard(cornerRadius: 16, padding: 20) {
             VStack(alignment: .leading, spacing: 14) {
-                cardTitle("耳返副驾", symbol: "headphones")
+                HStack {
+                    cardTitle("耳返副驾", symbol: "headphones")
+                    Spacer()
+                    if controller.settings.copilotEnabled {
+                        TahoeTagPill(text: "实时提词 · 双语自动译", style: .blue)
+                    }
+                }
+
                 Toggle("启用实时副驾", isOn: setting(\.copilotEnabled))
+                Text("实时提词和翻译会使用已启用的 AI 模型。选择远程模型时，相关发言和检索到的资料会发送给该服务。")
+                    .font(AearFont.meta)
+                    .foregroundStyle(.secondary)
                 Toggle("通话自动弹出防投屏耳返窗", isOn: setting(\.copilotAutoPopupInCall))
                     .disabled(!controller.settings.copilotEnabled)
                 LabeledContent("我的名字 / 花名（被点名提醒）") {
-                    TextField("例如：建明, 武建明, Four", text: setting(\.userNameAliases))
+                    TextField(aliasPlaceholder, text: setting(\.userNameAliases))
                 }
-                Toggle("自动学习参会人声纹", isOn: setting(\.autoLearnMeetingVoiceprints))
+                LabeledContent("我的默认角色和底牌") {
+                    TextField("例如，我负责交付，排期需要团队确认", text: setting(\.userRoleBrief), axis: .vertical)
+                        .lineLimit(2...4)
+                }
                 LabeledContent("会议窗口发言人识别（辅助功能）") {
                     if accessibilityTrusted {
                         TahoeTagPill(text: "辅助功能：已授权", style: .green, showDot: true)
@@ -336,23 +370,28 @@ struct SettingsPane: View {
                 .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
                     accessibilityTrusted = MeetingWindowInspector.isAccessibilityTrusted()
                 }
-                Text("通话时读取会议窗口中的发言人和参会人。开启自动学习后，会将发言明确的参会人声纹保存在本机。")
-                    .font(AearFont.meta).foregroundStyle(.secondary)
-                Picker("默认对方语言模式", selection: setting(\.peerLanguageMode)) {
-                    ForEach(PeerLanguageMode.allCases, id: \.self) { mode in
-                        Text(mode.displayName).tag(mode)
+
+                Divider().opacity(0.4)
+
+                DisclosureGroup("更多副驾选项（默认已开启双语自动译与参会人声纹学习）", isExpanded: $showCopilotAdvanced) {
+                    VStack(alignment: .leading, spacing: 12) {
+                        Picker("默认对方语言模式", selection: setting(\.peerLanguageMode)) {
+                            ForEach(PeerLanguageMode.allCases, id: \.self) { mode in
+                                Text(mode.displayName).tag(mode)
+                            }
+                        }
+                        Toggle("自动学习参会人声纹", isOn: setting(\.autoLearnMeetingVoiceprints))
+                        LabeledContent("实时副驾极速模型") {
+                            TextField("可选，留空使用主模型", text: setting(\.llm.copilotModel))
+                        }
+                        Text("中英双语自动译在中文会议中零额外消耗，仅当对方说英语时自动翻译。开启自动学习后，会将发言明确的参会人声纹保存在本机。")
+                            .font(AearFont.meta)
+                            .foregroundStyle(.secondary)
                     }
+                    .padding(.top, 8)
                 }
-                LabeledContent("实时副驾极速模型") {
-                    TextField("可选，留空使用主模型", text: setting(\.llm.copilotModel))
-                }
-                LabeledContent("我的默认角色和底牌") {
-                    TextField("例如，我负责交付，排期需要团队确认", text: setting(\.userRoleBrief), axis: .vertical)
-                        .lineLimit(2...5)
-                }
-                Text("翻译与接话建议需要启用 AI 大模型。使用在线模型时，相关对话、角色说明和命中的项目资料可能发送给模型服务商。共享屏幕前，请先确认对方看不到副驾窗口。")
-                    .font(AearFont.meta)
-                    .foregroundStyle(.secondary)
+                .font(AearFont.metaMedium)
+                .foregroundStyle(.secondary)
             }
             .toggleStyle(.switch)
             .textFieldStyle(.roundedBorder)
@@ -363,156 +402,11 @@ struct SettingsPane: View {
         Binding(
             get: { controller.settings.llm.preset },
             set: { newPreset in
-                controller.updateSettings { $0.llm.applyPreset(newPreset) }
+                controller.updateSettings {
+                    $0.llm.applyPreset(newPreset)
+                }
             }
         )
-    }
-
-    private var multiDeviceSyncSection: some View {
-        GlassCard(cornerRadius: 16, padding: 20) {
-            VStack(alignment: .leading, spacing: 12) {
-                Button {
-                    withAnimation(.easeInOut(duration: 0.18)) { showMultiDeviceSync.toggle() }
-                } label: {
-                    HStack(spacing: 10) {
-                        cardTitle("多端协同（iPhone / Apple Watch，可选）", symbol: "iphone.and.arrow.forward")
-                        Spacer()
-                        if controller.settings.lanSyncEnabled {
-                            Text("已开启 · 指纹 \(controller.lanFingerprint)")
-                                .font(AearFont.meta)
-                                .foregroundStyle(Color(red: 0.16, green: 0.68, blue: 0.56))
-                        }
-                        Image(systemName: showMultiDeviceSync ? "chevron.up" : "chevron.down")
-                            .font(.system(size: 13))
-                            .foregroundStyle(.secondary)
-                    }
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-
-                if showMultiDeviceSync {
-                    Divider().opacity(0.45)
-                    lanSyncBody
-                }
-            }
-        }
-    }
-
-    private var lanSyncBody: some View {
-        VStack(alignment: .leading, spacing: 14) {
-                HStack(spacing: 10) {
-                    Text("局域网互传加密")
-                        .font(AearFont.bodyMedium)
-                    Spacer()
-                    if controller.settings.lanSyncEnabled {
-                        HStack(spacing: 5) {
-                            Image(systemName: "checkmark.shield.fill")
-                                .font(.system(size: 11))
-                            Text("TLS-PSK 双向加密 · 指纹 \(controller.lanFingerprint)")
-                                .font(AearFont.meta)
-                        }
-                        .foregroundStyle(Color(red: 0.16, green: 0.68, blue: 0.56))
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 4)
-                        .background(Color(red: 0.16, green: 0.68, blue: 0.56).opacity(0.14), in: Capsule())
-                    }
-                }
-
-                Toggle("允许已配对的 iPhone / Watch 通过局域网把录音交给本机处理", isOn: setting(\.lanSyncEnabled))
-                    .font(AearFont.body)
-                    .toggleStyle(.switch)
-
-                Text("全程纯局域网直连不上云：采用 256 位预共享密钥 TLS-PSK 双向认证加密 + HMAC 防重放校验 + 音频格式魔数校验，且广播仅暴露匿名指纹，不泄露电脑名称。")
-                    .font(AearFont.meta)
-                    .foregroundStyle(.secondary)
-
-                if controller.settings.lanSyncEnabled {
-                    HStack(spacing: 10) {
-                        Text(showFullPairingCode
-                             ? controller.lanPairingCode
-                             : "EARP-••••-••••-••••-••••-••••-••••-••••-\(controller.lanPairingCode.suffix(4))")
-                            .font(AearFont.mono)
-                            .textSelection(.enabled)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 7)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(Color.primary.opacity(0.055), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-
-                        Button(showPairingQR ? "收起二维码" : "扫码配对") {
-                            withAnimation(.easeInOut(duration: 0.18)) {
-                                showPairingQR.toggle()
-                            }
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .tint(AearTheme.cerulean)
-
-                        Button(showFullPairingCode ? "隐藏" : "显示") {
-                            showFullPairingCode.toggle()
-                        }
-                        .buttonStyle(.bordered)
-
-                        Button(copiedPairingCode ? "已复制" : "复制") {
-                            NSPasteboard.general.clearContents()
-                            NSPasteboard.general.setString(controller.lanPairingCode, forType: .string)
-                            copiedPairingCode = true
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
-                                copiedPairingCode = false
-                            }
-                        }
-                        .buttonStyle(.bordered)
-
-                        Button("重新生成") {
-                            controller.regenerateLanPairingCode()
-                        }
-                        .buttonStyle(.bordered)
-                    }
-
-                    if showPairingQR, let qrImage = Self.makeQRCodeImage(LanSecurity.pairingURI(for: controller.lanPairingCode)) {
-                        HStack(spacing: 16) {
-                            Image(nsImage: qrImage)
-                                .interpolation(.none)
-                                .resizable()
-                                .scaledToFit()
-                                .frame(width: 148, height: 148)
-                                .padding(10)
-                                .background(Color.white, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-
-                            VStack(alignment: .leading, spacing: 6) {
-                                Text("用 iPhone 耳返扫码即可完成安全配对")
-                                    .font(AearFont.calloutMedium)
-                                Text("打开 iPhone 端「设备与同步 → 扫码配对」，对准左侧二维码。配对码仅保存在两台设备的系统钥匙串中，不经过任何云端。")
-                                    .font(AearFont.meta)
-                                    .foregroundStyle(.secondary)
-                                    .fixedSize(horizontal: false, vertical: true)
-                            }
-                        }
-                        .padding(.top, 4)
-                    }
-                }
-
-                Divider().opacity(0.45)
-
-                Toggle("同时开启 iCloud 临时邮局（外出跨网络时自动接力）", isOn: setting(\.iCloudInboxEnabled))
-                    .font(AearFont.body)
-                    .toggleStyle(.switch)
-
-                Text(ICloudInbox.isAvailable
-                     ? "外出不在同 Wi-Fi 时，iPhone 将录音投递到你个人 iCloud Drive 临时收件箱；Mac 自动拉取转写并立即删除云端临时文件，不占 iCloud 空间。"
-                     : "未检测到本机 iCloud Drive，外出录音将在回家连上同一 Wi-Fi 后通过局域网自动补传。")
-                    .font(AearFont.meta)
-                    .foregroundStyle(.secondary)
-        }
-    }
-
-    private static func makeQRCodeImage(_ text: String) -> NSImage? {
-        let filter = CIFilter.qrCodeGenerator()
-        filter.message = Data(text.utf8)
-        filter.correctionLevel = "M"
-        guard let output = filter.outputImage else { return nil }
-        let scaled = output.transformed(by: CGAffineTransform(scaleX: 8, y: 8))
-        let context = CIContext()
-        guard let cg = context.createCGImage(scaled, from: scaled.extent) else { return nil }
-        return NSImage(cgImage: cg, size: NSSize(width: scaled.extent.width, height: scaled.extent.height))
     }
 
     private var recordingCard: some View {
@@ -700,11 +594,19 @@ struct SettingsPane: View {
                         VStack(alignment: .leading, spacing: 3) {
                             Text("收音设备")
                                 .font(AearFont.body)
-                            Text("可独立指定麦克风（如外接领夹麦/USB 麦），不改电脑系统默认")
+                            Text("默认自动检测当前通话麦克风，也可独立指定设备，不改电脑系统默认")
                                 .font(AearFont.meta)
                                 .foregroundStyle(.secondary)
                         }
                         Spacer()
+                        Button("自动检测") {
+                            controller.autoDetectAudioDevices()
+                        }
+                        .font(AearFont.metaMedium)
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .help("自动检测麦克风与外放，并修复无线麦占用扬声器问题")
+
                         InputDeviceMenu(controller: controller) {
                             HStack(spacing: 8) {
                                 Image(systemName: "mic.fill")
@@ -722,6 +624,53 @@ struct SettingsPane: View {
                             .background(Color.primary.opacity(0.055), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
                             .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(AearTheme.glassBorder, lineWidth: 1))
                         }
+                    }
+
+                    HStack(spacing: 12) {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("外放 / 扬声器设备")
+                                .font(AearFont.body)
+                            Text("自动检测电脑播放输出；若无线领夹麦误占系统外放，会自动切回扬声器")
+                                .font(AearFont.meta)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Menu {
+                            let realOutputs = controller.outputDevices.filter { !$0.isVirtual && !$0.isWirelessMicReceiver }
+                            let shownOutputs = realOutputs.isEmpty ? controller.outputDevices.filter { !$0.isVirtual } : realOutputs
+                            ForEach(shownOutputs) { out in
+                                Button {
+                                    controller.selectOutputDevice(out)
+                                } label: {
+                                    let title = "\(out.name)（\(out.transport)）"
+                                    if out.isDefault {
+                                        SwiftUI.Label(title, systemImage: "checkmark")
+                                    } else {
+                                        Text(title)
+                                    }
+                                }
+                            }
+                            Divider()
+                            Button("刷新设备列表") { controller.refreshInputDevices() }
+                            Button("打开系统声音设置…") { controller.openSystemSoundSettings() }
+                        } label: {
+                            HStack(spacing: 8) {
+                                Image(systemName: "speaker.wave.2.fill")
+                                    .font(.system(size: 13))
+                                    .foregroundStyle(AearTheme.cerulean)
+                                Text(controller.displayedOutputName)
+                                    .font(AearFont.calloutMedium)
+                                    .lineLimit(1)
+                                Image(systemName: "chevron.up.chevron.down")
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(.secondary)
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 7)
+                            .background(Color.primary.opacity(0.055), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(AearTheme.glassBorder, lineWidth: 1))
+                        }
+                        .menuStyle(.borderlessButton)
                     }
 
                     if controller.isUsingFallbackInput {
@@ -1171,21 +1120,28 @@ struct SettingsPane: View {
                     }
                 }
 
-                Toggle("转写后自动删除没有语音的录音块（推荐开启）", isOn: setting(\.deleteSilentAudio))
-                    .font(AearFont.body)
-                    .toggleStyle(.switch)
+                DisclosureGroup("静音空间优化（默认已自动清理无声录音块）", isExpanded: $showSilentAudioAdvanced) {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Toggle("转写后自动删除没有语音的录音块（推荐开启）", isOn: setting(\.deleteSilentAudio))
+                            .font(AearFont.body)
+                            .toggleStyle(.switch)
 
-                HStack(spacing: 10) {
-                    Text(controller.silentCleanupMessage ?? "可手动清理之前保留的无声历史音频以释放空间")
-                        .font(AearFont.meta)
-                        .foregroundStyle(controller.silentCleanupMessage != nil ? AearTheme.cerulean : .secondary)
-                    Spacer()
-                    Button("清理历史静音块") {
-                        controller.cleanExistingSilentAudio()
+                        HStack(spacing: 10) {
+                            Text(controller.silentCleanupMessage ?? "可手动清理之前保留的无声历史音频以释放空间")
+                                .font(AearFont.meta)
+                                .foregroundStyle(controller.silentCleanupMessage != nil ? AearTheme.cerulean : .secondary)
+                            Spacer()
+                            Button("清理历史静音块") {
+                                controller.cleanExistingSilentAudio()
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        }
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
+                    .padding(.top, 8)
                 }
+                .font(AearFont.metaMedium)
+                .foregroundStyle(.secondary)
 
                 if transcript.failed > 0 {
                     HStack {

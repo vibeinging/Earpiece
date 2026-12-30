@@ -54,7 +54,7 @@ final class SenseVoiceIntegrationTests: XCTestCase {
                 SpeechSpan(startMS: 2_320, endMS: 32_000)
             ],
             pauses: [PauseSpan(startMS: 20_000, endMS: 20_500)],
-            durationMS: 33_000, skipsSilent: true
+            durationMS: 33_000, skipsSilent: true, mergeGapMS: 320
         )
         XCTAssertEqual(windows.map { $0.startMS }, [100, 2_320, 20_250])
         XCTAssertEqual(windows.map { $0.endMS }, [2_000, 20_250, 32_000])
@@ -93,7 +93,7 @@ final class SenseVoiceIntegrationTests: XCTestCase {
     }
 
     func testLiveDraftFinalAndWallClockAcrossPackets() {
-        var buffer = LiveTranscriber.SenseVoiceBuffer()
+        var buffer = LiveTranscriber.SenseVoiceBuffer(finalSilenceMS: 450, draftIntervalMS: 750)
         func feed(_ count: Int, _ level: Float, _ start: Int64) -> [LiveTranscriber.SenseVoiceBuffer.Window] {
             [Float](repeating: level, count: count).withUnsafeBufferPointer { buffer.append($0, wallStartMS: start) }
         }
@@ -138,5 +138,63 @@ final class SenseVoiceIntegrationTests: XCTestCase {
         let result = try await SenseVoiceService.shared.transcribeSamples([])
         XCTAssertTrue(result.isNonSpeech)
         XCTAssertTrue(result.text.isEmpty)
+    }
+
+    func testPreprocessorPaddingAlignsToTracedLFRRemainder() {
+        XCTAssertTrue(SenseVoiceService.padForPreprocessor([]).isEmpty)
+        for length in [600, 4_400, 76_288, 76_400, 84_480, 129_536, 207_360] {
+            let padded = SenseVoiceService.padForPreprocessor([Float](repeating: 0.1, count: length))
+            XCTAssertGreaterThanOrEqual(padded.count, max(length, 4_400))
+            XCTAssertEqual(padded.count % 960, 560, "length \(length) did not align to 560 mod 960")
+        }
+    }
+
+    func testKanaHangulDetectionAndCollapsedEnglishHallucinationGuard() {
+        XCTAssertTrue(SenseVoiceService.containsKanaOrHangul("う？"))
+        XCTAssertTrue(SenseVoiceService.containsKanaOrHangul("が？"))
+        XCTAssertTrue(SenseVoiceService.containsKanaOrHangul("안녕하세요"))
+        XCTAssertEqual(SenseVoiceService.stripKanaAndHangul("测试うが"), "测试")
+        XCTAssertFalse(SenseVoiceService.containsKanaOrHangul("L1哎，那看起来L5是level更高的，是吗？"))
+
+        XCTAssertTrue(SenseVoiceService.looksLikeCollapsedEnglishHallucination("The.", sampleCount: 80_000))
+        XCTAssertTrue(SenseVoiceService.looksLikeCollapsedEnglishHallucination("So.", sampleCount: 76_288))
+        XCTAssertFalse(SenseVoiceService.looksLikeCollapsedEnglishHallucination("The.", sampleCount: 12_000))
+        XCTAssertFalse(SenseVoiceService.looksLikeCollapsedEnglishHallucination("Let's review the release plan for tomorrow.", sampleCount: 80_000))
+    }
+
+    func testDefaultLiveBufferAndSegmentCoalescingBridgeClausePauses() {
+        // Default live buffer (900ms silence) keeps a 600ms mid-sentence breath inside a single utterance.
+        var buffer = LiveTranscriber.SenseVoiceBuffer()
+        let firstHalf = [Float](repeating: 0.1, count: 16_000)
+        let midPause = [Float](repeating: 0, count: 9_600) // 600 ms
+        let secondHalf = [Float](repeating: 0.1, count: 16_000)
+        let endSilence = [Float](repeating: 0, count: 14_400) // 900 ms
+        let combined = firstHalf + midPause + secondHalf + endSilence
+        let windows = combined.withUnsafeBufferPointer { buffer.append($0, wallStartMS: 1_000) }
+        let finals = windows.filter(\.isFinal)
+        XCTAssertEqual(finals.count, 1)
+        XCTAssertEqual(finals.first?.startMS, 1_000)
+        XCTAssertEqual(finals.first?.endMS, 3_600)
+
+        // Offline coalescer merges short clause fragments separated by brief pauses while keeping distinct long turns separate.
+        let fragmented = [
+            TranscribedSegment(startMS: 10_000, endMS: 13_488, text: "哎，现在看他排队差不多要以10个小时。"),
+            TranscribedSegment(startMS: 13_840, endMS: 16_048, text: "今天晚上9点了。"),
+            TranscribedSegment(startMS: 19_000, endMS: 24_000, text: "下一段独立的话。"),
+        ]
+        let merged = SpeechEngine.coalesceFragmentedSegments(fragmented)
+        XCTAssertEqual(merged.count, 2)
+        XCTAssertEqual(merged[0].text, "哎，现在看他排队差不多要以10个小时，今天晚上9点了。")
+        XCTAssertEqual(merged[0].endMS, 16_048)
+        XCTAssertEqual(merged[1].text, "下一段独立的话。")
+
+        // Incomplete dangling connector ("那个") bridges a 2.8s mid-sentence thinking pause.
+        let dangling = [
+            TranscribedSegment(startMS: 10_000, endMS: 18_432, text: "我们群里那个啥朱老师让对一下，就是我们那个那个视频那个。"),
+            TranscribedSegment(startMS: 21_260, endMS: 23_036, text: "那个有看吗？"),
+        ]
+        let mergedDangling = SpeechEngine.coalesceFragmentedSegments(dangling)
+        XCTAssertEqual(mergedDangling.count, 1)
+        XCTAssertEqual(mergedDangling[0].text, "我们群里那个啥朱老师让对一下，就是我们那个那个视频那个，那个有看吗？")
     }
 }

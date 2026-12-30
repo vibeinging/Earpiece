@@ -3,6 +3,8 @@ import Foundation
 /// Output returned by any `PiAgentTool` execution. Errors are returned as data (`isError = true`)
 /// rather than throwing out of the agent loop so the model can recover or switch tools.
 public struct PiToolExecutionResult: Equatable, Sendable {
+    static let cancelled = PiToolExecutionResult(content: "Operation cancelled.", isError: true, summary: "操作已取消")
+
     public var content: String
     public var isError: Bool
     public var citations: [String]
@@ -16,6 +18,17 @@ public struct PiToolExecutionResult: Equatable, Sendable {
     }
 }
 
+extension JSONValue {
+    var exactInt64: Int64? {
+        switch self {
+        case .int(let i): return i
+        case .double(let d): return Int64(exactly: d)
+        case .string(let s): return Int64(s.trimmingCharacters(in: .whitespacesAndNewlines))
+        default: return nil
+        }
+    }
+}
+
 public protocol PiAgentTool: Sendable {
     var name: String { get }
     var promptSnippet: String { get }
@@ -25,11 +38,12 @@ public protocol PiAgentTool: Sendable {
 }
 
 public enum PiAgentToolRegistry {
-    /// Builds the full orthogonal read-only toolset for the Mini-Pi Agent Loop.
+    /// Builds the full toolset for the in-app Mini-Pi Agent Loop (workspace + git + Earpiece + macOS tools).
     public static func defaultTools(
         workspaceIndexer: WorkspaceIndexer,
         store: Store?,
-        pinnedMeetingKeys: [String] = []
+        pinnedMeetingKeys: [String] = [],
+        onTodosMutated: (@Sendable () -> Void)? = nil
     ) -> [any PiAgentTool] {
         var tools: [any PiAgentTool] = [
             PiReadTool(indexer: workspaceIndexer),
@@ -40,8 +54,31 @@ public enum PiAgentToolRegistry {
         #if os(macOS)
         tools.append(PiGitTool(indexer: workspaceIndexer))
         #endif
-        tools.append(PiSearchMeetingsTool(store: store, pinnedMeetingKeys: pinnedMeetingKeys))
-        tools.append(PiReadMeetingTool(store: store))
+        tools.append(contentsOf: mcpTools(store: store, pinnedMeetingKeys: pinnedMeetingKeys, onStoreMutated: onTodosMutated))
+        return tools
+    }
+
+    /// Builds the Earpiece domain & macOS meeting toolset exposed to external MCP clients
+    /// (Codex, Claude Code, Cursor, Antigravity) without colliding with their own coding tools.
+    public static func mcpTools(
+        store: Store?,
+        pinnedMeetingKeys: [String] = [],
+        onStoreMutated: (@Sendable () -> Void)? = nil,
+        liveSnapshotURL: URL? = nil
+    ) -> [any PiAgentTool] {
+        var tools: [any PiAgentTool] = [
+            PiReadLiveTranscriptTool(store: store, liveSnapshotURL: liveSnapshotURL),
+            PiSearchMeetingsTool(store: store, pinnedMeetingKeys: pinnedMeetingKeys),
+            PiReadMeetingTool(store: store),
+            PiSearchBySpeakerTool(store: store),
+            PiManageTodosTool(store: store, onTodosMutated: onStoreMutated),
+            PiManageNotesTool(store: store, onStoreMutated: onStoreMutated),
+            PiUpdateMeetingSummaryTool(store: store, onStoreMutated: onStoreMutated),
+        ]
+        #if os(macOS)
+        tools.append(PiCalendarTool())
+        tools.append(PiScheduleReminderTool())
+        #endif
         return tools
     }
 }
@@ -661,6 +698,31 @@ public struct PiSearchMeetingsTool: PiAgentTool {
 
 // MARK: - 7. read_meeting
 
+/// Both meeting tools use the same start times, including meetings with no summary or no transcript.
+struct PiMeeting {
+    let startMS: Int64
+    let summary: ConversationSummaryRecord?
+    let segments: [SegmentRecord]
+
+    static func load(day: String, store: Store) throws -> [PiMeeting] {
+        let records = try store.conversationSummaries(onDay: day)
+        let summaries = Dictionary(uniqueKeysWithValues: records.map { ($0.conversationStartMS, $0) })
+        let segments = try store.segments(onDay: day)
+        let groups = ConversationGrouper.group(segments)
+        let starts = Set(groups.map(\.startMS)).union(summaries.keys).sorted()
+
+        // A later meeting's first segment must never be included in an earlier meeting's edit.
+        var byStart: [Int64: [SegmentRecord]] = [:]
+        var index = 0
+        for segment in segments {
+            while index + 1 < starts.count && segment.startMS >= starts[index + 1] { index += 1 }
+            guard index < starts.count, segment.startMS >= starts[index] else { continue }
+            byStart[starts[index], default: []].append(segment)
+        }
+        return starts.map { PiMeeting(startMS: $0, summary: summaries[$0], segments: byStart[$0] ?? []) }
+    }
+}
+
 public struct PiReadMeetingTool: PiAgentTool {
     private let store: Store?
 
@@ -713,87 +775,40 @@ public struct PiReadMeetingTool: PiAgentTool {
               !day.isEmpty else {
             return PiToolExecutionResult(content: "Missing required parameter: day (YYYY-MM-DD)", isError: true, summary: "缺少 day 参数")
         }
-        let targetStartMS: Int64? = {
-            if let v = arguments["conversation_start_ms"] {
-                switch v {
-                case .int(let i): return i
-                case .double(let d) where d.isFinite: return Int64(d)
-                case .string(let s): return Int64(s.trimmingCharacters(in: .whitespacesAndNewlines))
-                default: return nil
-                }
-            }
-            return nil
-        }()
+        let targetStartMS = arguments["conversation_start_ms"]?.exactInt64
+        guard arguments["conversation_start_ms"] == nil || targetStartMS != nil else {
+            return PiToolExecutionResult(content: "Invalid conversation_start_ms.", isError: true, summary: "会议开始时间无效")
+        }
         let offset = max(1, arguments["offset"]?.intValue ?? 1)
         let limit = max(1, min(arguments["limit"]?.intValue ?? 150, 400))
 
         do {
-            let summaries = try store.conversationSummaries(onDay: day)
-            let segments = try store.segments(onDay: day)
-            let notes = try store.notes(onDay: day)
-            let conversations = ConversationGrouper.group(segments)
-
-            guard !segments.isEmpty || !summaries.isEmpty else {
+            let meetings = try PiMeeting.load(day: day, store: store)
+            guard let meeting = meetings.last(where: { targetStartMS == nil || $0.startMS == targetStartMS }) else {
+                let selector = targetStartMS.map { " at conversation_start_ms=\($0)" } ?? ""
                 return PiToolExecutionResult(
-                    content: "No recorded meeting found on \(day).",
-                    isError: false,
-                    summary: "\(day) 无会议记录"
+                    content: "No recorded meeting found on \(day)\(selector).",
+                    isError: targetStartMS != nil,
+                    summary: "未找到指定会议"
                 )
             }
-
-            let chosenSummary: ConversationSummaryRecord?
-            let chosenSegments: [SegmentRecord]
-            let chosenTitle: String
-            let chosenStartMS: Int64
-
-            if let targetStartMS {
-                chosenSummary = summaries.first(where: { $0.conversationStartMS == targetStartMS })
-                if let conv = conversations.first(where: { $0.startMS == targetStartMS }) {
-                    chosenSegments = conv.segments
-                    chosenStartMS = conv.startMS
-                } else if let sum = chosenSummary {
-                    chosenSegments = segments.filter { $0.startMS >= sum.conversationStartMS && $0.startMS <= sum.conversationEndMS }
-                    chosenStartMS = sum.conversationStartMS
-                } else if let nearest = conversations.min(by: { abs($0.startMS - targetStartMS) < abs($1.startMS - targetStartMS) }) {
-                    chosenSegments = nearest.segments
-                    chosenStartMS = nearest.startMS
-                } else {
-                    chosenSegments = segments
-                    chosenStartMS = segments.first?.startMS ?? targetStartMS
-                }
-                chosenTitle = chosenSummary?.title ?? "对话记录"
-            } else if conversations.count == 1 {
-                chosenSegments = conversations[0].segments
-                chosenStartMS = conversations[0].startMS
-                chosenSummary = summaries.first(where: { $0.conversationStartMS == chosenStartMS }) ?? summaries.first
-                chosenTitle = chosenSummary?.title ?? "对话记录"
-            } else if let lastSummary = summaries.last, conversations.isEmpty {
-                chosenSummary = lastSummary
-                chosenSegments = []
-                chosenStartMS = lastSummary.conversationStartMS
-                chosenTitle = lastSummary.title
-            } else {
-                // Multiple meetings on this day and no conversation_start_ms given: list meetings + read the latest one.
-                let latest = conversations.last!
-                chosenSegments = latest.segments
-                chosenStartMS = latest.startMS
-                chosenSummary = summaries.first(where: { $0.conversationStartMS == chosenStartMS })
-                chosenTitle = chosenSummary?.title ?? "对话记录"
-            }
-
+            let chosenStartMS = meeting.startMS
+            let chosenSegments = meeting.segments
+            let chosenTitle = meeting.summary?.title ?? "对话记录"
+            let notes = try store.notes(onDay: day)
             var sections: [String] = []
             let clock = DayTime.clockString(forMS: chosenStartMS)
             sections.append("# \(day) \(clock) \(chosenTitle)")
 
-            if targetStartMS == nil && conversations.count > 1 {
-                let others = conversations.map { conv -> String in
-                    let t = summaries.first(where: { $0.conversationStartMS == conv.startMS })?.title ?? "对话记录"
-                    return "- conversation_start_ms=\(conv.startMS) (\(DayTime.clockString(forMS: conv.startMS))) \(t) [\(conv.segments.count) lines]"
+            if targetStartMS == nil && meetings.count > 1 {
+                let others = meetings.map { other -> String in
+                    let title = other.summary?.title ?? "对话记录"
+                    return "- conversation_start_ms=\(other.startMS) (\(DayTime.clockString(forMS: other.startMS))) \(title) [\(other.segments.count) lines]"
                 }.joined(separator: "\n")
-                sections.append("Note: \(conversations.count) meetings exist on \(day). Showing the latest one; pass conversation_start_ms to read another:\n\(others)")
+                sections.append("Note: \(meetings.count) meetings exist on \(day). Showing the latest one; pass conversation_start_ms to read another:\n\(others)")
             }
 
-            if let summary = chosenSummary {
+            if let summary = meeting.summary {
                 var sumBlock = ["## Summary\n\(summary.summary)"]
                 if !summary.keyPoints.isEmpty {
                     sumBlock.append("## Key Points\n" + summary.keyPoints.map { "- \($0)" }.joined(separator: "\n"))
@@ -846,5 +861,464 @@ public struct PiReadMeetingTool: PiAgentTool {
                 summary: "读取会议失败"
             )
         }
+    }
+}
+
+// MARK: - 8. manage_todos
+
+public struct PiManageTodosTool: PiAgentTool {
+    private let store: Store?
+    private let onTodosMutated: (@Sendable () -> Void)?
+
+    public init(store: Store?, onTodosMutated: (@Sendable () -> Void)? = nil) {
+        self.store = store
+        self.onTodosMutated = onTodosMutated
+    }
+
+    public let name = "manage_todos"
+    public let promptSnippet = "List, add, complete, reopen, or delete todo items in Earpiece's Todo List"
+    public let promptGuidelines = [
+        "Use manage_todos whenever the user asks to create todos/action items, inspect existing todos, mark tasks done/undone, or delete todos.",
+    ]
+
+    public var definition: LLMToolDefinition {
+        LLMToolDefinition(
+            name: name,
+            description: "Read or update Earpiece's built-in Todo List (synced live with the Todo tab and floating Todo capsule). Supports actions: list, add (single or batch), complete, reopen, delete.",
+            parameters: [
+                "type": .string("object"),
+                "properties": .object([
+                    "action": .object([
+                        "type": .string("string"),
+                        "enum": .array([.string("list"), .string("add"), .string("complete"), .string("reopen"), .string("delete")]),
+                        "description": .string("Todo operation to perform."),
+                    ]),
+                    "status": .object([
+                        "type": .string("string"),
+                        "enum": .array([.string("open"), .string("done"), .string("all")]),
+                        "description": .string("Filter for action='list' (default: 'open')."),
+                    ]),
+                    "items": .object([
+                        "type": .string("array"),
+                        "description": .string("List of todo items to add when action='add'."),
+                        "items": .object([
+                            "type": .string("object"),
+                            "properties": .object([
+                                "task": .object([
+                                    "type": .string("string"),
+                                    "description": .string("Clear, actionable todo description."),
+                                ]),
+                                "owner": .object([
+                                    "type": .string("string"),
+                                    "description": .string("Owner name (defaults to '我')."),
+                                ]),
+                                "day": .object([
+                                    "type": .string("string"),
+                                    "description": .string("Optional YYYY-MM-DD date of the originating meeting (defaults to today)."),
+                                ]),
+                                "conversation_start_ms": .object([
+                                    "type": .string("integer"),
+                                    "description": .string("Optional originating meeting conversation_start_ms to link back to the meeting record."),
+                                ]),
+                                "source_title": .object([
+                                    "type": .string("string"),
+                                    "description": .string("Optional originating meeting title displayed as the todo source."),
+                                ]),
+                            ]),
+                            "required": .array([.string("task")]),
+                        ]),
+                    ]),
+                    "task": .object([
+                        "type": .string("string"),
+                        "description": .string("Shorthand for adding a single todo when action='add' without using 'items'."),
+                    ]),
+                    "owner": .object([
+                        "type": .string("string"),
+                        "description": .string("Optional owner for single-item 'add' (defaults to '我')."),
+                    ]),
+                    "day": .object([
+                        "type": .string("string"),
+                        "description": .string("Optional YYYY-MM-DD date for single-item 'add'."),
+                    ]),
+                    "conversation_start_ms": .object([
+                        "type": .string("integer"),
+                        "description": .string("Optional originating meeting start timestamp for single-item 'add'."),
+                    ]),
+                    "source_title": .object([
+                        "type": .string("string"),
+                        "description": .string("Optional originating meeting title for single-item 'add'."),
+                    ]),
+                    "ids": .object([
+                        "type": .string("array"),
+                        "items": .object(["type": .string("string")]),
+                        "description": .string("Todo IDs (returned by action='list') for complete, reopen, or delete."),
+                    ]),
+                    "id": .object([
+                        "type": .string("string"),
+                        "description": .string("Single todo ID shorthand for complete, reopen, or delete."),
+                    ]),
+                ]),
+                "required": .array([.string("action")]),
+            ]
+        )
+    }
+
+    public func execute(arguments: [String: JSONValue]) async -> PiToolExecutionResult {
+        guard !Task.isCancelled else { return .cancelled }
+        guard let store else {
+            return PiToolExecutionResult(
+                content: "Earpiece todo store is unavailable in this session.",
+                isError: true,
+                summary: "待办库不可用"
+            )
+        }
+        guard let action = arguments["action"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() else {
+            return PiToolExecutionResult(
+                content: "Missing required parameter: action (list, add, complete, reopen, delete).",
+                isError: true,
+                summary: "缺少 action 参数"
+            )
+        }
+
+        switch action {
+        case "list":
+            return listTodos(store: store, status: arguments["status"]?.stringValue?.lowercased() ?? "open")
+        case "add":
+            return addTodos(store: store, arguments: arguments)
+        case "complete":
+            return setDone(store: store, arguments: arguments, isDone: true)
+        case "reopen":
+            return setDone(store: store, arguments: arguments, isDone: false)
+        case "delete":
+            return deleteTodos(store: store, arguments: arguments)
+        default:
+            return PiToolExecutionResult(
+                content: "Unsupported action '\(action)'. Allowed: list, add, complete, reopen, delete.",
+                isError: true,
+                summary: "不支持的待办操作"
+            )
+        }
+    }
+
+    private func listTodos(store: Store, status: String) -> PiToolExecutionResult {
+        do {
+            let summaries = try store.recentConversationSummaries(limitDays: 60)
+            let manual = try store.manualTodos()
+            var lines: [String] = []
+
+            func shouldInclude(_ isDone: Bool) -> Bool {
+                switch status {
+                case "done": return isDone
+                case "all": return true
+                default: return !isDone
+                }
+            }
+
+            for item in manual where shouldInclude(item.isDone) {
+                let mark = item.isDone ? "[x]" : "[ ]"
+                let source = item.sourceTitle.map { " | 来源: \($0)" } ?? ""
+                lines.append("- \(mark) id=manual:\(item.id) | [\(item.owner)] \(item.task) (\(item.day)\(source))")
+            }
+            for summary in summaries {
+                for item in summary.actionItems where shouldInclude(item.isDone) {
+                    let mark = item.isDone ? "[x]" : "[ ]"
+                    lines.append("- \(mark) id=ai:\(summary.day):\(summary.conversationStartMS):\(item.id) | [\(item.owner)] \(item.task) (\(summary.day) | 来源: \(summary.title))")
+                }
+            }
+
+            if lines.isEmpty {
+                let label = status == "done" ? "已完成" : (status == "all" ? "" : "未完成")
+                return PiToolExecutionResult(
+                    content: "No \(status) todo items found in Earpiece.",
+                    isError: false,
+                    summary: "暂无\(label)待办"
+                )
+            }
+            return PiToolExecutionResult(
+                content: "Earpiece Todo List (\(status), \(lines.count) items):\n" + lines.joined(separator: "\n"),
+                isError: false,
+                summary: "查看 \(lines.count) 条待办"
+            )
+        } catch {
+            return PiToolExecutionResult(
+                content: "Failed to list todos: \(error.localizedDescription)",
+                isError: true,
+                summary: "读取待办失败"
+            )
+        }
+    }
+
+    private struct PendingTodo {
+        var task: String
+        var owner: String
+        var day: String
+        var conversationStartMS: Int64?
+        var sourceTitle: String?
+    }
+
+    private func addTodos(store: Store, arguments: [String: JSONValue]) -> PiToolExecutionResult {
+        let today = DayTime.dayKey(for: Date())
+        let defaultDay = arguments["day"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let defaultStartMS = arguments["conversation_start_ms"]?.exactInt64
+        let defaultSourceTitle = arguments["source_title"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let defaultOwner = arguments["owner"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        var pending: [PendingTodo] = []
+        if let rawItems = arguments["items"]?.arrayValue {
+            for entry in rawItems {
+                guard let obj = entry.objectValue,
+                      let rawTask = obj["task"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !rawTask.isEmpty else { continue }
+                let ownerRaw = obj["owner"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) ?? defaultOwner ?? ""
+                let dayRaw = obj["day"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) ?? defaultDay ?? ""
+                let startMS = obj["conversation_start_ms"]?.exactInt64 ?? defaultStartMS
+                let titleRaw = obj["source_title"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) ?? defaultSourceTitle
+                pending.append(PendingTodo(
+                    task: rawTask,
+                    owner: ownerRaw.isEmpty ? "我" : ownerRaw,
+                    day: dayRaw.isEmpty ? today : dayRaw,
+                    conversationStartMS: startMS,
+                    sourceTitle: (titleRaw?.isEmpty == false) ? titleRaw : nil
+                ))
+            }
+        } else if let rawTask = arguments["task"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines), !rawTask.isEmpty {
+            let ownerRaw = defaultOwner ?? ""
+            let dayRaw = defaultDay ?? ""
+            pending.append(PendingTodo(
+                task: rawTask,
+                owner: ownerRaw.isEmpty ? "我" : ownerRaw,
+                day: dayRaw.isEmpty ? today : dayRaw,
+                conversationStartMS: defaultStartMS,
+                sourceTitle: (defaultSourceTitle?.isEmpty == false) ? defaultSourceTitle : nil
+            ))
+        }
+
+        guard !pending.isEmpty else {
+            return PiToolExecutionResult(
+                content: "No valid todo items provided. Pass 'items': [{\"task\": \"...\"}] or 'task': \"...\".",
+                isError: true,
+                summary: "缺少待办内容"
+            )
+        }
+
+        do {
+            var addedLines: [String] = []
+            var skippedLines: [String] = []
+            var newlyCreated: [ManualTodoRecord] = []
+            try store.updateManualTodos { existingManual in
+                let existingSummaries = try store.recentConversationSummaries(limitDays: 60)
+                // Automatic summary matching is deliberately fuzzy. Explicit adds
+                // must preserve small differences such as invoice or issue numbers.
+                func taskKey(_ task: String) -> String {
+                    task.split(whereSeparator: \.isWhitespace).joined(separator: " ").lowercased()
+                }
+                var existingOpenTasks = Set(existingManual.filter { !$0.isDone }.map { taskKey($0.task) })
+                for summary in existingSummaries {
+                    existingOpenTasks.formUnion(summary.actionItems.filter { !$0.isDone }.map { taskKey($0.task) })
+                }
+
+                var daySummariesCache: [String: [ConversationSummaryRecord]] = [:]
+                let baseNow = DayTime.nowMS()
+
+                for (idx, item) in pending.enumerated() {
+                    try Task.checkCancellation()
+                    guard existingOpenTasks.insert(taskKey(item.task)).inserted else {
+                        skippedLines.append("- [skipped duplicate] [\(item.owner)] \(item.task)")
+                        continue
+                    }
+                    var resolvedTitle = item.sourceTitle
+                    if resolvedTitle == nil, let startMS = item.conversationStartMS {
+                        let daySums: [ConversationSummaryRecord]
+                        if let cached = daySummariesCache[item.day] {
+                            daySums = cached
+                        } else {
+                            daySums = try store.conversationSummaries(onDay: item.day)
+                            daySummariesCache[item.day] = daySums
+                        }
+                        resolvedTitle = daySums.first(where: { $0.conversationStartMS == startMS })?.title
+                    }
+                    let record = ManualTodoRecord(
+                        task: item.task,
+                        owner: item.owner,
+                        day: item.day,
+                        createdMS: baseNow + Int64(pending.count - idx),
+                        isDone: false,
+                        sourceTitle: resolvedTitle,
+                        conversationStartMS: item.conversationStartMS
+                    )
+                    newlyCreated.append(record)
+                    let src = resolvedTitle.map { " | 来源: \($0)" } ?? ""
+                    addedLines.append("- [added] id=manual:\(record.id) | [\(record.owner)] \(record.task) (\(record.day)\(src))")
+                }
+                existingManual.insert(contentsOf: newlyCreated, at: 0)
+            }
+
+            if !newlyCreated.isEmpty {
+                onTodosMutated?()
+                StorageLayout.postStoreDidMutate()
+            }
+
+            var report: [String] = []
+            if !addedLines.isEmpty {
+                report.append("Added \(newlyCreated.count) todo(s) to Earpiece Todo List:\n" + addedLines.joined(separator: "\n"))
+            }
+            if !skippedLines.isEmpty {
+                report.append("Skipped \(skippedLines.count) already-open duplicate(s):\n" + skippedLines.joined(separator: "\n"))
+            }
+            let summaryText: String
+            if newlyCreated.isEmpty {
+                summaryText = "跳过 \(skippedLines.count) 条重复待办"
+            } else if skippedLines.isEmpty {
+                summaryText = "已写入 \(newlyCreated.count) 条待办"
+            } else {
+                summaryText = "已写入 \(newlyCreated.count) 条待办（跳过 \(skippedLines.count) 条重复）"
+            }
+            return PiToolExecutionResult(
+                content: report.joined(separator: "\n\n"),
+                isError: false,
+                summary: summaryText
+            )
+        } catch {
+            return PiToolExecutionResult(
+                content: "Failed to save todos: \(error.localizedDescription)",
+                isError: true,
+                summary: "保存待办失败"
+            )
+        }
+    }
+
+    private func setDone(store: Store, arguments: [String: JSONValue], isDone: Bool) -> PiToolExecutionResult {
+        let targets = extractIDs(from: arguments)
+        guard !targets.isEmpty else {
+            return PiToolExecutionResult(
+                content: "Missing required 'ids' (or 'id') parameter. Call manage_todos with action='list' first to get IDs.",
+                isError: true,
+                summary: "缺少待办 ID"
+            )
+        }
+
+        do {
+            var updated: [String] = []
+            var notFound: [String] = []
+
+            try store.updateManualTodos { manual in
+                for rawID in targets {
+                    try Task.checkCancellation()
+                    if let parsedAI = parseAITodoID(rawID) {
+                        if try store.setActionItemDone(day: parsedAI.day, conversationStartMS: parsedAI.startMS, actionItemID: parsedAI.itemID, isDone: isDone) {
+                            updated.append(rawID)
+                        } else {
+                            notFound.append(rawID)
+                        }
+                    } else {
+                        let cleanID = rawID.hasPrefix("manual:") ? String(rawID.dropFirst("manual:".count)) : rawID
+                        if let idx = manual.firstIndex(where: { $0.id == cleanID }) {
+                            manual[idx].isDone = isDone
+                            updated.append("manual:\(cleanID)")
+                        } else {
+                            notFound.append(rawID)
+                        }
+                    }
+                }
+            }
+            if !updated.isEmpty {
+                onTodosMutated?()
+                StorageLayout.postStoreDidMutate()
+            }
+
+            let verb = isDone ? "completed" : "reopened"
+            let zhVerb = isDone ? "标记完成" : "重新打开"
+            var msg = "Marked \(updated.count) todo(s) as \(verb): \(updated.joined(separator: ", "))"
+            if !notFound.isEmpty {
+                msg += "\nNot found: \(notFound.joined(separator: ", "))"
+            }
+            return PiToolExecutionResult(
+                content: msg,
+                isError: updated.isEmpty,
+                summary: updated.isEmpty ? "未找到对应待办" : "已\(zhVerb) \(updated.count) 条待办"
+            )
+        } catch {
+            return PiToolExecutionResult(
+                content: "Failed to update todos: \(error.localizedDescription)",
+                isError: true,
+                summary: "更新待办失败"
+            )
+        }
+    }
+
+    private func deleteTodos(store: Store, arguments: [String: JSONValue]) -> PiToolExecutionResult {
+        let targets = extractIDs(from: arguments)
+        guard !targets.isEmpty else {
+            return PiToolExecutionResult(
+                content: "Missing required 'ids' (or 'id') parameter. Call manage_todos with action='list' first to get IDs.",
+                isError: true,
+                summary: "缺少待办 ID"
+            )
+        }
+
+        do {
+            var deleted: [String] = []
+            var notFound: [String] = []
+
+            try store.updateManualTodos { manual in
+                for rawID in targets {
+                    try Task.checkCancellation()
+                    if let parsedAI = parseAITodoID(rawID) {
+                        if try store.deleteActionItem(day: parsedAI.day, conversationStartMS: parsedAI.startMS, actionItemID: parsedAI.itemID) {
+                            deleted.append(rawID)
+                        } else {
+                            notFound.append(rawID)
+                        }
+                    } else {
+                        let cleanID = rawID.hasPrefix("manual:") ? String(rawID.dropFirst("manual:".count)) : rawID
+                        let before = manual.count
+                        manual.removeAll { $0.id == cleanID }
+                        if manual.count < before {
+                            deleted.append("manual:\(cleanID)")
+                        } else {
+                            notFound.append(rawID)
+                        }
+                    }
+                }
+            }
+            if !deleted.isEmpty {
+                onTodosMutated?()
+                StorageLayout.postStoreDidMutate()
+            }
+
+            var msg = "Deleted \(deleted.count) todo(s): \(deleted.joined(separator: ", "))"
+            if !notFound.isEmpty {
+                msg += "\nNot found: \(notFound.joined(separator: ", "))"
+            }
+            return PiToolExecutionResult(
+                content: msg,
+                isError: deleted.isEmpty,
+                summary: deleted.isEmpty ? "未找到对应待办" : "已删除 \(deleted.count) 条待办"
+            )
+        } catch {
+            return PiToolExecutionResult(
+                content: "Failed to delete todos: \(error.localizedDescription)",
+                isError: true,
+                summary: "删除待办失败"
+            )
+        }
+    }
+
+    private func extractIDs(from arguments: [String: JSONValue]) -> [String] {
+        var ids: [String] = []
+        if let arr = arguments["ids"]?.arrayValue {
+            ids.append(contentsOf: arr.compactMap(\.stringValue).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty })
+        }
+        if let single = arguments["id"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines), !single.isEmpty {
+            ids.append(single)
+        }
+        return ids
+    }
+
+    private func parseAITodoID(_ raw: String) -> (day: String, startMS: Int64, itemID: String)? {
+        guard raw.hasPrefix("ai:") else { return nil }
+        let parts = raw.dropFirst(3).split(separator: ":", maxSplits: 2)
+        guard parts.count == 3, let startMS = Int64(parts[1]) else { return nil }
+        return (String(parts[0]), startMS, String(parts[2]))
     }
 }

@@ -129,6 +129,7 @@ final class PiAgentLoopTests: XCTestCase {
         #endif
         XCTAssertTrue(prompt.contains("- search_meetings: Search recorded meeting transcripts, summaries, notes, and action items"))
         XCTAssertTrue(prompt.contains("- read_meeting: Read full transcript and summary of a recorded meeting"))
+        XCTAssertTrue(prompt.contains("- manage_todos: List, add, complete, reopen, or delete todo items in Earpiece's Todo List"))
         XCTAssertTrue(prompt.contains("Additional tools may be available.\n</tools>"))
         XCTAssertTrue(prompt.contains("<rules>"))
         XCTAssertTrue(prompt.contains("- Be concise in your responses"))
@@ -386,4 +387,84 @@ final class PiAgentLoopTests: XCTestCase {
         XCTAssertEqual(afterStop.last?.isStreaming, false)
     }
     #endif
+
+    // 6. manage_todos tool: batch add with meeting attribution, deduplication, list, complete, reopen, delete & live callback
+    func testManageTodosToolFullLifecycle() async throws {
+        let root = try makeTempWorkspace()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (store, day, startMS) = try makeTempStore(at: root)
+
+        final class Counter: @unchecked Sendable {
+            private let lock = NSLock()
+            private var n = 0
+            var value: Int { lock.withLock { n } }
+            func inc() { lock.withLock { n += 1 } }
+        }
+        let mutations = Counter()
+        let tool = PiManageTodosTool(store: store, onTodosMutated: { mutations.inc() })
+
+        // Batch add 2 todos attributed to the recorded meeting
+        let addRes = await tool.execute(arguments: [
+            "action": .string("add"),
+            "day": .string(day),
+            "conversation_start_ms": .int(startMS),
+            "items": .array([
+                .object(["task": .string("在群里确认发版一级模块归属"), "owner": .string("我")]),
+                .object(["task": .string("按模板补充测试报告")]),
+            ]),
+        ])
+        XCTAssertFalse(addRes.isError)
+        XCTAssertTrue(addRes.content.contains("Added 2 todo(s)"))
+        XCTAssertTrue(addRes.content.contains("限流压测评审"))
+        XCTAssertEqual(mutations.value, 1)
+
+        let stored = try store.manualTodos()
+        XCTAssertEqual(stored.count, 2)
+        XCTAssertEqual(stored[0].sourceTitle, "限流压测评审")
+        XCTAssertEqual(stored[0].conversationStartMS, startMS)
+        XCTAssertEqual(stored[0].owner, "我")
+
+        // Duplicate add should be skipped cleanly without mutating
+        let dupRes = await tool.execute(arguments: [
+            "action": .string("add"),
+            "task": .string("按模板补充测试报告"),
+        ])
+        XCTAssertFalse(dupRes.isError)
+        XCTAssertTrue(dupRes.content.contains("Skipped 1"))
+        XCTAssertEqual(try store.manualTodos().count, 2)
+        XCTAssertEqual(mutations.value, 1)
+
+        // List open todos
+        let listRes = await tool.execute(arguments: ["action": .string("list")])
+        XCTAssertFalse(listRes.isError)
+        XCTAssertTrue(listRes.content.contains("在群里确认发版一级模块归属"))
+        XCTAssertTrue(listRes.content.contains("manual:\(stored[0].id)"))
+
+        // Complete first todo
+        let completeRes = await tool.execute(arguments: [
+            "action": .string("complete"),
+            "ids": .array([.string("manual:\(stored[0].id)")]),
+        ])
+        XCTAssertFalse(completeRes.isError)
+        XCTAssertEqual(mutations.value, 2)
+        XCTAssertTrue(try store.manualTodos().first(where: { $0.id == stored[0].id })?.isDone == true)
+
+        // Reopen first todo
+        let reopenRes = await tool.execute(arguments: [
+            "action": .string("reopen"),
+            "id": .string("manual:\(stored[0].id)"),
+        ])
+        XCTAssertFalse(reopenRes.isError)
+        XCTAssertEqual(mutations.value, 3)
+        XCTAssertTrue(try store.manualTodos().first(where: { $0.id == stored[0].id })?.isDone == false)
+
+        // Delete second todo
+        let deleteRes = await tool.execute(arguments: [
+            "action": .string("delete"),
+            "ids": .array([.string("manual:\(stored[1].id)")]),
+        ])
+        XCTAssertFalse(deleteRes.isError)
+        XCTAssertEqual(mutations.value, 4)
+        XCTAssertEqual(try store.manualTodos().count, 1)
+    }
 }
