@@ -91,6 +91,11 @@ impl LiveTranslationService {
         self.reset.send_replace(());
         *cache = Cache::default();
     }
+    /// Capture before queuing a translation, to guard the interval before the
+    /// task starts and the interval between completion and committing its text.
+    pub fn subscribe_resets(&self) -> watch::Receiver<()> {
+        self.reset.subscribe()
+    }
     #[allow(clippy::too_many_arguments)]
     pub async fn translate_if_needed(
         &self,

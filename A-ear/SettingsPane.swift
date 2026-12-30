@@ -341,13 +341,20 @@ struct SettingsPane: View {
                 HStack {
                     cardTitle("耳返副驾", symbol: "headphones")
                     Spacer()
-                    if controller.settings.copilotEnabled {
-                        TahoeTagPill(text: "实时提词 · 双语自动译", style: .blue)
-                    }
                 }
 
                 Toggle("启用实时副驾", isOn: setting(\.copilotEnabled))
                 Text("实时提词和翻译会使用已启用的 AI 模型。选择远程模型时，相关发言和检索到的资料会发送给该服务。")
+                    .font(AearFont.meta)
+                    .foregroundStyle(.secondary)
+                Toggle("自动提词", isOn: setting(\.autoPromptEnabled))
+                    .disabled(!controller.settings.copilotEnabled)
+                Toggle("自动翻译", isOn: Binding(
+                    get: { controller.settings.translatesPeerSpeech },
+                    set: copilot.setAutoTranslateEnabled
+                ))
+                .disabled(!controller.settings.copilotEnabled)
+                Text("自动提词会根据对话核对资料、建议回复。自动翻译会在对方的英语原话下显示中文。两项都能在浮窗中单独暂停。")
                     .font(AearFont.meta)
                     .foregroundStyle(.secondary)
                 Toggle("通话自动弹出防投屏耳返窗", isOn: setting(\.copilotAutoPopupInCall))
@@ -373,9 +380,11 @@ struct SettingsPane: View {
 
                 Divider().opacity(0.4)
 
-                DisclosureGroup("更多副驾选项（默认已开启双语自动译与参会人声纹学习）", isExpanded: $showCopilotAdvanced) {
+                DisclosureGroup("更多副驾选项", isExpanded: $showCopilotAdvanced) {
                     VStack(alignment: .leading, spacing: 12) {
-                        Picker("默认对方语言模式", selection: setting(\.peerLanguageMode)) {
+                        Picker("默认对方语言模式", selection: Binding(
+                            get: { controller.settings.peerLanguageMode }, set: copilot.setPeerLanguageMode
+                        )) {
                             ForEach(PeerLanguageMode.allCases, id: \.self) { mode in
                                 Text(mode.displayName).tag(mode)
                             }
@@ -384,7 +393,7 @@ struct SettingsPane: View {
                         LabeledContent("实时副驾极速模型") {
                             TextField("可选，留空使用主模型", text: setting(\.llm.copilotModel))
                         }
-                        Text("中英双语自动译在中文会议中零额外消耗，仅当对方说英语时自动翻译。开启自动学习后，会将发言明确的参会人声纹保存在本机。")
+                        Text("选择中文会议会关闭自动翻译，选择英语同传或中英双语会开启自动翻译。开启自动学习后，会将发言明确的参会人声纹保存在本机。")
                             .font(AearFont.meta)
                             .foregroundStyle(.secondary)
                     }

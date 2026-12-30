@@ -31,9 +31,34 @@ final class AppSettingsTests: AearTestCase {
         for _ in 0..<2 {
             settings = try JSONDecoder().decode(AppSettings.self, from: JSONEncoder().encode(settings))
             XCTAssertEqual(settings.peerLanguageMode, .chinese)
+            XCTAssertFalse(settings.translatesPeerSpeech)
             XCTAssertFalse(settings.copilotEnabled)
             XCTAssertFalse(settings.llm.enabled)
         }
+    }
+
+    func testMeetingAutomationPreferencesAreIndependentAndPersisted() throws {
+        var s = try XCTUnwrap(decode(#"{"peerLanguageMode":"english","copilotEnabled":true}"#))
+        XCTAssertTrue(s.autoPromptEnabled && s.translatesPeerSpeech)
+        for prompt in [false, true] {
+            s.autoPromptEnabled = prompt
+            for translation in [false, true] {
+                s.setAutoTranslateEnabled(translation)
+                s = try JSONDecoder().decode(AppSettings.self, from: JSONEncoder().encode(s))
+                XCTAssertEqual(s.autoPromptEnabled, prompt)
+                XCTAssertEqual(s.translatesPeerSpeech, translation)
+                XCTAssertEqual(s.peerLanguageMode, .english)
+            }
+        }
+        s.selectPeerLanguageMode(.chinese)
+        XCTAssertFalse(s.translatesPeerSpeech)
+        s.setAutoTranslateEnabled(true)
+        XCTAssertEqual(s.peerLanguageMode, .bilingualAuto)
+        XCTAssertTrue(s.translatesPeerSpeech)
+        s.setAutoTranslateEnabled(false)
+        s.selectPeerLanguageMode(.english)
+        XCTAssertTrue(s.translatesPeerSpeech)
+        XCTAssertFalse(s.llm.enabled)
     }
 
     func testOneUnreadableValueLeavesTheOthersAlone() {

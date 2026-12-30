@@ -466,6 +466,10 @@ impl Store {
                 }
             }
         }
+        // Chinese-only meetings did not run translation before the separate switch.
+        if result.peer_language_mode == PeerLanguageMode::Chinese {
+            result.auto_translate_enabled = false;
+        }
         Ok(result)
     }
     pub fn save_settings(&self, s: &AppSettings) -> Result<()> {
@@ -1547,6 +1551,46 @@ mod tests {
         }
         store.execute("ALTER TABLE meta RENAME TO bad_meta", [])?;
         check_paused();
+        Ok(())
+    }
+
+    #[test]
+    fn automation_switches_persist_without_changing_other_meeting_choices() -> Result<()> {
+        let store = Store::open_in_memory()?;
+        let defaults = store.try_load_settings()?;
+        assert!(defaults.auto_prompt_enabled && defaults.auto_translate_enabled);
+        store.execute(
+            "INSERT INTO meta VALUES('settings',?)",
+            [r#"{"peerLanguageMode":"chinese","copilotEnabled":false}"#],
+        )?;
+        let mut s = store.try_load_settings()?;
+        assert!(s.auto_prompt_enabled && !s.auto_translate_enabled);
+        s.set_copilot_automation(Some(false), Some(true));
+        assert_eq!(s.peer_language_mode, PeerLanguageMode::BilingualAuto);
+        assert!(!s.copilot_enabled && !s.should_translate());
+        s.llm.enabled = true;
+        assert!(!s.should_translate());
+        s.copilot_enabled = true;
+        assert!(s.should_translate() && !s.auto_prompt_enabled);
+        s.set_peer_language_mode(PeerLanguageMode::English);
+        s.set_copilot_automation(None, Some(false));
+        assert_eq!(s.peer_language_mode, PeerLanguageMode::English);
+        assert!(!s.should_translate());
+        store.save_settings(&s)?;
+        assert_eq!(store.try_load_settings()?, s);
+        let fields = meta::<Value>(&store.db.lock(), "settings")?;
+        assert_eq!(fields["autoPromptEnabled"], false);
+        assert_eq!(fields["autoTranslateEnabled"], false);
+        s.set_copilot_automation(Some(true), None);
+        assert!(s.auto_prompt_enabled && !s.should_translate());
+        s.set_peer_language_mode(PeerLanguageMode::BilingualAuto);
+        assert!(s.should_translate());
+        s.set_peer_language_mode(PeerLanguageMode::Chinese);
+        assert!(!s.should_translate() && !s.auto_translate_enabled);
+        s.set_peer_language_mode(PeerLanguageMode::English);
+        assert!(s.should_translate());
+        s.llm.enabled = false;
+        assert!(!s.should_translate());
         Ok(())
     }
 

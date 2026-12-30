@@ -213,6 +213,8 @@ public struct AppSettings: Equatable, Sendable {
     /// Fresh installations only. Upgrades require an explicit opt-in below.
     public var copilotEnabled: Bool = true
     public var copilotAutoPopupInCall: Bool = true
+    public var autoPromptEnabled = true
+    public var autoTranslateEnabled = true
     public var userNameAliases: String = ""
     public var autoLearnMeetingVoiceprints: Bool = true
     public var peerLanguageMode: PeerLanguageMode = .bilingualAuto
@@ -222,6 +224,21 @@ public struct AppSettings: Equatable, Sendable {
 
     public init() {}
 
+    /// Pausing translation must not change the recognizer's language.
+    public var translatesPeerSpeech: Bool {
+        autoTranslateEnabled && peerLanguageMode != .chinese
+    }
+
+    public mutating func setAutoTranslateEnabled(_ enabled: Bool) {
+        if enabled && peerLanguageMode == .chinese { peerLanguageMode = .bilingualAuto }
+        autoTranslateEnabled = enabled
+    }
+
+    public mutating func selectPeerLanguageMode(_ mode: PeerLanguageMode) {
+        peerLanguageMode = mode
+        autoTranslateEnabled = mode != .chinese
+    }
+
     public var primaryLocation: StorageLocation { storageLocation ?? .defaultFolder }
 }
 
@@ -229,6 +246,7 @@ extension AppSettings: Codable {
     private enum CodingKeys: String, CodingKey {
         case asrBackend
         case userNameAliases, autoLearnMeetingVoiceprints
+        case autoPromptEnabled, autoTranslateEnabled
         case copilotEnabled, copilotAutoPopupInCall, peerLanguageMode, activeWorkspaceProfileID, userRoleBrief
         case startRecordingAtLaunch, storageLocation, retention, stagingLimitBytes, diskGuard, chunkSeconds
         case startAtLogin, hotkey, deleteSilentAudio, recordingSchedule, pauseOnScreenLock, inputDeviceUID, inputDeviceName, customSkillMarkdown, diarization, recordingMode, systemAudioMode, hasCompletedOnboarding, llm
@@ -265,6 +283,8 @@ extension AppSettings: Codable {
         userNameAliases = read(.userNameAliases, "")
         autoLearnMeetingVoiceprints = read(.autoLearnMeetingVoiceprints, true)
         peerLanguageMode = read(.peerLanguageMode, .bilingualAuto)
+        autoPromptEnabled = read(.autoPromptEnabled, true)
+        autoTranslateEnabled = read(.autoTranslateEnabled, peerLanguageMode != .chinese)
         asrBackend = read(.asrBackend, .autoSenseVoice)
         activeWorkspaceProfileID = try? values.decode(String.self, forKey: .activeWorkspaceProfileID)
         userRoleBrief = read(.userRoleBrief, "")

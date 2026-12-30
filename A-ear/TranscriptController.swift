@@ -94,6 +94,7 @@ private final class LiveAudioRouter: @unchecked Sendable {
     let meLiveTranscriber = LiveTranscriber(track: .me)
     let peerLiveTranscriber = LiveTranscriber(track: .peer)
     var tracks: [LiveTranscriber] { [liveTranscriber, meLiveTranscriber, peerLiveTranscriber] }
+    private let echoCanceller = DualTrackEchoCanceller()
     private let lock = NSLock()
     private var anchor: Int64?
     private var dual: Bool?
@@ -105,6 +106,7 @@ private final class LiveAudioRouter: @unchecked Sendable {
             // Reset the recognizer clock at file boundaries. start() retains finalized
             // lines until the offline transcript for the preceding chunk arrives.
             if newChunk {
+                echoCanceller.reset()
                 for track in tracks where track.isActive { track.start(anchorMS: time) }
             }
         }
@@ -121,6 +123,7 @@ private final class LiveAudioRouter: @unchecked Sendable {
         lock.withLock {
             anchor = nil
             dual = nil
+            echoCanceller.reset()
             for track in tracks where track.isActive { track.stop() }
         }
     }
@@ -135,6 +138,7 @@ private final class LiveAudioRouter: @unchecked Sendable {
                 let start = dual == nil ? anchor : DayTime.nowMS()
                 for track in tracks where track.isActive { track.stop() }
                 dual = active
+                echoCanceller.reset()
                 if active {
                     meLiveTranscriber.start(anchorMS: start)
                     peerLiveTranscriber.start(anchorMS: start)
@@ -143,8 +147,13 @@ private final class LiveAudioRouter: @unchecked Sendable {
                 }
             }
             if active {
-                meLiveTranscriber.feed(mic)
-                if let system { peerLiveTranscriber.feed(system) }
+                if let system {
+                    let cleanedMic = echoCanceller.process(mic: mic, reference: system)
+                    meLiveTranscriber.feed(cleanedMic)
+                    peerLiveTranscriber.feed(system)
+                } else {
+                    meLiveTranscriber.feed(mic)
+                }
             } else {
                 liveTranscriber.feed(mic)
             }
@@ -1382,7 +1391,15 @@ final class TranscriptController: ObservableObject {
     }
 
     private func publishLines() {
-        let lines = trackLines.values.joined().sorted {
+        let peerLines = trackLines[.peer] ?? []
+        let filteredMe: [LiveUtterance]
+        if let meLines = trackLines[.me], !peerLines.isEmpty {
+            filteredMe = SpeechEngine.filterLiveDualTrackEcho(me: meLines, peer: peerLines)
+        } else {
+            filteredMe = trackLines[.me] ?? []
+        }
+        let mixedLines = trackLines[.mixed] ?? []
+        let lines = (mixedLines + filteredMe + peerLines).sorted {
             ($0.startMS, $0.track.rawValue) < ($1.startMS, $1.track.rawValue)
         }
         live.update(finalized: lines.filter(\.isFinal), drafts: lines.filter { !$0.isFinal })

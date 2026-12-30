@@ -214,6 +214,7 @@ pub fn run() {
             commands::toggle_recording,
             commands::set_mute_mic_listen_only,
             commands::set_peer_language_mode,
+            commands::set_copilot_automation,
             commands::add_note,
             commands::delete_note,
             commands::summarize_conversation,

@@ -260,6 +260,8 @@ pub struct AppSettings {
     pub has_completed_onboarding: bool,
     pub llm: LlmSettings,
     pub copilot_enabled: bool,
+    pub auto_prompt_enabled: bool,
+    pub auto_translate_enabled: bool,
     pub copilot_auto_popup_in_call: bool,
     pub user_name_aliases: String,
     pub auto_learn_meeting_voiceprints: bool,
@@ -290,6 +292,8 @@ impl Default for AppSettings {
             has_completed_onboarding: false,
             llm: LlmSettings::default(),
             copilot_enabled: true,
+            auto_prompt_enabled: true,
+            auto_translate_enabled: true,
             copilot_auto_popup_in_call: true,
             user_name_aliases: String::new(),
             auto_learn_meeting_voiceprints: true,
@@ -300,6 +304,32 @@ impl Default for AppSettings {
             stealth_exclude_from_capture: true,
             floating_todo_enabled: true,
         }
+    }
+}
+
+impl AppSettings {
+    pub fn set_peer_language_mode(&mut self, mode: PeerLanguageMode) {
+        self.peer_language_mode = mode;
+        self.auto_translate_enabled = mode != PeerLanguageMode::Chinese;
+    }
+
+    pub fn set_copilot_automation(&mut self, prompt: Option<bool>, translate: Option<bool>) {
+        if let Some(enabled) = prompt {
+            self.auto_prompt_enabled = enabled;
+        }
+        if let Some(enabled) = translate {
+            self.auto_translate_enabled = enabled;
+            if enabled && self.peer_language_mode == PeerLanguageMode::Chinese {
+                self.peer_language_mode = PeerLanguageMode::BilingualAuto;
+            }
+        }
+    }
+
+    pub fn should_translate(&self) -> bool {
+        self.copilot_enabled
+            && self.llm.enabled
+            && self.auto_translate_enabled
+            && self.peer_language_mode != PeerLanguageMode::Chinese
     }
 }
 

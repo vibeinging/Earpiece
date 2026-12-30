@@ -603,8 +603,68 @@ input.owner {
   overscroll-behavior: contain;
   scrollbar-gutter: stable;
 }
-.hud .between {
-  flex-wrap: wrap;
+.hud-header,
+.hud-tools {
+  white-space: nowrap;
+  gap: 7px;
+}
+.hud-header img {
+  width: 24px;
+  height: 24px;
+}
+.hud-header > b {
+  font-size: 15px;
+  margin-right: 7px;
+}
+.hud-switch {
+  font-size: 13px;
+  font-weight: 550;
+  color: var(--muted);
+  min-height: 30px;
+  gap: 6px;
+}
+.hud-switch + .hud-switch {
+  margin-left: 6px;
+  margin-right: auto;
+}
+.hud-switch:has(:checked) {
+  color: var(--ok);
+}
+.hud-switch:has(:disabled),
+.hud-switch input:disabled {
+  cursor: default;
+}
+.hud-switch input[type="checkbox"] {
+  width: 31px;
+  height: 18px;
+  border: 1px solid var(--muted);
+  border-radius: 20px;
+  padding: 2px;
+}
+.hud-switch input:checked {
+  border-color: var(--green);
+}
+.hud-switch input::after {
+  content: "";
+  display: block;
+  width: 12px;
+  height: 12px;
+  background: var(--muted);
+  border-radius: 50%;
+  border: none;
+}
+.hud-switch input:checked::after {
+  background: white;
+  transform: translateX(13px);
+}
+@media (prefers-reduced-motion: no-preference) {
+  .hud-switch input::after { transition: transform 0.14s; }
+}
+.hud-tools .tabs {
+  margin-right: auto;
+}
+.hud-tools .tag:disabled {
+  opacity: 1;
 }
 .hud select {
   font-size: 12px;
@@ -758,10 +818,26 @@ input.owner {
 .hud form {
   min-height: 40px;
 }
-@media (max-width: 355px) {
+@media (max-width: 388px) {
   .hud { padding: 10px; gap: 6px; }
-  .hud header, .hud .between { gap: 4px; }
+  .hud-header, .hud-tools, .hud-switch { gap: 4px; }
+  .hud-header > b { margin-right: 4px; }
+  .hud-switch { font-size: 12px; }
+  .hud-switch + .hud-switch { margin-left: 3px; }
+  .hud-header > button:has(> svg:only-child) { padding: 4px; }
   .hud .tabs button { padding-inline: 7px; }
+}
+@media (max-width: 332px) {
+  .hud-header > b { display: none; }
+  .hud-header img { width: 20px; height: 20px; }
+  .hud-header, .hud-tools, .hud-switch { gap: 3px; }
+  .hud-switch input[type="checkbox"] { width: 25px; }
+  .hud-switch input:checked::after { transform: translateX(7px); }
+  .hud-header > button:has(> svg:only-child) { padding-inline: 2px; }
+  .hud .tabs button { padding-inline: 5px; }
+  .hud-tools .tag { padding-inline: 4px; gap: 2px; }
+  .hud-tools > button:not(.tag) { font-size: 12px; padding-inline: 3px; }
+  .hud select { padding-inline: 2px; }
 }
 @media (max-height: 390px) {
   /* A user can drag the native window below even the height of its controls. */

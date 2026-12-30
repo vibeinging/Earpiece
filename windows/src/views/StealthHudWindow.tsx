@@ -7,6 +7,33 @@ import type { CopilotTurn, PeerLanguageMode } from "../types/ipc";
 
 const roleNames = { me: "我", peer: "对方", mixed: "现场" };
 
+function AutomationSwitch({
+  label,
+  hint,
+  checked,
+  disabled,
+  onChange,
+}: {
+  label: string;
+  hint: string;
+  checked: boolean;
+  disabled: boolean;
+  onChange: (enabled: boolean) => void;
+}) {
+  return (
+    <label className="hud-switch" title={hint}>
+      {label}
+      <input
+        type="checkbox"
+        role="switch"
+        checked={checked}
+        disabled={disabled}
+        onChange={(e) => onChange(e.target.checked)}
+      />
+    </label>
+  );
+}
+
 function LiveCaptions({
   turns,
   expanded,
@@ -82,7 +109,18 @@ export default function StealthHudWindow({ state, run, open }: WindowProps) {
   const [chat, setChat] = useState(false);
   const [draft, setDraft] = useState("");
   const [pending, setPending] = useState("");
+  const [saving, setSaving] = useState(false);
   const { insight, stealthStatus, settings, chatMessages } = state;
+  const unavailable = !settings.copilotEnabled
+    ? "请先在「备战与设置」中启用副驾。"
+    : !state.llmReady
+    ? "请先在「备战与设置」中启用并配置 AI 模型。"
+    : "";
+  const autoPrompt = !unavailable && settings.autoPromptEnabled;
+  const autoTranslate =
+    !unavailable &&
+    settings.peerLanguageMode !== "chinese" &&
+    settings.autoTranslateEnabled;
   const last = state.liveTurns.at(-1);
   const log = useRef<HTMLDivElement>(null);
   const busy = !!pending || chatMessages.some((m) => m.isStreaming);
@@ -98,6 +136,14 @@ export default function StealthHudWindow({ state, run, open }: WindowProps) {
       undefined,
       false
     );
+  }
+  async function configure(action: () => Promise<unknown>) {
+    setSaving(true);
+    try {
+      await run(action);
+    } finally {
+      setSaving(false);
+    }
   }
   async function ask(message: string) {
     if (!message || busy) return;
@@ -127,14 +173,52 @@ export default function StealthHudWindow({ state, run, open }: WindowProps) {
     );
   return (
     <div className="glass hud">
-      <header className="row" data-tauri-drag-region>
-        <img src="/app-icon.png" alt="" />
-        <b className="grow" data-tauri-drag-region>
+      <header className="row hud-header" data-tauri-drag-region>
+        <img src="/app-icon.png" alt="耳返" data-tauri-drag-region />
+        <b aria-hidden="true" data-tauri-drag-region>
           耳返
         </b>
+        <AutomationSwitch
+          label="自动提词"
+          hint={unavailable || "听到问题时，自动查资料并给出回复建议"}
+          checked={autoPrompt}
+          disabled={!!unavailable || saving}
+          onChange={(autoPromptEnabled) =>
+            void configure(() =>
+              call("set_copilot_automation", { autoPromptEnabled })
+            )
+          }
+        />
+        <AutomationSwitch
+          label="自动翻译"
+          hint={
+            unavailable ||
+            "将对方的英语发言翻译成中文，暂停时保留原话和已有译文"
+          }
+          checked={autoTranslate}
+          disabled={!!unavailable || saving}
+          onChange={(autoTranslateEnabled) =>
+            void configure(() =>
+              call("set_copilot_automation", { autoTranslateEnabled })
+            )
+          }
+        />
+        <Tool name="minus" title="收起提词" onClick={() => resize(true)} />
+        <Tool name="close" title="关闭提词" onClick={() => open("hud")} />
+      </header>
+      <div className="row hud-tools">
+        <div className="tabs">
+          <button aria-pressed={!chat} onClick={() => setChat(false)}>
+            会中
+          </button>
+          <button aria-pressed={chat} onClick={() => setChat(true)}>
+            问 AI
+          </button>
+        </div>
         <button
           className={"tag " + (stealthStatus.active ? "green" : "orange")}
           title={stealthStatus.platformNote}
+          aria-label={stealthStatus.active ? "防投屏已开启" : "未防投屏"}
           disabled={!stealthStatus.supported}
           onClick={() =>
             void run(() =>
@@ -143,20 +227,8 @@ export default function StealthHudWindow({ state, run, open }: WindowProps) {
           }
         >
           <Icon name="shield" />
-          {stealthStatus.active ? "防捕获已开启" : "未防捕获"}
+          {stealthStatus.active ? "防投屏" : "未防投屏"}
         </button>
-        <Tool name="minus" title="收起提词" onClick={() => resize(true)} />
-        <Tool name="close" title="关闭提词" onClick={() => open("hud")} />
-      </header>
-      <div className="row between">
-        <div className="tabs">
-          <button aria-pressed={!chat} onClick={() => setChat(false)}>
-            实时提词
-          </button>
-          <button aria-pressed={chat} onClick={() => setChat(true)}>
-            问 AI
-          </button>
-        </div>
         {chat ? (
           <button
             disabled={busy}
@@ -167,17 +239,16 @@ export default function StealthHudWindow({ state, run, open }: WindowProps) {
         ) : (
           <select
             aria-label="对方语言"
+            title="对方语言。选择中文会关闭自动翻译，选择英语或双语会开启自动翻译。"
             value={settings.peerLanguageMode}
-            onChange={(e) =>
-              void run(() =>
-                call("set_peer_language_mode", {
-                  mode: e.target.value as PeerLanguageMode,
-                })
-              )
-            }
+            disabled={saving}
+            onChange={(e) => {
+              const mode = e.target.value as PeerLanguageMode;
+              void configure(() => call("set_peer_language_mode", { mode }));
+            }}
           >
-            <option value="bilingualAuto">双语自动</option>
-            <option value="english">英语同传</option>
+            <option value="bilingualAuto">双语</option>
+            <option value="english">英语</option>
             <option value="chinese">中文</option>
           </select>
         )}
@@ -237,7 +308,14 @@ export default function StealthHudWindow({ state, run, open }: WindowProps) {
               expanded={expanded}
               onToggle={() => setExpanded(!expanded)}
             />
-            <LiveInsights insight={insight} run={run} />
+            <LiveInsights
+              insight={insight}
+              run={run}
+              pauseHint={
+                unavailable ||
+                (!autoPrompt ? "自动提词已暂停，字幕继续更新。" : "")
+              }
+            />
           </div>
         </>
       )}
@@ -279,7 +357,11 @@ export default function StealthHudWindow({ state, run, open }: WindowProps) {
 function LiveInsights({
   insight,
   run,
-}: Pick<WindowProps, "run"> & { insight: WindowProps["state"]["insight"] }) {
+  pauseHint,
+}: Pick<WindowProps, "run"> & {
+  insight: WindowProps["state"]["insight"];
+  pauseHint: string;
+}) {
   const { evidence, focus, subtext, replies, interjectionCue, isStreaming } =
     insight;
   const searching = !!insight.activeSearchStatus?.trim();
@@ -289,6 +371,16 @@ function LiveInsights({
     // A new lookup should be visible even after scrolling through a long reply.
     if (pane.current && (searching || isStreaming)) pane.current.scrollTop = 0;
   }, [searching, isStreaming]);
+
+  if (pauseHint && insight.lastTriggerReason !== "manualQuery")
+    return (
+      <div className="hud-insights scroll" role="region" aria-label="提词建议">
+        <div className="row hud-cue" role="status">
+          <Icon name="pause" />
+          {pauseHint}
+        </div>
+      </div>
+    );
 
   return (
     <div
@@ -373,7 +465,7 @@ function LiveInsights({
         !searching && (
           <div className="row hud-cue">
             <Icon name="wave" />
-            听到问题后，耳返会在这里显示查证结果和建议回复。
+            听到问题时，耳返会自动查资料，给你回复建议。
           </div>
         )}
     </div>

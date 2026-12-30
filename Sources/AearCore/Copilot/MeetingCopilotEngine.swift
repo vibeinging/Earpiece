@@ -1,5 +1,11 @@
 import Foundation
 
+public extension CopilotInsightSnapshot {
+    var isManualPrompt: Bool {
+        lastTriggerReason == "manualAssist" || lastTriggerReason == "manualQuery"
+    }
+}
+
 public actor MeetingCopilotEngine {
     public struct FocusedMeetingBrief: Equatable, Sendable {
         public var day: String
@@ -30,6 +36,9 @@ public actor MeetingCopilotEngine {
     private var handler: (@Sendable (CopilotInsightSnapshot) -> Void)?
     private var snapshot = CopilotInsightSnapshot()
     private var recent: [CopilotTurn] = []
+    private var autoPromptEnabled = true
+    // Only this suffix of recent was heard since automatic suggestions resumed.
+    private var automaticTurnCount = 0
     private var uncompressed: [String] = []
     private var digest = ""
     private var activeBatch: [String] = []
@@ -85,8 +94,11 @@ public actor MeetingCopilotEngine {
         工作区：\((brief?.promptContext ?? "").prefix(2800))
         """
         let workspaceChanged = currentBrief?.profileID != brief?.profileID
-        if workspaceChanged || systemPrompt != prefix || self.settings != settings || self.apiKey != apiKey ||
-            self.pinnedMeetingKeys != pinnedMeetingKeys {
+        // Changing the subtitle language applies to the next reply, without
+        // interrupting an answer or a chat already in progress.
+        if workspaceChanged || currentBrief?.promptContext != brief?.promptContext ||
+            currentUserRoleBrief != userRoleBrief || self.settings != settings ||
+            self.apiKey != apiKey || self.pinnedMeetingKeys != pinnedMeetingKeys {
             if workspaceChanged { clearChat() } else { stopChat() }
             cancelRequest()
             uncompressed.insert(contentsOf: activeBatch, at: 0)
@@ -133,25 +145,43 @@ public actor MeetingCopilotEngine {
     public func lastBuiltPrompts() -> (system: String, user: String)? { prompts }
     public func lastBuiltChatSystemPrompt() -> String { lastChatSystemPrompt }
 
+    /// Keep recent captions for explicit questions while pausing unsolicited model work.
+    public func setAutoPromptEnabled(_ enabled: Bool) {
+        guard autoPromptEnabled != enabled else { return }
+        autoPromptEnabled = enabled
+        guard !enabled else { return }
+        automaticTurnCount = 0
+        compression?.cancel()
+        compression = nil
+        activeBatch.removeAll()
+        uncompressed.removeAll()
+        if !snapshot.isManualPrompt {
+            prompts = nil
+            cancelRequest(clearSnapshot: true)
+        }
+    }
+
     public func resetSession() {
         clearChat()
-        cancelRequest()
+        cancelRequest(clearSnapshot: true)
         compression?.cancel()
         compression = nil
         recent.removeAll()
+        automaticTurnCount = 0
         meetingContext = ""
         uncompressed.removeAll()
         activeBatch = []
         digest = ""
         prompts = nil
-        publish(CopilotInsightSnapshot())
     }
 
-    private func cancelRequest() {
+    private func cancelRequest(clearSnapshot: Bool = false) {
         generation &+= 1
         request?.cancel()
         request = nil
-        if snapshot.isStreaming {
+        if clearSnapshot {
+            publish(CopilotInsightSnapshot())
+        } else if snapshot.isStreaming {
             snapshot.activeSearchStatus = ""
             snapshot.isStreaming = false
             handler?(snapshot)
@@ -193,17 +223,22 @@ public actor MeetingCopilotEngine {
             turn.mentionsMe = turn.mentionsMe || old.mentionsMe
             turn.translatedText = turn.translatedText ?? old.translatedText
             recent[index] = turn
+            // A late speaker correction must not trigger a prompt for a paused turn.
+            let start = recent.count - automaticTurnCount
+            guard index >= start else { return }
             // Both buffers end with the same turn. Earlier lines may already be in compression.
             let pending = uncompressed.count - (recent.count - index)
             if pending >= 0 { uncompressed[pending] = Self.line(turn) }
             guard turn.mentionsMe && !old.mentionsMe else { return }
-            history = Array(recent[...index])
+            history = Array(recent[start...index])
         } else {
             recent.append(turn)
             if recent.count > 20 { recent.removeFirst() }
+            guard autoPromptEnabled else { return }
+            automaticTurnCount = min(automaticTurnCount + 1, recent.count)
             uncompressed.append(Self.line(turn))
             scheduleCompression()
-            history = recent
+            history = Array(recent.suffix(automaticTurnCount))
         }
         guard ready, turn.role != .me else { return }
         let query = Self.retrievalQuery(for: turn, recent: history)
@@ -499,6 +534,7 @@ public actor MeetingCopilotEngine {
     }
 
     private func scheduleCompression() {
+        guard autoPromptEnabled else { return }
         guard ready else {
             uncompressed = Array(uncompressed.suffix(18))
             return
@@ -508,6 +544,7 @@ public actor MeetingCopilotEngine {
         activeBatch = batch
         uncompressed.removeFirst(10)
         compression = Task(priority: .utility) { [settings, apiKey, httpTransport, digest] in
+            guard !Task.isCancelled else { return }
             let summary = try? await LLMClient.compactMeetingTurns(
                 previousDigest: digest, turnsText: batch.joined(separator: "\n"),
                 settings: settings, apiKey: apiKey, transport: httpTransport
@@ -523,12 +560,14 @@ public actor MeetingCopilotEngine {
     private func assist(_ query: String, reason: String, deep: Bool = false) async {
         cancelRequest()
         let token = generation
-        let dialogue = recent.suffix(12).map(Self.line).joined(separator: "\n")
-        let previous = digest
         let searching = store != nil || !workspaceIndexer.workspaceRoots().isEmpty
         publish(CopilotInsightSnapshot(isStreaming: true, lastUpdatedMS: DayTime.nowMS(), lastTriggerReason: reason,
                                        activeSearchStatus: searching ? "正在查询本地资料…" : ""))
-        let task = Task { [store, pinnedMeetingKeys, workspaceIndexer] in
+        let count = snapshot.isManualPrompt ? 12 : min(12, automaticTurnCount)
+        let dialogue = recent.suffix(count).map(Self.line).joined(separator: "\n")
+        let previous = digest
+        let task = Task { [store, pinnedMeetingKeys, workspaceIndexer, systemPrompt] in
+            guard !Task.isCancelled, token == generation else { return }
             let evidence = await Self.retrieve(
                 query, deep: deep, store: store, pinned: pinnedMeetingKeys, index: workspaceIndexer
             )

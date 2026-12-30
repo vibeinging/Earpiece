@@ -316,4 +316,59 @@ final class SpeakerMatcherTests: AearTestCase {
         try store.setDualTrackCrosstalkSuppression(onDay: day, suppressedIDs: [])
         XCTAssertEqual(try store.segments(onDay: day).count, 6)
     }
+
+    func testDualTrackCrosstalkFilterPreservesUncalibratedWirelessMicSelfSpeech() throws {
+        let store = try Store(url: storeURL)
+        let day = "2026-12-30"
+        let enrolledSelf = unit(1, 0, 0)
+        let colleague = unit(0, 1, 0)
+        // Simulated Bluetooth HFP / wireless mic shifted self vectors: cosine similarity 0.12..0.22 against enrolledSelf
+        let shiftedSelfA = unit(0.20, 0.05, 0.978)
+        let shiftedSelfB = unit(0.14, 0.03, 0.990)
+        let faintNoise = unit(0.05, 0.05, 0.997)
+
+        try store.upsertSpeaker(SpeakerRecord(id: "spk_self", name: "我", isSelf: true, source: .localModel, updatedMS: 1))
+        try store.upsertSpeaker(SpeakerRecord(id: "spk_wang", name: "王晔", isSelf: false, source: .manual, updatedMS: 2))
+        try store.addSpeakerEnrollment(speakerID: "spk_self", vector: enrolledSelf, speechMS: 3_000, model: "campplus-v1", createdMS: 10)
+        try store.addSpeakerEnrollment(speakerID: "spk_wang", vector: colleague, speechMS: 3_000, model: "campplus-v1", createdMS: 11)
+
+        var chunk = ChunkRecord(
+            startMS: 10_000, durationMS: 60_000, day: day,
+            filePath: "/tmp/bt-call.caf", deviceName: "DJI Mic Mini-41A5D6 + 系统音频", audioState: .kept
+        )
+        try store.insertChunk(&chunk)
+
+        let rawSegments = [
+            // 0, 1: Primary user turns on wireless mic (-36..-44 dBFS, selfScore 0.14..0.20 < suggestThreshold) -> MUST KEEP
+            SegmentRecord(chunkID: chunk.id, startMS: 10_000, endMS: 15_000, day: day, text: "我觉得我们不要改了抓紧把文字捏起来", speakerID: "spk_self", speakerLabel: "我", speakerSource: .auto),
+            SegmentRecord(chunkID: chunk.id, startMS: 16_000, endMS: 21_000, day: day, text: "写着吧我要去捏我的网站了", speakerID: "spk_self", speakerLabel: "我", speakerSource: .auto),
+            // 2: Enrolled colleague speaking loudly nearby -> MUST SUPPRESS (Rule 1)
+            SegmentRecord(chunkID: chunk.id, startMS: 22_000, endMS: 26_000, day: day, text: "王晔在旁边工位说话", speakerID: "spk_self", speakerLabel: "我", speakerSource: .auto),
+            // 3: Distant background murmur >= 12 dB quieter than this mic's active level (-54 dBFS) -> MUST SUPPRESS
+            SegmentRecord(chunkID: chunk.id, startMS: 28_000, endMS: 31_000, day: day, text: "远处茶水间背景微弱闲聊", speakerID: "spk_self", speakerLabel: "我", speakerSource: .auto),
+        ]
+        try store.recordTranscript(
+            TranscriptRecord(chunkID: chunk.id, state: .done, engine: "senseVoice", finishedMS: 70_000),
+            segments: rawSegments
+        )
+
+        let saved = try store.segments(chunkID: chunk.id)
+        try store.saveVoiceprint(segmentID: saved[0].id, vector: shiftedSelfA, speechMS: 4_200, model: "campplus-v1", rmsDB: -36.5)
+        try store.saveVoiceprint(segmentID: saved[1].id, vector: shiftedSelfB, speechMS: 4_000, model: "campplus-v1", rmsDB: -43.5)
+        try store.saveVoiceprint(segmentID: saved[2].id, vector: colleague, speechMS: 3_200, model: "campplus-v1", rmsDB: -38.0)
+        try store.saveVoiceprint(segmentID: saved[3].id, vector: faintNoise, speechMS: 2_400, model: "campplus-v1", rmsDB: -54.0)
+
+        let matcher = SpeakerMatcher(samples: try store.speakerSamples())
+        let suppressed = DualTrackCrosstalkFilter.suppressedSegmentIDs(
+            segments: saved,
+            voiceprintMetas: try store.voiceprintMetas(onDay: day),
+            matcher: matcher,
+            dualTrackChunkIDs: [chunk.id]
+        )
+
+        XCTAssertFalse(suppressed.contains(saved[0].id), "Primary wireless mic self speech must not be suppressed")
+        XCTAssertFalse(suppressed.contains(saved[1].id), "Primary wireless mic self speech must not be suppressed")
+        XCTAssertTrue(suppressed.contains(saved[2].id), "Positively matched colleague must still be suppressed")
+        XCTAssertTrue(suppressed.contains(saved[3].id), "Very faint distant murmur (>= 12 dB below mic peak) must still be suppressed")
+    }
 }

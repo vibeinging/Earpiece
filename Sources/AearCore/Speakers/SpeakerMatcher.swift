@@ -281,6 +281,13 @@ public enum DualTrackCrosstalkFilter {
                 ? nil
                 : confirmedSelfRMS[min(confirmedSelfRMS.count - 1, (confirmedSelfRMS.count * 3) / 4)]
 
+            // Fallback operating loudness of the active microphone in this chunk (e.g. Bluetooth HFP
+            // or desk wireless mic whose cross-codec embeddings don't reach suggestThreshold).
+            let allChunkRMS = evaluated.compactMap { $0.meta.rmsDB }.sorted()
+            let chunkReferenceRMS: Float? = allChunkRMS.isEmpty
+                ? nil
+                : allChunkRMS[min(allChunkRMS.count - 1, (allChunkRMS.count * 3) / 4)]
+
             for item in evaluated where item.meta.speechMS >= minimumSpeechMS {
                 // 1. Positively matches another enrolled/labelled colleague in the office.
                 if item.bestOtherScore >= matcher.settings.autoThreshold,
@@ -296,17 +303,27 @@ public enum DualTrackCrosstalkFilter {
                             suppressed.insert(item.seg.id)
                             continue
                         }
-                    } else if item.selfScore < 0.30 && rms <= -30.0 {
-                        // User stayed muted/silent throughout this chunk while distant office speech leaked in.
-                        suppressed.insert(item.seg.id)
-                        continue
+                    } else {
+                        // Uncalibrated microphone (e.g. wireless/Bluetooth HFP mic): never suppress
+                        // primary-level speech; only suppress murmurs >= 12 dB quieter than this
+                        // mic's active operating level or near the noise floor (<= -52 dBFS).
+                        if let chunkRef = chunkReferenceRMS,
+                           rms <= chunkRef - 12.0, rms <= -44.0, item.selfScore < 0.20 {
+                            suppressed.insert(item.seg.id)
+                            continue
+                        }
+                        if rms <= -52.0 && item.selfScore < 0.12 {
+                            suppressed.insert(item.seg.id)
+                            continue
+                        }
                     }
                 }
 
-                // 3. Long (>= 1.8s) nearly-orthogonal stranger voiceprint that is not loud close-talk.
-                if item.meta.speechMS >= 1_800, item.selfScore < 0.18 {
-                    let ceilingDB = selfReferenceRMS.map { $0 - 4.0 } ?? -24.0
-                    if (item.meta.rmsDB ?? -25.0) <= ceilingDB {
+                // 3. Long (>= 1.8s) nearly-orthogonal stranger voiceprint that is quieter than
+                // calibrated close-talk speech on this microphone.
+                if let refRMS = selfReferenceRMS,
+                   item.meta.speechMS >= 1_800, item.selfScore < 0.18 {
+                    if (item.meta.rmsDB ?? -25.0) <= refRMS - 4.0 {
                         suppressed.insert(item.seg.id)
                     }
                 }

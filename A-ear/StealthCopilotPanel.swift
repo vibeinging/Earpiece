@@ -200,7 +200,7 @@ struct CopilotHUD: View {
     // MARK: - Header (`#head`)
 
     private var header: some View {
-        HStack(spacing: 7) {
+        HStack(spacing: 4) {
             HStack(spacing: 6) {
                 Image(nsImage: NSApp.applicationIconImage)
                     .resizable()
@@ -212,45 +212,35 @@ struct CopilotHUD: View {
                     .font(.system(size: 15, weight: .bold))
                     .foregroundStyle(.primary)
 
-                HStack(spacing: 3.5) {
-                    Image(systemName: "checkmark.shield")
-                        .font(.system(size: 10.5, weight: .semibold))
-                    Text("防投屏")
-                        .font(.system(size: 11.5, weight: .medium))
-                }
-                .foregroundStyle(scheme == .dark ? Color.white.opacity(0.78) : Color(red: 0.239, green: 0.314, blue: 0.420))
-                .padding(.horizontal, 7)
-                .padding(.vertical, 2.5)
-                .background(
-                    scheme == .dark ? Color.white.opacity(0.09) : Color(red: 0.933, green: 0.953, blue: 0.980),
-                    in: Capsule()
-                )
-                .overlay(
-                    Capsule().strokeBorder(
-                        scheme == .dark ? Color.white.opacity(0.14) : Color(red: 0.839, green: 0.886, blue: 0.949),
-                        lineWidth: 1
-                    )
-                )
-                .help("已开启 macOS 系统级窗口防捕获；若使用桌面全屏共享，建议先在会议预览确认")
+                Divider().frame(width: 1, height: 14).padding(.horizontal, 2)
+                automationSwitch("自动提词", enabled: coordinator.autoPromptEnabled,
+                                 help: "根据对方的发言自动查资料、给出回复建议",
+                                 update: { coordinator.setAutoPromptEnabled($0) })
+                automationSwitch("自动翻译", enabled: coordinator.autoTranslateEnabled,
+                                 help: "将对方的英语发言翻译成中文，暂停时保留原话和已有译文",
+                                 update: { coordinator.setAutoTranslateEnabled($0) })
+                    .padding(.leading, 4)
             }
+            .fixedSize()
 
-            Spacer(minLength: 4)
+            Spacer(minLength: 2)
 
             if editing == nil && coordinator.sourcePreview == nil {
-                TahoeSegmentedControl(
-                    options: [
-                        .init(value: HUDTab.teleprompter, title: "实时提词", showDot: coordinator.hasUnreadInsight),
-                        .init(value: HUDTab.chat, title: "问 AI"),
-                    ],
-                    selection: Binding(
-                        get: { coordinator.activeTab },
-                        set: { coordinator.selectTab($0) }
-                    ),
-                    compact: true,
-                    equalWidth: false
-                ) { tab in
-                    coordinator.selectTab(tab)
+                let chat = coordinator.activeTab == .chat
+                Button { coordinator.selectTab(chat ? .teleprompter : .chat) } label: {
+                    HStack(spacing: 3) {
+                        if chat { Image(systemName: "chevron.left").font(.system(size: 9, weight: .semibold)) }
+                        Text(chat ? "会中" : "问 AI")
+                        if chat && coordinator.hasUnreadInsight {
+                            Circle().fill(AearTheme.pineGreenInk(scheme)).frame(width: 5, height: 5)
+                        }
+                    }
+                    .font(.system(size: 12, weight: .semibold))
+                    .frame(width: 52, height: 26)
+                    .background(AearTheme.neutralPillFill(scheme), in: Capsule())
                 }
+                .buttonStyle(.plain)
+                .help(chat ? "返回会中字幕和提词" : "向耳返提问")
             }
 
             HStack(spacing: 2) {
@@ -258,6 +248,47 @@ struct CopilotHUD: View {
                 RoundControl(icon: "xmark", title: "隐藏耳返 ⌥⌘E", action: coordinator.hideHUD)
             }
         }
+    }
+
+    private func automationSwitch(_ title: String, enabled: Bool, help: String,
+                                  update: @escaping @MainActor @Sendable (Bool) -> Void) -> some View {
+        let unavailable = coordinator.automationUnavailable
+        let on = enabled && unavailable == nil
+        return Toggle(isOn: Binding(get: { on }, set: update)) {
+            Text(title)
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(on ? AearTheme.pineGreenInk(scheme) : AearTheme.secondaryInk(scheme))
+        }
+        .toggleStyle(.switch)
+        .controlSize(.mini)
+        // The panel floats above the active call without taking keyboard focus.
+        .environment(\.appearsActive, true)
+        .tint(Color(red: 0.10, green: 0.73, blue: 0.50))
+        .disabled(unavailable != nil)
+        .help(unavailable ?? help)
+    }
+
+    private var sharingProtection: some View {
+        HStack(spacing: 3.5) {
+            Image(systemName: "checkmark.shield")
+                .font(.system(size: 10.5, weight: .semibold))
+            Text("防投屏")
+                .font(.system(size: 11.5, weight: .medium))
+        }
+        .foregroundStyle(scheme == .dark ? Color.white.opacity(0.78) : Color(red: 0.239, green: 0.314, blue: 0.420))
+        .padding(.horizontal, 7)
+        .padding(.vertical, 2.5)
+        .background(
+            scheme == .dark ? Color.white.opacity(0.09) : Color(red: 0.933, green: 0.953, blue: 0.980),
+            in: Capsule()
+        )
+        .overlay(
+            Capsule().strokeBorder(
+                scheme == .dark ? Color.white.opacity(0.14) : Color(red: 0.839, green: 0.886, blue: 0.949),
+                lineWidth: 1
+            )
+        )
+        .help("已开启系统窗口防捕获。共享整个桌面时，请先在会议预览中确认。")
     }
 
     // MARK: - Call & Workspace Context Strip (`#call`)
@@ -303,6 +334,8 @@ struct CopilotHUD: View {
                 .menuIndicator(.hidden)
                 .help(coordinator.sessionGoal.isEmpty ? "选择或新建会前备战工作区" : coordinator.sessionGoal)
             }
+
+            sharingProtection.fixedSize()
 
             if coordinator.isIndexingWorkspace {
                 ProgressView().controlSize(.mini)
@@ -482,8 +515,19 @@ struct CopilotHUD: View {
                         }
                         if !coordinator.hasActiveInsight && !searching && coordinator.notice == nil {
                             HStack(spacing: 8) {
-                                Image(systemName: "waveform")
-                                Text(insight.isStreaming ? "正在整理接话建议…" : "听到问题后，耳返会在这里显示查证结果和建议回复。")
+                                if insight.isStreaming {
+                                    Image(systemName: "waveform")
+                                    Text("正在整理接话建议…")
+                                } else if let reason = coordinator.automationUnavailable {
+                                    Image(systemName: "info.circle")
+                                    Text(reason)
+                                } else if !coordinator.autoPromptEnabled {
+                                    Image(systemName: "pause.circle")
+                                    Text("自动提词已暂停，字幕继续更新。")
+                                } else {
+                                    Image(systemName: "waveform")
+                                    Text("听到问题时，耳返会自动查资料，给你回复建议。")
+                                }
                             }
                             .font(.system(size: 14))
                             .foregroundStyle(AearTheme.secondaryInk(scheme))
@@ -622,6 +666,13 @@ struct CopilotHUD: View {
                         }
                         ForEach(coordinator.liveTurns) { line in
                             captionLine(line)
+                                .contextMenu {
+                                    if line.role != .me {
+                                        Button("这句怎么回") { coordinator.suggestReply(to: line) }
+                                            .disabled(coordinator.automationUnavailable != nil)
+                                    }
+                                    Button("复制原话") { copy(line.text) }
+                                }
                         }
                     }
                     .frame(maxWidth: .infinity, minHeight: region.size.height, alignment: .topLeading)
@@ -681,7 +732,7 @@ struct CopilotHUD: View {
 
     private let quickPrompts = [
         "刚才那个人说的啥意思？",
-        "代码或文档里这块怎么写的？",
+        "上次会议定的交付时间是什么时候？",
         "帮我总结目前共识与分歧",
         "帮我拟一句得体的回复",
     ]
@@ -691,7 +742,7 @@ struct CopilotHUD: View {
             if coordinator.chatMessages.isEmpty {
                 Spacer(minLength: 16)
                 VStack(alignment: .leading, spacing: 10) {
-                    Text("随时结合刚才的对话与代码向耳返提问")
+                    Text("可以根据刚才的对话和已有资料追问")
                         .font(.system(size: 13.5, weight: .medium))
                         .foregroundStyle(AearTheme.secondaryInk(scheme))
                     quickPromptList
@@ -854,26 +905,6 @@ struct CopilotHUD: View {
                 .font(.system(size: 13.5))
                 .focused($focused)
                 .onSubmit { coordinator.sendChatMessage() }
-
-            Button(action: coordinator.triggerManualAssist) {
-                HStack(spacing: 3) {
-                    if insight.isStreaming {
-                        ProgressView().controlSize(.mini)
-                    } else {
-                        Image(systemName: "wand.and.stars")
-                            .font(.system(size: 11, weight: .semibold))
-                    }
-                    Text("帮我接话")
-                        .font(.system(size: 11.5, weight: .medium))
-                }
-                .foregroundStyle(AearTheme.ceruleanInk(scheme))
-                .padding(.horizontal, 8)
-                .padding(.vertical, 4)
-                .background(AearTheme.ceruleanTintFill(scheme), in: Capsule())
-            }
-            .buttonStyle(.plain)
-            .fixedSize()
-            .help("立刻根据最近对话生成接话建议")
 
             if coordinator.isChatStreaming {
                 Button { coordinator.stopChat() } label: {

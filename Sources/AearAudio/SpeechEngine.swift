@@ -427,7 +427,9 @@ public struct SpeechEngine: Sendable {
 
     /// Removes two classes of unwanted microphone bleed on the Left ("我") channel of dual-track calls:
     /// 1. Acoustic speakerphone echo: utterances played out of speakers on the Right ("对方") channel
-    ///    and re-captured by an open mic (e.g. `MN108` speakerphone or MacBook speakers).
+    ///    and re-captured by an open mic (e.g. `MN108` speakerphone, Mac speakers + wireless mic).
+    ///    Handles both whole-segment echo drops and clause/prefix/suffix echo stripping when echo
+    ///    fused with adjacent near-end speech.
     /// 2. Extreme distant room murmurs (>= 20 dB below confirmed close-talk speech in the same chunk
     ///    and below -42 dBFS).
     public static func filterDualTrackLeftChannel(
@@ -460,16 +462,20 @@ public struct SpeechEngine: Sendable {
             }
 
             var isEcho = false
+            var workingSeg = lSeg
+
             if !preparedRight.isEmpty {
-                // Speakerphone echo arrives in the mic concurrently or slightly delayed (up to ~850 ms)
-                // relative to the digital system stream.
+                // Speakerphone echo arrives in the mic concurrently or slightly delayed (up to ~950 ms
+                // including wireless mic transport + VAD window padding) relative to the system stream.
                 let overlappingRight = preparedRight.filter { r in
-                    lSeg.startMS <= r.seg.endMS + 850 && lSeg.endMS >= r.seg.startMS - 250
+                    lSeg.startMS <= r.seg.endMS + 950 && lSeg.endMS >= r.seg.startMS - 300
                 }
 
                 if !overlappingRight.isEmpty {
+                    let combinedRightSpoken = overlappingRight.map(\.spoken).joined()
+                    let combinedRightChars = overlappingRight.flatMap(\.chars)
+
                     if lChars.count >= 4 {
-                        let combinedRightChars = overlappingRight.flatMap(\.chars)
                         let lcs = dualTrackLCS(lChars, combinedRightChars)
                         let containment = Double(lcs) / Double(lChars.count)
                         let bigram = dualTrackBigramContainment(shorter: lChars, longer: combinedRightChars)
@@ -478,8 +484,8 @@ public struct SpeechEngine: Sendable {
                         }
                     } else if lChars.count == 3 {
                         isEcho = overlappingRight.contains { r in
-                            lSeg.startMS >= r.seg.startMS - 150
-                                && lSeg.startMS <= r.seg.endMS + 650
+                            lSeg.startMS >= r.seg.startMS - 200
+                                && lSeg.startMS <= r.seg.endMS + 750
                                 && (r.spoken == lSpoken || (r.chars.count <= 9 && r.spoken.contains(lSpoken)))
                         }
                     } else if lChars.count == 2 {
@@ -489,9 +495,37 @@ public struct SpeechEngine: Sendable {
                         }()
                         if quietRelativeToPeak {
                             isEcho = overlappingRight.contains { r in
-                                lSeg.startMS >= r.seg.startMS - 100
-                                    && lSeg.startMS <= r.seg.startMS + 650
+                                lSeg.startMS >= r.seg.startMS - 150
+                                    && lSeg.startMS <= r.seg.startMS + 750
                                     && r.spoken == lSpoken
+                            }
+                        }
+                    }
+
+                    // Residual clause/prefix/suffix echo stripping for mixed "[我 + 对方回声]" segments
+                    if !isEcho, lChars.count >= 8 {
+                        let trim = stripEchoClauses(
+                            from: lSeg.text,
+                            overlappingRightSpoken: combinedRightSpoken,
+                            overlappingRightChars: combinedRightChars
+                        )
+                        if trim.trimmed {
+                            let remainingSpoken = TranscriptText.spokenText(trim.text)
+                            if remainingSpoken.isEmpty {
+                                isEcho = true
+                            } else {
+                                workingSeg.text = trim.text
+                                // Proportionally tighten startMS/endMS when leading or trailing echoed clauses were stripped.
+                                let totalSpoken = max(1, lChars.count)
+                                let span = max(Int64(0), lSeg.endMS - lSeg.startMS)
+                                let leadShift = Int64(Double(span) * Double(trim.droppedLeadingSpoken) / Double(totalSpoken))
+                                let trailShift = Int64(Double(span) * Double(trim.droppedTrailingSpoken) / Double(totalSpoken))
+                                let newStart = min(lSeg.endMS - 120, lSeg.startMS + leadShift)
+                                let newEnd = max(newStart + 120, lSeg.endMS - trailShift)
+                                if newEnd > newStart {
+                                    workingSeg.startMS = newStart
+                                    workingSeg.endMS = newEnd
+                                }
                             }
                         }
                     }
@@ -501,7 +535,7 @@ public struct SpeechEngine: Sendable {
             if isEcho {
                 droppedEcho += 1
             } else {
-                afterEcho.append((lSeg, rms))
+                afterEcho.append((workingSeg, rms))
             }
         }
 
@@ -518,6 +552,268 @@ public struct SpeechEngine: Sendable {
             }
         }
         return (kept, droppedEcho, droppedDistant)
+    }
+
+    /// Removes or trims live `.me` caption utterances that echo concurrent `.peer` utterances on
+    /// speakerphone calls before displaying them in Stealth HUD / live transcript views.
+    public static func filterLiveDualTrackEcho(
+        me: [LiveUtterance],
+        peer: [LiveUtterance]
+    ) -> [LiveUtterance] {
+        guard !me.isEmpty, !peer.isEmpty else { return me }
+
+        let preparedPeer: [(u: LiveUtterance, endMS: Int64, spoken: String, chars: [Character])] = peer.compactMap { u in
+            let s = TranscriptText.spokenText(u.text).lowercased()
+            guard !s.isEmpty else { return nil }
+            let chars = Array(s)
+            let estEnd = max(u.endMS, u.startMS + max(1_200, Int64(chars.count) * 220))
+            return (u, estEnd, s, chars)
+        }
+        guard !preparedPeer.isEmpty else { return me }
+
+        var kept: [LiveUtterance] = []
+        kept.reserveCapacity(me.count)
+
+        for utterance in me {
+            let mSpoken = TranscriptText.spokenText(utterance.text).lowercased()
+            let mChars = Array(mSpoken)
+            guard !mChars.isEmpty else {
+                kept.append(utterance)
+                continue
+            }
+            let mEnd = max(utterance.endMS, utterance.startMS + max(1_200, Int64(mChars.count) * 220))
+            let overlapping = preparedPeer.filter { p in
+                utterance.startMS <= p.endMS + 1_500 && p.u.startMS <= mEnd + 500
+            }
+            guard !overlapping.isEmpty else {
+                kept.append(utterance)
+                continue
+            }
+
+            let combinedSpoken = overlapping.map(\.spoken).joined()
+            let combinedChars = overlapping.flatMap(\.chars)
+
+            if mChars.count >= 4 {
+                let lcs = dualTrackLCS(mChars, combinedChars)
+                let containment = Double(lcs) / Double(mChars.count)
+                let bigram = dualTrackBigramContainment(shorter: mChars, longer: combinedChars)
+                if (containment >= 0.75 && bigram >= 0.40) || containment >= 0.85 {
+                    continue
+                }
+            } else if mChars.count >= 2 {
+                if overlapping.contains(where: { $0.spoken == mSpoken || ($0.chars.count <= 9 && $0.spoken.contains(mSpoken)) }) {
+                    continue
+                }
+            }
+
+            if mChars.count >= 8 {
+                let trim = stripEchoClauses(
+                    from: utterance.text,
+                    overlappingRightSpoken: combinedSpoken,
+                    overlappingRightChars: combinedChars
+                )
+                if trim.trimmed {
+                    guard !TranscriptText.spokenText(trim.text).isEmpty else { continue }
+                    var updated = utterance
+                    updated.text = trim.text
+                    kept.append(updated)
+                    continue
+                }
+            }
+            kept.append(utterance)
+        }
+        return kept
+    }
+
+    private struct EchoTrimResult {
+        var text: String
+        var trimmed: Bool
+        var droppedLeadingSpoken: Int
+        var droppedTrailingSpoken: Int
+    }
+
+    /// Splits `text` on clause delimiters and removes clauses (or unpunctuated leading/trailing
+    /// runs) that closely match overlapping Right-channel ("对方") text while preserving near-end speech.
+    private static func stripEchoClauses(
+        from text: String,
+        overlappingRightSpoken: String,
+        overlappingRightChars: [Character]
+    ) -> EchoTrimResult {
+        let delimiters: Set<Character> = ["，", "。", "？", "！", "；", "、", ",", ".", "?", "!", ";"]
+        var clauses: [String] = []
+        var current = ""
+        for ch in text {
+            current.append(ch)
+            if delimiters.contains(ch) {
+                let trimmedClause = current.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmedClause.isEmpty { clauses.append(trimmedClause) }
+                current = ""
+            }
+        }
+        let tail = current.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !tail.isEmpty { clauses.append(tail) }
+
+        func isClauseEcho(_ rawClause: String) -> Bool {
+            let spoken = TranscriptText.spokenText(rawClause).lowercased()
+            let chars = Array(spoken)
+            guard chars.count >= 4 else { return false }
+            if overlappingRightSpoken.contains(spoken) { return true }
+            if chars.count >= 5 {
+                let lcs = dualTrackLCS(chars, overlappingRightChars)
+                let containment = Double(lcs) / Double(chars.count)
+                let bigram = dualTrackBigramContainment(shorter: chars, longer: overlappingRightChars)
+                if (containment >= 0.80 && bigram >= 0.45) || containment >= 0.88 {
+                    return true
+                }
+            }
+            return false
+        }
+
+        var trimmedAny = false
+        var droppedLeading = 0
+        var droppedTrailing = 0
+
+        if clauses.count >= 2 {
+            var echoFlags = clauses.map { isClauseEcho($0) }
+            // Also drop short connector/lead-in clauses (<= 3 spoken chars, e.g. "没事，", "嗯，", "对，")
+            // that sit directly adjacent to a dropped echo clause AND appear verbatim in Right text
+            // (or <= 2 chars trapped exclusively between/on outer boundaries of dropped echo clauses).
+            for i in clauses.indices where !echoFlags[i] {
+                let spoken = TranscriptText.spokenText(clauses[i]).lowercased()
+                let spokenCount = spoken.count
+                let prevEcho = i > 0 && echoFlags[i - 1]
+                let nextEcho = i + 1 < clauses.count && echoFlags[i + 1]
+                if spokenCount <= 3, (prevEcho || nextEcho), !spoken.isEmpty,
+                   overlappingRightSpoken.contains(spoken) {
+                    echoFlags[i] = true
+                } else if spokenCount <= 2,
+                          (prevEcho && nextEcho) || (i == 0 && nextEcho) || (i == clauses.count - 1 && prevEcho) {
+                    echoFlags[i] = true
+                }
+            }
+
+            if echoFlags.contains(true) {
+                trimmedAny = true
+                for i in clauses.indices {
+                    if echoFlags[i] {
+                        droppedLeading += TranscriptText.spokenText(clauses[i]).count
+                    } else {
+                        break
+                    }
+                }
+                for i in clauses.indices.reversed() {
+                    if echoFlags[i] {
+                        droppedTrailing += TranscriptText.spokenText(clauses[i]).count
+                    } else {
+                        break
+                    }
+                }
+                clauses = zip(clauses, echoFlags).compactMap { $0.1 ? nil : $0.0 }
+            }
+        }
+
+        // Unpunctuated prefix/suffix fusion fallback: strip a long (>= 6 spoken chars) echoed run
+        // stuck at the start or end of a remaining clause without punctuation separation.
+        if !clauses.isEmpty {
+            if let firstStripped = stripEchoEdge(
+                clause: clauses[0],
+                fromStart: true,
+                rightSpoken: overlappingRightSpoken,
+                rightChars: overlappingRightChars
+            ) {
+                droppedLeading += firstStripped.droppedSpoken
+                trimmedAny = true
+                if TranscriptText.spokenText(firstStripped.remainder).isEmpty {
+                    clauses.removeFirst()
+                } else {
+                    clauses[0] = firstStripped.remainder
+                }
+            }
+        }
+        if !clauses.isEmpty {
+            let lastIdx = clauses.count - 1
+            if let lastStripped = stripEchoEdge(
+                clause: clauses[lastIdx],
+                fromStart: false,
+                rightSpoken: overlappingRightSpoken,
+                rightChars: overlappingRightChars
+            ) {
+                droppedTrailing += lastStripped.droppedSpoken
+                trimmedAny = true
+                if TranscriptText.spokenText(lastStripped.remainder).isEmpty {
+                    clauses.removeLast()
+                } else {
+                    clauses[lastIdx] = lastStripped.remainder
+                }
+            }
+        }
+
+        let joined = clauses
+            .joined()
+            .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "，,、；;")))
+        return EchoTrimResult(
+            text: joined,
+            trimmed: trimmedAny,
+            droppedLeadingSpoken: droppedLeading,
+            droppedTrailingSpoken: droppedTrailing
+        )
+    }
+
+    private static func stripEchoEdge(
+        clause: String,
+        fromStart: Bool,
+        rightSpoken: String,
+        rightChars: [Character]
+    ) -> (remainder: String, droppedSpoken: Int)? {
+        let rawChars = Array(clause)
+        // Map each spoken character index back to its original index in `rawChars`.
+        var spokenChars: [Character] = []
+        var spokenRawIndices: [Int] = []
+        for (i, ch) in rawChars.enumerated() {
+            let s = TranscriptText.spokenText(String(ch)).lowercased()
+            if let sc = s.first, s.count == 1 {
+                spokenChars.append(sc)
+                spokenRawIndices.append(i)
+            }
+        }
+        guard spokenChars.count >= 12 else { return nil }
+
+        // Look for the longest leading or trailing slice (>= 6 spoken chars, leaving >= 3 spoken chars)
+        // that appears verbatim in `rightSpoken` or matches `rightChars` with >= 0.85 LCS & >= 0.55 bigram.
+        let maxCut = spokenChars.count - 3
+        guard maxCut >= 6 else { return nil }
+
+        var bestCut = 0
+        for cutLen in stride(from: maxCut, through: 6, by: -1) {
+            let slice: [Character] = fromStart
+                ? Array(spokenChars[0..<cutLen])
+                : Array(spokenChars[(spokenChars.count - cutLen)..<spokenChars.count])
+            let sliceStr = String(slice)
+            if rightSpoken.contains(sliceStr) {
+                bestCut = cutLen
+                break
+            }
+            if cutLen >= 8 {
+                let lcs = dualTrackLCS(slice, rightChars)
+                let containment = Double(lcs) / Double(cutLen)
+                let bigram = dualTrackBigramContainment(shorter: slice, longer: rightChars)
+                if containment >= 0.85 && bigram >= 0.55 {
+                    bestCut = cutLen
+                    break
+                }
+            }
+        }
+        guard bestCut >= 6 else { return nil }
+
+        let remainder: String
+        if fromStart {
+            let startRaw = spokenRawIndices[bestCut]
+            remainder = String(rawChars[startRaw...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        } else {
+            let lastKeptRaw = spokenRawIndices[spokenChars.count - bestCut - 1]
+            remainder = String(rawChars[...lastKeptRaw]).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return (remainder, bestCut)
     }
 
     private static func segmentRMSLevelsDB(fileURL: URL, segments: [TranscribedSegment]) -> [Float?] {
@@ -578,8 +874,14 @@ public struct SpeechEngine: Sendable {
         return prev[cols.count]
     }
 
-    /// Splits a 2-channel stereo audio file into two temporary mono Float32 `.caf` files.
-    public static func splitStereoTracks(fileURL: URL) throws -> (left: URL, right: URL, durationMS: Int64) {
+    /// Splits a 2-channel stereo audio file into two temporary mono `.caf` files.
+    /// When `cancelLeftEcho` is true, applies reference-guided non-linear speakerphone echo
+    /// suppression to the Left ("我") track using Right ("对方") as the digital reference,
+    /// leaving the archival stereo file on disk and the Right track completely untouched.
+    public static func splitStereoTracks(
+        fileURL: URL,
+        cancelLeftEcho: Bool = true
+    ) throws -> (left: URL, right: URL, durationMS: Int64) {
         let input: AVAudioFile
         do {
             input = try AVAudioFile(forReading: fileURL)
@@ -588,6 +890,19 @@ public struct SpeechEngine: Sendable {
         }
         let sampleRate = input.processingFormat.sampleRate
         let durationMS = Int64(Double(input.length) / max(sampleRate, 1) * 1000)
+
+        let token = UUID().uuidString.prefix(8)
+        let leftURL = FileManager.default.temporaryDirectory.appendingPathComponent("aear-left-\(token).caf")
+        let rightURL = FileManager.default.temporaryDirectory.appendingPathComponent("aear-right-\(token).caf")
+
+        if cancelLeftEcho {
+            let leftSamples = try VoiceprintService.readChannel16k(fileURL, channelIndex: 0)
+            let rightSamples = try VoiceprintService.readChannel16k(fileURL, channelIndex: 1)
+            let cleanedLeft = DualTrackEchoCanceller.cleanOffline(mic: leftSamples, reference: rightSamples)
+            try writeMono16kCAF(samples: cleanedLeft, to: leftURL)
+            try writeMono16kCAF(samples: rightSamples, to: rightURL)
+            return (leftURL, rightURL, durationMS)
+        }
 
         let monoFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: sampleRate, channels: 1, interleaved: false)!
         let monoSettings: [String: Any] = [
@@ -598,9 +913,6 @@ public struct SpeechEngine: Sendable {
             AVLinearPCMIsFloatKey: false,
             AVLinearPCMIsBigEndianKey: false,
         ]
-        let token = UUID().uuidString.prefix(8)
-        let leftURL = FileManager.default.temporaryDirectory.appendingPathComponent("aear-left-\(token).caf")
-        let rightURL = FileManager.default.temporaryDirectory.appendingPathComponent("aear-right-\(token).caf")
 
         let leftFile = try AVAudioFile(forWriting: leftURL, settings: monoSettings, commonFormat: .pcmFormatFloat32, interleaved: false)
         let rightFile = try AVAudioFile(forWriting: rightURL, settings: monoSettings, commonFormat: .pcmFormatFloat32, interleaved: false)
@@ -632,6 +944,34 @@ public struct SpeechEngine: Sendable {
             try rightFile.write(from: rightBuf)
         }
         return (leftURL, rightURL, durationMS)
+    }
+
+    private static func writeMono16kCAF(samples: [Float], to url: URL) throws {
+        let monoFormat = AudioSettings.pcmFormat
+        let monoSettings: [String: Any] = [
+            AVFormatIDKey: kAudioFormatLinearPCM,
+            AVSampleRateKey: AudioSettings.sampleRate,
+            AVNumberOfChannelsKey: 1,
+            AVLinearPCMBitDepthKey: 16,
+            AVLinearPCMIsFloatKey: false,
+            AVLinearPCMIsBigEndianKey: false,
+        ]
+        let outFile = try AVAudioFile(forWriting: url, settings: monoSettings, commonFormat: .pcmFormatFloat32, interleaved: false)
+        let batch = 16_384
+        guard let buf = AVAudioPCMBuffer(pcmFormat: monoFormat, frameCapacity: AVAudioFrameCount(batch)),
+              let dst = buf.floatChannelData?[0] else {
+            throw SpeechEngineError.analysisFailed("无法分配双轨拆轨缓冲")
+        }
+        var offset = 0
+        while offset < samples.count {
+            let count = min(batch, samples.count - offset)
+            samples.withUnsafeBufferPointer { src in
+                dst.update(from: src.baseAddress! + offset, count: count)
+            }
+            buf.frameLength = AVAudioFrameCount(count)
+            try outFile.write(from: buf)
+            offset += count
+        }
     }
 
     private func transcribeSingleChannel(fileURL: URL) async throws -> FileTranscription {

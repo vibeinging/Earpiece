@@ -221,6 +221,8 @@ impl AppState {
     }
 
     pub fn configure(&self, s: &AppSettings, reindex: bool) -> Result<()> {
+        self.copilot
+            .set_auto_prompt_enabled(s.copilot_enabled && s.auto_prompt_enabled);
         let profile = self
             .store
             .load_profiles()?
@@ -704,6 +706,16 @@ impl Pipeline {
         let done = samples.is_some();
         let start = self.base + u.start_ms;
         let day = day_key_from_ms(start);
+        // Capture before reading settings. A rapid pause/resume must also
+        // invalidate work queued by the recorder but not yet polled.
+        let automation = self.app.as_ref().filter(|_| done).map(|app| {
+            let state = app.state::<AppState>();
+            (
+                app.clone(),
+                state.copilot.prompt_generation(),
+                state.translator.subscribe_resets(),
+            )
+        });
         let s = self.store.load_settings();
         let glossary = self
             .app
@@ -745,20 +757,24 @@ impl Pipeline {
         }
         let row = Arc::new(Mutex::new(segment));
         self.pending.push(row.clone());
-        if let Some(app) = self.app.clone().filter(|_| s.llm.enabled) {
-            if s.copilot_enabled {
+        if let Some((app, generation, mut reset)) = automation {
+            if s.llm.enabled && s.copilot_enabled {
                 let app = app.clone();
                 let turn = turn.clone();
                 tauri::async_runtime::spawn(async move {
                     app.state::<AppState>()
                         .copilot
-                        .ingest_turn(turn, |snapshot| {
-                            emit(&app, "earpiece://copilot-insight", snapshot)
+                        .ingest_turn_at(generation, turn, |snapshot| {
+                            let state = app.state::<AppState>();
+                            let _guard = state.changes.lock();
+                            if state.copilot.prompt_generation() == generation {
+                                emit(&app, "earpiece://copilot-insight", snapshot)
+                            }
                         })
                         .await;
                 });
             }
-            if peer && s.peer_language_mode != PeerLanguageMode::Chinese {
+            if peer && s.should_translate() {
                 tauri::async_runtime::spawn(async move {
                     let state = app.state::<AppState>();
                     let key = match state.credentials.load_api_key() {
@@ -768,9 +784,13 @@ impl Pipeline {
                             return;
                         }
                     };
-                    if let Some(t) = state
-                        .translator
-                        .translate_if_needed(
+                    if !s.llm.is_ready(key.as_deref()) {
+                        return;
+                    }
+                    let translation = tokio::select! {
+                        biased;
+                        _ = reset.changed() => return,
+                        translated = state.translator.translate_if_needed(
                             &turn.text,
                             &glossary,
                             None,
@@ -778,9 +798,13 @@ impl Pipeline {
                             key.as_deref(),
                             s.peer_language_mode == PeerLanguageMode::English,
                             None,
-                        )
-                        .await
-                    {
+                        ) => translated,
+                    };
+                    if let Some(t) = translation {
+                        let _guard = state.changes.lock();
+                        if reset.has_changed().unwrap_or(true) {
+                            return;
+                        }
                         let mut turn = turn;
                         turn.translated_text = Some(t.clone());
                         let id = {

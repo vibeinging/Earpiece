@@ -10,7 +10,14 @@ enum HUDTab: String, CaseIterable { case teleprompter, chat }
 final class CopilotCoordinator: ObservableObject {
     @Published private(set) var isHUDVisible = false
     @Published private(set) var isHUDCollapsed = false
-    @Published private(set) var peerLanguageMode: PeerLanguageMode
+    var peerLanguageMode: PeerLanguageMode { settings.peerLanguageMode }
+    var autoPromptEnabled: Bool { settings.copilotEnabled && settings.autoPromptEnabled }
+    var autoTranslateEnabled: Bool { settings.copilotEnabled && settings.translatesPeerSpeech }
+    var automationUnavailable: String? {
+        if !settings.copilotEnabled { return "请先在「备战与设置」中启用实时副驾。" }
+        if !ready { return "请先在「备战与设置」中配置并启用 AI 模型。" }
+        return nil
+    }
     @Published private(set) var workspaceProfiles: [CopilotWorkspaceProfile] = []
     @Published private(set) var activeProfileID: String?
     @Published private(set) var activeBrief: WorkspaceBrief? {
@@ -60,7 +67,7 @@ final class CopilotCoordinator: ObservableObject {
     let recorder: RecorderController
     private let transcript: TranscriptController
     private let store: Store
-    private var settings: AppSettings
+    @Published private var settings: AppSettings
     private var panel: NSPanel?
     private let hotkey = GlobalHotkey(binding: HotkeyBinding(keyCode: UInt32(kVK_ANSI_E), modifiers: [.option, .command]))
     private var started = false
@@ -91,12 +98,15 @@ final class CopilotCoordinator: ObservableObject {
     private var translator = LiveTranslationService()
     private var configuration: Task<Void, Never>?
     private var indexing: Task<Void, Never>?
-    private var apiKey: String?
+    @Published private var apiKey: String?
     private var loadLLMKey: @Sendable () -> String? = {
         KeychainSecret.load(account: LLMClient.keychainAccount)
     }
     private var seen = Set<UUID>()
     private var translations: [UUID: Task<Void, Never>] = [:]
+    // Sealed audio can finish transcribing well after a pause, even after the call ends.
+    private var translationPausedAt: Int64?
+    private var translationPauses: [Range<Int64>] = []
     private var chunks: [Int64: Task<Void, Never>] = [:]
     private var lastChunk: Task<Void, Never>?
     private var previousSessionIDs = Set<UUID>()
@@ -111,7 +121,6 @@ final class CopilotCoordinator: ObservableObject {
             matcherSettings: recorder.settings.diarization.sensitivity.matcherSettings
         )
         settings = recorder.settings
-        peerLanguageMode = recorder.settings.peerLanguageMode
         activeProfileID = recorder.settings.activeWorkspaceProfileID
         engine = MeetingCopilotEngine(workspaceIndexer: index, store: transcript.databaseStore)
         appChatEngine = MeetingCopilotEngine(workspaceIndexer: index, store: transcript.databaseStore)
@@ -404,20 +413,51 @@ final class CopilotCoordinator: ObservableObject {
     }
 
     func setPeerLanguageMode(_ mode: PeerLanguageMode) {
-        recorder.updateSettings { $0.peerLanguageMode = mode }
+        recorder.updateSettings { $0.selectPeerLanguageMode(mode) }
     }
 
-    func applySettings(_ settings: AppSettings) {
+    func setAutoPromptEnabled(_ enabled: Bool) {
+        recorder.updateSettings { $0.autoPromptEnabled = enabled }
+    }
+
+    func setAutoTranslateEnabled(_ enabled: Bool) {
+        recorder.updateSettings { $0.setAutoTranslateEnabled(enabled) }
+    }
+
+    // Order switch changes with incoming turns. The previous delivery only waits
+    // for admission to the actor, never for the model to finish streaming.
+    private func syncAutoPrompt() {
+        let enabled = autoPromptEnabled
+        if !enabled && !insight.isManualPrompt {
+            insight = CopilotInsightSnapshot()
+            hasUnreadInsight = false
+        }
+        turnDelivery = Task { [engine, turnDelivery] in
+            await turnDelivery?.value
+            await engine.setAutoPromptEnabled(enabled)
+        }
+    }
+
+    func applySettings(_ settings: AppSettings, at timeMS: Int64 = DayTime.nowMS()) {
         let old = self.settings
         self.settings = settings
-        peerLanguageMode = settings.peerLanguageMode
-        transcript.setPeerLanguageMode(peerLanguageMode)
+        if old.peerLanguageMode != peerLanguageMode { transcript.setPeerLanguageMode(peerLanguageMode) }
         if !settings.copilotEnabled && autoShown { hideHUD() }
         updateDemand()
         let changedProfile = activeProfileID != settings.activeWorkspaceProfileID
         activeProfileID = settings.activeWorkspaceProfileID
         if changedProfile { sessionGoal = activeProfile?.sessionGoal ?? "" }
         guard started else { return }
+        let wasTranslating = old.copilotEnabled && old.llm.enabled && old.translatesPeerSpeech
+        let translating = autoTranslateEnabled && settings.llm.enabled
+        if wasTranslating && !translating {
+            translationPausedAt = timeMS
+        } else if !wasTranslating && translating {
+            // If the app launched paused, don't translate the existing backlog on resume.
+            let start = translationPausedAt ?? Int64.min
+            if timeMS > start { translationPauses.append(start..<timeMS) }
+            translationPausedAt = nil
+        }
         if old.diarization.sensitivity != settings.diarization.sensitivity {
             Task { [speakerResolver] in
                 await speakerResolver.updateSettings(settings.diarization.sensitivity.matcherSettings)
@@ -438,10 +478,14 @@ final class CopilotCoordinator: ObservableObject {
         } else if old.copilotEnabled != settings.copilotEnabled || old.llm.enabled != settings.llm.enabled {
             cancelTranslations()
             resetSession()
-        } else if old.peerLanguageMode != peerLanguageMode || old.llm != settings.llm ||
-                    old.userRoleBrief != settings.userRoleBrief {
-            cancelTranslations()
-            configure()
+        } else {
+            if old.autoPromptEnabled != settings.autoPromptEnabled { syncAutoPrompt() }
+            let reconfigure = old.peerLanguageMode != peerLanguageMode || old.llm != settings.llm ||
+                old.userRoleBrief != settings.userRoleBrief
+            if reconfigure || old.translatesPeerSpeech != settings.translatesPeerSpeech {
+                cancelTranslations()
+            }
+            if reconfigure { configure() }
         }
     }
 
@@ -596,6 +640,7 @@ final class CopilotCoordinator: ObservableObject {
         translations.removeAll()
         retireEngine()
         engine = MeetingCopilotEngine(workspaceIndexer: index, store: store)
+        syncAutoPrompt()
         syncMeetingContext()
         configure()
     }
@@ -680,6 +725,7 @@ final class CopilotCoordinator: ObservableObject {
     }
 
     private func receiveInsight(_ value: CopilotInsightSnapshot) {
+        guard autoPromptEnabled || value.isManualPrompt || value == CopilotInsightSnapshot() else { return }
         insight = value
         if activeTab == .chat && (!value.focus.isEmpty || !value.replies.isEmpty) { hasUnreadInsight = true }
     }
@@ -794,16 +840,17 @@ final class CopilotCoordinator: ObservableObject {
         resizeHUD()
     }
 
-    func triggerManualAssist() {
+    func suggestReply(to line: CopilotTurn) {
         selectTab(.teleprompter)
         Task { [weak self, engine] in
             await self?.indexing?.value
             await self?.meetingUpdate?.value
             await self?.configuration?.value
+            await self?.turnDelivery?.value
             guard let self, self.started, self.engine === engine else { return }
             guard self.ready else { self.notice = "请在设置中启用副驾并配置 AI 模型"; return }
             self.notice = nil
-            await engine.triggerManualAssist()
+            await engine.manualLookupOrAsk("针对这句发言，我该怎么回应？「\(line.text.prefix(720))」")
         }
     }
 
@@ -822,9 +869,10 @@ final class CopilotCoordinator: ObservableObject {
         latestRawLines = lines
         rebuildDisplayLiveTurns(aliases: aliases)
         guard settings.copilotEnabled else { return }
-        if peerLanguageMode != .chinese && settings.llm.enabled {
+        if autoTranslateEnabled && settings.llm.enabled {
             for line in lines where line.track != .me && line.translatedText == nil &&
-                !seen.contains(line.id) && translations[line.id] == nil {
+                !seen.contains(line.id) && translations[line.id] == nil &&
+                !overlapsTranslationPause(start: line.startMS, end: line.endMS) {
                 translateLive(line)
             }
         }
@@ -940,6 +988,12 @@ final class CopilotCoordinator: ObservableObject {
                     speakerName: line.speakerName, speakerOrigin: line.speakerOrigin)
     }
 
+    private func overlapsTranslationPause(start: Int64, end: Int64) -> Bool {
+        translationPauses.contains { pause in
+            pause.contains(start) || (start < pause.lowerBound && end > pause.lowerBound)
+        }
+    }
+
     private func cancelTranslations() {
         for task in translations.values { task.cancel() }
         for task in chunks.values { task.cancel() }
@@ -959,7 +1013,7 @@ final class CopilotCoordinator: ObservableObject {
             await self?.configuration?.value
             guard let self, !Task.isCancelled else { return }
             defer { if !Task.isCancelled { self.translations[line.id] = nil } }
-            guard self.ready else { return }
+            guard self.ready, self.autoTranslateEnabled else { return }
             let (stream, continuation) = AsyncStream.makeStream(of: String.self)
             let reader = Task {
                 var partial = ""
@@ -983,7 +1037,7 @@ final class CopilotCoordinator: ObservableObject {
     }
 
     private func displayTranslation(_ text: String, for line: LiveUtterance) {
-        guard translations[line.id] != nil else { return }
+        guard autoTranslateEnabled, translations[line.id] != nil else { return }
         transcript.updateLiveTranslation(utteranceID: line.id, translatedText: text)
         if let i = liveTurns.firstIndex(where: { $0.id == line.id.uuidString }) {
             liveTurns[i].translatedText = text.isEmpty ? nil : text
@@ -991,20 +1045,21 @@ final class CopilotCoordinator: ObservableObject {
     }
 
     private func translateChunk(_ id: Int64) {
-        guard settings.copilotEnabled, settings.llm.enabled, peerLanguageMode != .chinese, chunks[id] == nil else { return }
+        guard autoTranslateEnabled, settings.llm.enabled, chunks[id] == nil else { return }
         // A backlog of sealed chunks must not compete with live translation.
         let task = Task(priority: .utility) { [weak self, store, translator, lastChunk] in
             await lastChunk?.value
             await self?.configuration?.value
             guard let self, !Task.isCancelled else { return }
             defer { if !Task.isCancelled { self.chunks[id] = nil } }
-            guard self.ready else { return }
+            guard self.ready, self.autoTranslateEnabled else { return }
             let lines = await Task.detached(priority: .utility) {
                 (try? store.segments(chunkID: id, includeMerged: false)) ?? []
             }.value
             for line in lines where line.speakerID != "spk_self" && line.speakerLabel != "我" &&
                 line.mergedIntoID != SegmentRecord.suppressedCrosstalkSentinelID && line.translatedText == nil {
                 guard !Task.isCancelled else { return }
+                guard !self.overlapsTranslationPause(start: line.startMS, end: line.endMS) else { continue }
                 if let result = await translator.translateIfNeeded(
                     line.displayText, glossary: self.activeBrief?.glossaryTerms ?? [],
                     settings: self.settings.llm, apiKey: self.apiKey, force: self.peerLanguageMode == .english
@@ -1141,12 +1196,28 @@ extension CopilotCoordinator {
     }
 
     func testOfflinePipeline(root: URL, draft: LiveUtterance, chunkID: Int64) async throws {
+        recorder.updateSettings {
+            $0.llm = LLMSettings(enabled: true, preset: .ollama, model: "mock")
+            $0.selectPeerLanguageMode(.english)
+        }
         started = true
+        isHUDVisible = true
         demanding = true
-        settings.llm.enabled = true
-        settings.llm.model = "mock"
-        settings.llm.baseURL = "http://localhost:11434/v1"
-        peerLanguageMode = .english
+        let liveEngine = engine
+        chatInputText = "追问草稿"
+        setAutoTranslateEnabled(false)
+        precondition(autoPromptEnabled && !autoTranslateEnabled && peerLanguageMode == .english)
+        receive([], draft)
+        translateChunk(chunkID)
+        precondition(translations.isEmpty && chunks.isEmpty && !liveTurns.isEmpty)
+        setAutoPromptEnabled(false)
+        precondition(!autoPromptEnabled && !autoTranslateEnabled && engine === liveEngine)
+        receiveInsight(.init(focus: "已过期", lastTriggerReason: "peerQuestion"))
+        precondition(!hasActiveInsight)
+        setAutoTranslateEnabled(true)
+        precondition(!autoPromptEnabled && autoTranslateEnabled && chatInputText == "追问草稿")
+        precondition(!SettingsStore(store: store).load().autoPromptEnabled)
+        precondition(SettingsStore(store: store).load().translatesPeerSpeech)
         translator = LiveTranslationService(streamingTransport: TestTranslationTransport())
         receive([], draft)
         await translations[draft.id]?.value
@@ -1163,6 +1234,7 @@ extension CopilotCoordinator {
         var alice = peer
         alice.startMS += 200
         alice.endMS += 200
+        alice.endMS += 200
         alice.speakerLabel = "Alice"
         alice.text = "What is the next step?"
         var namedSelf = alice
@@ -1170,12 +1242,31 @@ extension CopilotCoordinator {
         namedSelf.endMS += 100
         namedSelf.speakerID = "spk_self"
         namedSelf.speakerLabel = "Four"
-        try store.saveDraftSegments([peer, me, alice, namedSelf], forChunkID: chunkID)
+        var duringPause = peer
+        duringPause.startMS += 150
+        duringPause.endMS += 150
+        duringPause.text = "Ignore this part."
+        var paused = settings
+        paused.setAutoTranslateEnabled(false)
+        applySettings(paused, at: 150)
+        paused.setAutoTranslateEnabled(true)
+        applySettings(paused, at: 200)
+        precondition(overlapsTranslationPause(start: 148, end: 152))
+        precondition(!overlapsTranslationPause(start: 200, end: 210))
+        translator = LiveTranslationService(streamingTransport: TestTranslationTransport())
+        try store.saveDraftSegments([peer, me, duringPause, alice, namedSelf], forChunkID: chunkID)
         translateChunk(chunkID)
         await chunks[chunkID]?.value
         let saved = try store.segments(chunkID: chunkID)
-        precondition(saved.map(\.speakerLabel) == ["对方", "我", "Alice", "Four"])
-        precondition(saved.map(\.translatedText) == ["好的", nil, "好的", nil])
+        precondition(saved.map(\.speakerLabel) == ["对方", "我", "对方", "Alice", "Four"])
+        precondition(saved.map(\.translatedText) == ["好的", nil, nil, "好的", nil])
+        setAutoPromptEnabled(true)
+        await turnDelivery?.value
+        precondition(autoPromptEnabled && autoTranslateEnabled && engine === liveEngine)
+        precondition(liveTurns.first(where: { $0.id == draft.id.uuidString })?.translatedText == "好的")
+        setAutoTranslateEnabled(false)
+        precondition(liveTurns.first(where: { $0.id == draft.id.uuidString })?.translatedText == "好的")
+        setAutoTranslateEnabled(true)
 
         let folder = root.appendingPathComponent("project")
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)

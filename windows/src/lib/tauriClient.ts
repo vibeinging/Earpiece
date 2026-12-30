@@ -323,6 +323,8 @@ function createDemo() {
         autoSummarizeConversations: true,
       },
       copilotEnabled: true,
+      autoPromptEnabled: true,
+      autoTranslateEnabled: true,
       copilotAutoPopupInCall: true,
       userNameAliases: "建明",
       autoLearnMeetingVoiceprints: true,
@@ -334,6 +336,19 @@ function createDemo() {
       floatingTodoEnabled: false,
     },
     hasApiKey: true,
+    get llmReady() {
+      const { llm } = this.settings;
+      const local =
+        /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])([:/]|$)/i.test(
+          llm.baseUrl.trim()
+        );
+      return !!(
+        llm.enabled &&
+        llm.baseUrl.trim() &&
+        llm.model.trim() &&
+        (this.hasApiKey || llm.preset === "ollama" || local)
+      );
+    },
     days: Object.values(days).map((d) => ({
       day: d.day,
       firstMs: d.conversations.at(-1)!.startMs,
@@ -483,6 +498,35 @@ function createDemo() {
     },
     set_peer_language_mode: ({ mode }: { mode: PeerLanguageMode }) => {
       state.settings.peerLanguageMode = mode;
+      state.settings.autoTranslateEnabled = mode !== "chinese";
+      return state.settings;
+    },
+    set_copilot_automation: (
+      change: Partial<
+        Pick<AppSettings, "autoPromptEnabled" | "autoTranslateEnabled">
+      >
+    ) => {
+      Object.assign(state.settings, change);
+      if (
+        change.autoTranslateEnabled &&
+        state.settings.peerLanguageMode === "chinese"
+      )
+        state.settings.peerLanguageMode = "bilingualAuto";
+      if (
+        change.autoPromptEnabled === false &&
+        state.insight.lastTriggerReason !== "manualQuery"
+      ) {
+        state.insight = {
+          focus: "",
+          subtext: "",
+          evidence: null,
+          replies: [],
+          interjectionCue: "",
+          isStreaming: false,
+          lastUpdatedMs: Date.now(),
+          lastTriggerReason: "",
+        };
+      }
       return state.settings;
     },
     add_note: (args: {
@@ -628,6 +672,7 @@ function createDemo() {
         ...state.insight,
         focus: query,
         subtext: assistant(query).text,
+        lastTriggerReason: "manualQuery",
         lastUpdatedMs: Date.now(),
       }),
     send_agent_chat: async ({ message }: { message: string }) => {

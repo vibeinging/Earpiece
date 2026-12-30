@@ -304,7 +304,7 @@ it("字幕置顶，查证、出处和回复切换不调整窗口或清空输入"
   const suggestions = screen.getByRole("region", { name: "提词建议" });
   const input = screen.getByLabelText("手动提词");
   expect(within(captions).getByText("等待发言…")).toBeVisible();
-  expect(within(suggestions).getByText(/听到问题后/)).toBeVisible();
+  expect(within(suggestions).getByText(/听到问题时/)).toBeVisible();
   expect(captions.compareDocumentPosition(suggestions)).toBe(
     Node.DOCUMENT_POSITION_FOLLOWING
   );
@@ -335,7 +335,7 @@ it("字幕置顶，查证、出处和回复切换不调整窗口或清空输入"
   expect(screen.getByLabelText("手动提词")).toBe(input);
   expect(input).toHaveValue("接下来问排期");
   await click("问 AI");
-  await click("实时提词");
+  await click("会中");
   expect(screen.getByTitle("收起字幕")).toHaveAttribute(
     "aria-expanded",
     "true"
@@ -345,6 +345,144 @@ it("字幕置顶，查证、出处和回复切换不调整窗口或清空输入"
   await click("收起提词");
   await click("展开提词");
   expect(resize.mock.calls).toEqual([[true], [false]]);
+});
+
+it("暂停自动提词仍能看字幕、翻译和手动追问，恢复后不清空手动回答", async () => {
+  const invoke = vi.spyOn(client, "call");
+  const resize = vi.spyOn(client, "resizeHud");
+  show("hud");
+  const prompt = await screen.findByRole("switch", { name: "自动提词" });
+  const translate = screen.getByRole("switch", { name: "自动翻译" });
+  expect(prompt).toBeChecked();
+  expect(translate).toBeChecked();
+  const captions = screen.getByRole("log");
+  fill("手动提词", "首批门店有哪些？");
+  fireEvent.click(prompt);
+  expect(await screen.findByText(/自动提词已暂停/)).toBeVisible();
+  expect(invoke).toHaveBeenCalledWith("set_copilot_automation", {
+    autoPromptEnabled: false,
+  });
+  expect(prompt).not.toBeChecked();
+  expect(translate).toBeChecked();
+  expect(screen.getByRole("log")).toBe(captions);
+  expect(screen.queryByText("事实出入")).toBeNull();
+  expect(screen.getByLabelText("手动提词")).toHaveValue("首批门店有哪些？");
+  await click("发送");
+  expect(await screen.findByText("首批门店有哪些？")).toBeVisible();
+  fireEvent.click(prompt);
+  await waitFor(() => expect(prompt).toBeChecked());
+  expect(screen.getByText("首批门店有哪些？")).toBeVisible();
+  expect(resize).not.toHaveBeenCalled();
+});
+
+it("独立暂停翻译保留对方语言，明确改语言时同步翻译开关", async () => {
+  show("hud");
+  const translate = await screen.findByRole("switch", { name: "自动翻译" });
+  const prompt = screen.getByRole("switch", { name: "自动提词" });
+  const language = screen.getByLabelText("对方语言");
+  fill("对方语言", "english");
+  await waitFor(() => expect(language).toHaveValue("english"));
+  fireEvent.click(translate);
+  await waitFor(() => expect(translate).not.toBeChecked());
+  expect(prompt).toBeChecked();
+  expect(screen.getByText("事实出入")).toBeVisible();
+  expect(language).toHaveValue("english");
+  fireEvent.click(translate);
+  await waitFor(() => expect(translate).toBeChecked());
+  expect(language).toHaveValue("english");
+  fill("对方语言", "chinese");
+  await waitFor(() => expect(translate).not.toBeChecked());
+  expect(language).toHaveValue("chinese");
+  fireEvent.click(translate);
+  await waitFor(() => expect(language).toHaveValue("bilingualAuto"));
+  expect(translate).toBeChecked();
+  fireEvent.click(translate);
+  await waitFor(() => expect(translate).not.toBeChecked());
+  fill("对方语言", "english");
+  await waitFor(() => expect(translate).toBeChecked());
+  await click("问 AI");
+  expect(prompt).toBeChecked();
+  expect(translate).toBeChecked();
+  await click("会中");
+  expect(screen.getByLabelText("对方语言")).toHaveValue("english");
+});
+
+it("旧中文会议的翻译开关默认关闭，切换时保留上一句原话和已有译文", async () => {
+  const { settings } = await call("bootstrap_state");
+  settings.peerLanguageMode = "chinese";
+  await call("update_settings", { settings });
+  show("hud");
+  const translate = await screen.findByRole("switch", { name: "自动翻译" });
+  expect(translate).not.toBeChecked();
+  fireEvent.click(translate);
+  await waitFor(() => expect(translate).toBeChecked());
+  const state = await call("bootstrap_state");
+  const turn = state.liveTurns.at(-1)!;
+  turn.text = "How many stores?";
+  turn.translatedText = "几家店？";
+  const invoke = vi.spyOn(client, "call");
+  invoke.mockResolvedValueOnce({
+    ...state.settings,
+    autoTranslateEnabled: false,
+  });
+  invoke.mockResolvedValueOnce({
+    ...state,
+    settings: { ...state.settings, autoTranslateEnabled: false },
+  });
+  fireEvent.click(translate);
+  await waitFor(() => expect(translate).not.toBeChecked());
+  expect(screen.getByText(turn.text)).toBeVisible();
+  expect(screen.getByText(turn.translatedText)).toBeVisible();
+});
+
+it("主窗口设置页打开期间修改浮窗开关，保存其他设置不会覆盖它们", async () => {
+  show();
+  await click("备战与设置");
+  fireEvent.click(screen.getByLabelText("登录自启"));
+  await call("set_copilot_automation", {
+    autoPromptEnabled: false,
+    autoTranslateEnabled: false,
+  });
+  await act(async () => {
+    fireEvent.focus(window);
+  });
+  await click("保存设置");
+  await screen.findByText("设置已保存");
+  expect((await call("bootstrap_state")).settings).toMatchObject({
+    autoPromptEnabled: false,
+    autoTranslateEnabled: false,
+  });
+});
+
+it.each(["copilot", "model", "key"])(
+  "副驾或模型未就绪时，两项自动功能不会误显示为开启（%s）",
+  async (reason) => {
+    const { settings } = await call("bootstrap_state");
+    if (reason === "copilot") settings.copilotEnabled = false;
+    if (reason === "model") settings.llm.enabled = false;
+    if (reason === "key") await call("delete_api_key");
+    await call("update_settings", { settings });
+    show("hud");
+    expect(await screen.findByText(/请先在「备战与设置」/)).toBeVisible();
+    for (const toggle of screen.getAllByRole("switch")) {
+      expect(toggle).toBeDisabled();
+      expect(toggle).not.toBeChecked();
+    }
+    expect(screen.getByRole("log")).toBeVisible();
+    expect((await call("bootstrap_state")).settings).toEqual(settings);
+  }
+);
+
+it("暂停操作失败时保留实际的自动开关状态并允许重试", async () => {
+  show("hud");
+  const translate = await screen.findByRole("switch", { name: "自动翻译" });
+  vi.spyOn(client, "call").mockRejectedValueOnce(Error("设置写入失败"));
+  fireEvent.click(translate);
+  expect(await screen.findByText("设置写入失败")).toBeVisible();
+  expect(translate).toBeChecked();
+  expect(translate).toBeEnabled();
+  fireEvent.click(translate);
+  await waitFor(() => expect(translate).not.toBeChecked());
 });
 
 it("原话和翻译在同一行组，回看字幕时不被新发言拉到底部", async () => {

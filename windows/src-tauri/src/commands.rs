@@ -44,6 +44,7 @@ pub struct SkillExportResult {
 pub struct BootstrapPayload {
     settings: AppSettings,
     has_api_key: bool,
+    llm_ready: bool,
     days: Vec<DaySummary>,
     today: TimelineDayPayload,
     todos: Vec<UnifiedTodoItem>,
@@ -114,9 +115,12 @@ pub async fn bootstrap_state(state: State<'_, AppState>) -> Response<BootstrapPa
             tracing::warn!("音频设备: {e}");
             vec![]
         });
+    let settings = store.load_settings();
+    let key = state.credentials.load_api_key()?;
     let payload = BootstrapPayload {
-        settings: store.load_settings(),
-        has_api_key: state.credentials.load_api_key()?.is_some(),
+        has_api_key: key.is_some(),
+        llm_ready: settings.llm.is_ready(key.as_deref()),
+        settings,
         days: store.day_summaries(3650)?,
         today: timeline(&state, today_day_key())?,
         todos: store.list_unified_todos(true, usize::MAX)?,
@@ -163,6 +167,13 @@ fn settings_change(
         crate::protect(app, state, s.stealth_exclude_from_capture)?;
     }
     state.store.save_settings(&s)?;
+    let translation_changed = s.copilot_enabled != old.copilot_enabled
+        || s.llm != old.llm
+        || s.peer_language_mode != old.peer_language_mode
+        || s.auto_translate_enabled != old.auto_translate_enabled;
+    if translation_changed {
+        state.translator.clear_cache();
+    }
     state.configure(
         &s,
         s.active_workspace_profile_id != old.active_workspace_profile_id,
@@ -175,6 +186,9 @@ fn settings_change(
     if old.floating_todo_enabled != s.floating_todo_enabled {
         crate::visibility(app, "floating-todo", s.floating_todo_enabled)?;
     }
+    if translation_changed || s.auto_prompt_enabled != old.auto_prompt_enabled {
+        emit(app, "earpiece://timeline-updated", ());
+    }
     Ok(s)
 }
 #[tauri::command]
@@ -183,7 +197,16 @@ pub fn update_settings(
     app: AppHandle,
     settings: AppSettings,
 ) -> Response<AppSettings> {
-    Ok(settings_change(&state, &app, |s| *s = settings)?)
+    Ok(settings_change(&state, &app, |s| {
+        let old_mode = s.peer_language_mode;
+        let old_translate = s.auto_translate_enabled;
+        *s = settings;
+        if old_mode != s.peer_language_mode {
+            s.set_peer_language_mode(s.peer_language_mode);
+        } else if old_translate != s.auto_translate_enabled {
+            s.set_copilot_automation(None, Some(s.auto_translate_enabled));
+        }
+    })?)
 }
 fn key_change(state: &AppState, key: Option<&str>) -> Result<bool> {
     let _guard = state.changes.lock();
@@ -192,16 +215,21 @@ fn key_change(state: &AppState, key: Option<&str>) -> Result<bool> {
     } else {
         state.credentials.delete_api_key()?
     }
+    state.translator.clear_cache();
     state.configure(&state.store.load_settings(), false)?;
     Ok(true)
 }
 #[tauri::command]
-pub fn save_api_key(state: State<'_, AppState>, api_key: String) -> Response<bool> {
-    Ok(key_change(&state, Some(&api_key))?)
+pub fn save_api_key(state: State<'_, AppState>, app: AppHandle, api_key: String) -> Response<bool> {
+    let saved = key_change(&state, Some(&api_key))?;
+    emit(&app, "earpiece://timeline-updated", ());
+    Ok(saved)
 }
 #[tauri::command]
-pub fn delete_api_key(state: State<'_, AppState>) -> Response<bool> {
-    Ok(key_change(&state, None)?)
+pub fn delete_api_key(state: State<'_, AppState>, app: AppHandle) -> Response<bool> {
+    let deleted = key_change(&state, None)?;
+    emit(&app, "earpiece://timeline-updated", ());
+    Ok(deleted)
 }
 #[tauri::command]
 pub async fn test_llm_connection(state: State<'_, AppState>) -> Response<String> {
@@ -239,7 +267,18 @@ pub fn set_peer_language_mode(
     mode: PeerLanguageMode,
 ) -> Response<AppSettings> {
     Ok(settings_change(&state, &app, |s| {
-        s.peer_language_mode = mode
+        s.set_peer_language_mode(mode)
+    })?)
+}
+#[tauri::command]
+pub fn set_copilot_automation(
+    state: State<'_, AppState>,
+    app: AppHandle,
+    auto_prompt_enabled: Option<bool>,
+    auto_translate_enabled: Option<bool>,
+) -> Response<AppSettings> {
+    Ok(settings_change(&state, &app, |s| {
+        s.set_copilot_automation(auto_prompt_enabled, auto_translate_enabled)
     })?)
 }
 #[tauri::command]

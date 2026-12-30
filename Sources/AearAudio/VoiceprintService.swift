@@ -197,9 +197,19 @@ public actor VoiceprintService {
                 let isLocal = segment.speakerID == "spk_self" || segment.speakerLabel == "我"
                 if isLocal {
                     if let leftCache { return leftCache }
-                    let s = try Self.readChannel16k(chunk.fileURL, channelIndex: 0)
-                    let sp = VoiceActivity.analyze(levels: Self.levels(s, windowMS: VoiceActivity.standard.windowMS)).speech
-                    let entry = (s, sp)
+                    let rawLeft = try Self.readChannel16k(chunk.fileURL, channelIndex: 0)
+                    let rightSamples: [Float]
+                    if let rightCache {
+                        rightSamples = rightCache.samples
+                    } else {
+                        let r = try Self.readChannel16k(chunk.fileURL, channelIndex: 1)
+                        let rsp = VoiceActivity.analyze(levels: Self.levels(r, windowMS: VoiceActivity.standard.windowMS)).speech
+                        rightCache = (r, rsp)
+                        rightSamples = r
+                    }
+                    let cleanedLeft = DualTrackEchoCanceller.cleanOffline(mic: rawLeft, reference: rightSamples)
+                    let sp = VoiceActivity.analyze(levels: Self.levels(cleanedLeft, windowMS: VoiceActivity.standard.windowMS)).speech
+                    let entry = (cleanedLeft, sp)
                     leftCache = entry
                     return entry
                 } else {

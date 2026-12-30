@@ -320,6 +320,162 @@ mod integration_tests {
         }
     }
     #[tokio::test]
+    async fn resetting_translation_discards_queued_and_running_results() {
+        let mock = Arc::new(Mock::default());
+        let service = LiveTranslationService::new(mock.clone());
+        let queued = service.subscribe_resets();
+        let cfg = settings();
+        let translate = || service.translate_if_needed("Hello", &[], None, &cfg, None, false, None);
+        let (result, ()) = tokio::join!(translate(), async {
+            mock.started.notified().await;
+            service.clear_cache();
+        });
+        assert!(result.is_none() && queued.has_changed().unwrap());
+        assert!(service.cached_translation("Hello").is_none());
+        mock.reply("你好");
+        assert_eq!(translate().await.as_deref(), Some("你好"));
+        assert_eq!(mock.requests.lock().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn paused_automatic_prompts_keep_context_for_manual_queries_only() {
+        let mock = Arc::new(Mock::default());
+        let e = engine(mock.clone());
+        e.set_auto_prompt_enabled(false);
+        for i in 0..25 {
+            let question = CopilotTurn {
+                role: CopilotTurnRole::Peer,
+                text: format!("客户问题{i}？"),
+                ..turn(i)
+            };
+            e.ingest_turn(question, |_| panic!("unexpected automatic lookup"))
+                .await;
+        }
+        tokio::task::yield_now().await;
+        assert!(mock.requests.lock().is_empty());
+        mock.reply("[FOCUS]手动查询");
+        let answer = e.trigger_manual_query("刚才的问题", |_| {}).await;
+        assert_eq!(answer.focus, "手动查询");
+        assert_eq!(answer.last_trigger_reason, "manualQuery");
+        assert!(mock.requests.lock()[0]["messages"][1]["content"]
+            .as_str()
+            .unwrap()
+            .contains("客户问题24？"));
+        e.set_auto_prompt_enabled(true);
+        e.ingest_turn(turn(26), |_| {}).await;
+        tokio::task::yield_now().await;
+        assert_eq!(mock.requests.lock().len(), 1, "no deferred compression");
+    }
+
+    #[tokio::test]
+    async fn resumed_prompts_exclude_paused_dialogue_even_after_late_corrections() {
+        let mock = Arc::new(Mock::default());
+        let e = engine(mock.clone());
+        let peer = |id, text: &str| CopilotTurn {
+            role: CopilotTurnRole::Peer,
+            text: text.into(),
+            ..turn(id)
+        };
+        e.ingest_turn(peer(1, "前段话题"), |_| panic!()).await;
+        e.set_auto_prompt_enabled(false);
+        e.ingest_turn(peer(2, "内部预算"), |_| panic!()).await;
+        let mut paused = peer(3, "暂停片段");
+        e.ingest_turn(paused.clone(), |_| panic!()).await;
+        e.set_auto_prompt_enabled(true);
+        // Without the boundary the three consecutive turns would trigger
+        // the long-monologue detector, even though this is the first new one.
+        let mut current = peer(4, "门店计划");
+        e.ingest_turn(current.clone(), |_| panic!("old monologue"))
+            .await;
+        paused.mentions_me = true;
+        paused.translated_text = Some("迟到的译文".into());
+        e.ingest_turn(paused, |_| panic!("old mention")).await;
+        assert!(mock.requests.lock().is_empty());
+
+        mock.reply("[FOCUS]点名");
+        current.mentions_me = true;
+        e.ingest_turn(current, |_| {}).await;
+        mock.reply("[FOCUS]门店日期");
+        e.ingest_turn(peer(5, "哪天开始？"), |_| {}).await;
+        mock.reply("[FOCUS]手动回顾");
+        e.trigger_manual_query("回顾", |_| {}).await;
+        let requests = mock.requests.lock();
+        let body = |i: usize| requests[i]["messages"][1]["content"].as_str().unwrap();
+        for i in [0, 1] {
+            assert!(body(i).contains("门店计划"));
+            for old in ["前段话题", "内部预算", "暂停片段", "迟到的译文"] {
+                assert!(!body(i).contains(old));
+                assert!(body(2).contains(old));
+            }
+        }
+        assert!(body(0).ends_with("当前问题：门店计划"));
+        assert!(body(1).ends_with("当前问题：门店计划 哪天开始？"));
+    }
+
+    #[tokio::test]
+    async fn pause_cancels_automatic_requests_and_does_not_replay_old_turns() {
+        let mock = Arc::new(Mock::default());
+        let e = engine(mock.clone());
+        let generation = e.prompt_generation();
+        let question = |i| CopilotTurn {
+            role: CopilotTurnRole::Peer,
+            text: "店长培训需要多久？".into(),
+            ..turn(i)
+        };
+        let other = e.clone();
+        let run = tokio::spawn(async move { other.ingest_turn(question(1), |_| {}).await });
+        mock.started.notified().await;
+        assert!(e.current_snapshot().is_streaming);
+        e.set_auto_prompt_enabled(false);
+        e.set_auto_prompt_enabled(true);
+        let result = tokio::time::timeout(std::time::Duration::from_secs(2), run)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(result, CopilotInsightSnapshot::default());
+        e.ingest_turn_at(generation, question(2), |_| panic!("stale turn"))
+            .await;
+        assert_eq!(mock.requests.lock().len(), 1);
+        mock.reply("[FOCUS]新问题");
+        assert_eq!(e.ingest_turn(question(3), |_| {}).await.focus, "新问题");
+        e.set_auto_prompt_enabled(false);
+        assert_eq!(e.current_snapshot(), CopilotInsightSnapshot::default());
+    }
+
+    #[tokio::test]
+    async fn pause_and_language_changes_preserve_manual_lookup_and_chat() {
+        let mock = Arc::new(Mock::default());
+        let e = engine(mock.clone());
+        mock.reply("[FOCUS]手动问题");
+        let result = e
+            .trigger_manual_query("上一句", |s| {
+                if !s.active_search_status.is_empty() {
+                    e.set_auto_prompt_enabled(false);
+                    e.configure(
+                        None,
+                        "开发".into(),
+                        PeerLanguageMode::BilingualAuto,
+                        settings(),
+                        None,
+                        vec!["pin".into()],
+                    );
+                }
+            })
+            .await;
+        assert_eq!(result.focus, "手动问题");
+        mock.reply("继续回答");
+        let answer = e
+            .send_chat_message("继续", |_| {
+                e.set_auto_prompt_enabled(true);
+                e.set_auto_prompt_enabled(false);
+            })
+            .await
+            .unwrap();
+        assert_eq!(answer.text, "继续回答");
+        assert_eq!(result, e.current_snapshot());
+    }
+
+    #[tokio::test]
     async fn digest_recent_window_and_manual_evidence() {
         let mock = Arc::new(Mock::default());
         let e = engine(mock.clone());

@@ -573,6 +573,8 @@ function Settings(props: WindowProps & { guide: () => void }) {
                 activeWorkspaceProfileId:
                   state.settings.activeWorkspaceProfileId,
                 hasCompletedOnboarding: state.settings.hasCompletedOnboarding,
+                autoPromptEnabled: state.settings.autoPromptEnabled,
+                autoTranslateEnabled: state.settings.autoTranslateEnabled,
                 peerLanguageMode: state.settings.peerLanguageMode,
                 muteMicListenOnly: state.settings.muteMicListenOnly,
               },

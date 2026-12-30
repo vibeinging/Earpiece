@@ -537,6 +537,138 @@ final class MeetingCopilotEngineTests: XCTestCase {
         XCTAssertEqual(final.lastTriggerReason, "peerQuestion")
     }
 
+    func testPausedPromptsKeepBoundedManualContextAndResumeOnlyForNewTurns() async throws {
+        let mock = Mock()
+        let engine = await makeEngine(mock)
+        await engine.setAutoPromptEnabled(false)
+        await engine.resetSession()
+        await engine.configure(brief: nil, userRoleBrief: "研发", peerLanguageMode: .chinese,
+                               settings: settings, apiKey: nil)
+        for n in 1...30 {
+            await engine.ingestTurn(.init(id: "p\(n)", startMS: Int64(n), role: .peer,
+                                          text: "暂停期间第\(n)句，发货吗"))
+        }
+        let pending = await engine.lastBuiltPrompts()
+        XCTAssertNil(pending)
+        await engine.triggerManualAssist()
+        let manual = await engine.currentSnapshot()
+        XCTAssertTrue(manual.isManualPrompt)
+        await engine.manualLookupOrAsk("刚说到发货了吗？")
+        let lookup = await engine.currentSnapshot()
+        XCTAssertTrue(lookup.isManualPrompt)
+        await engine.sendChatMessage("对方说了什么？")
+        let chat = await engine.lastBuiltChatSystemPrompt()
+        XCTAssertTrue(chat.contains("暂停期间第30句"))
+        XCTAssertEqual(chat.components(separatedBy: "[peer]").count - 1, 20)
+        await engine.setAutoPromptEnabled(true)
+        // A late annotation for a paused turn may update the caption but must
+        // not trigger an answer or be merged into the first new question.
+        await engine.ingestTurn(.init(id: "p30", startMS: 30, role: .peer,
+                                      text: "暂停期间第30句，发货吗", mentionsMe: true))
+        let preserved = await engine.currentSnapshot()
+        XCTAssertEqual(preserved, lookup)
+        await engine.ingestTurn(.init(startMS: 31, role: .peer, text: "运费多少？"))
+        let requests = await mock.requests
+        XCTAssertEqual(requests.count, 4)
+        let first = try requestPrompts(XCTUnwrap(requests.first))
+        XCTAssertTrue(first.user.contains("当前问题：暂停期间第30句"))
+        let last = try requestPrompts(XCTUnwrap(requests.last))
+        XCTAssertTrue(last.user.contains("运费多少"))
+        XCTAssertFalse(last.user.contains("暂停期间"))
+        let summaries = await mock.summaries
+        XCTAssertTrue(summaries.isEmpty)
+    }
+
+    func testPausingStopsAutomaticStreamAndClearsCompletedPrompts() async throws {
+        let mock = Mock(holdFirst: true)
+        let engine = await makeEngine(mock)
+        let (updates, sink) = AsyncStream<CopilotInsightSnapshot>.makeStream()
+        await engine.setOnSnapshotUpdate { sink.yield($0) }
+        let task = Task { await engine.ingestTurn(.init(startMS: 1, role: .peer, text: "周五出发吗？")) }
+        try await eventually { await engine.currentSnapshot().focus == "旧问题" }
+        await engine.setAutoPromptEnabled(false)
+        await engine.setAutoPromptEnabled(true)
+        try await eventually { await mock.cancelled }
+        await task.value
+        sink.finish()
+        var events: [CopilotInsightSnapshot] = []
+        for await event in updates { events.append(event) }
+        XCTAssertEqual(events.last, CopilotInsightSnapshot())
+        XCTAssertFalse(events.contains { !$0.isStreaming && !$0.focus.isEmpty })
+        await engine.ingestTurn(.init(startMS: 2, role: .peer, text: "谁来对接？"))
+        let result = await engine.currentSnapshot()
+        XCTAssertEqual(result.focus, "新问题")
+        XCTAssertFalse(result.isManualPrompt)
+        await engine.setAutoPromptEnabled(false)
+        let cleared = await engine.currentSnapshot()
+        XCTAssertEqual(cleared, CopilotInsightSnapshot())
+    }
+
+    func testLanguageChangePreservesStreamsAndPausingDoesNotCancelManualWork() async throws {
+        enum Source: CaseIterable { case automatic, manual, lookup, chat }
+        for source in Source.allCases {
+            let mock = Mock(holdFirst: true)
+            let engine = MeetingCopilotEngine(workspaceIndexer: WorkspaceIndexer(), store: nil,
+                                             streamingTransport: mock, httpTransport: mock)
+            await engine.configure(brief: nil, userRoleBrief: "", peerLanguageMode: .chinese,
+                                   settings: settings, apiKey: nil)
+            let task = Task {
+                switch source {
+                case .automatic: await engine.ingestTurn(.init(startMS: 1, role: .peer, text: "预算多少？"))
+                case .manual: await engine.triggerManualAssist()
+                case .lookup: await engine.manualLookupOrAsk("查预算")
+                case .chat: await engine.sendChatMessage("谁定的预算？")
+                }
+            }
+            try await eventually {
+                if source == .chat { return await engine.currentChatMessages().last?.text == "[FOCUS]旧问题" }
+                return await engine.currentSnapshot().focus == "旧问题"
+            }
+            await engine.configure(brief: nil, userRoleBrief: "", peerLanguageMode: .bilingualAuto,
+                                   settings: settings, apiKey: nil)
+            if source != .automatic { await engine.setAutoPromptEnabled(false) }
+            if source == .chat {
+                let chat = await engine.currentChatMessages()
+                XCTAssertTrue(chat.last?.isStreaming == true)
+            } else {
+                let state = await engine.currentSnapshot()
+                XCTAssertTrue(state.isStreaming, "\(source)")
+                XCTAssertEqual(state.focus, "旧问题")
+            }
+            await engine.resetSession()
+            await task.value
+            await engine.triggerManualAssist()
+            let next = await engine.lastBuiltPrompts()
+            XCTAssertTrue(try XCTUnwrap(next?.system).contains("对方说英语时"))
+        }
+    }
+
+    func testPausingPromptCancelsInFlightSummary() async throws {
+        actor HeldSummary: LLMHTTPTransport {
+            var started = false
+            var stopped = false
+            func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+                started = true
+                defer { stopped = true }
+                try await Task.sleep(nanoseconds: 20_000_000_000)
+                throw URLError(.timedOut)
+            }
+        }
+        let summary = HeldSummary()
+        let engine = MeetingCopilotEngine(workspaceIndexer: WorkspaceIndexer(), store: nil,
+                                         streamingTransport: Mock(), httpTransport: summary)
+        await engine.configure(brief: nil, userRoleBrief: "", peerLanguageMode: .chinese,
+                               settings: settings, apiKey: nil)
+        for n in 1...19 {
+            await engine.ingestTurn(.init(startMS: Int64(n), role: .me, text: "会议进度\(n)"))
+        }
+        try await eventually { await summary.started }
+        await engine.setAutoPromptEnabled(false)
+        try await eventually { await summary.stopped }
+        let digest = await engine.currentRollingDigest()
+        XCTAssertTrue(digest.isEmpty)
+    }
+
     func testTranslationAndLRU() async throws {
         XCTAssertTrue(LiveTranslationService.needsChineseTranslation("How are you?"))
         XCTAssertTrue(LiveTranslationService.needsChineseTranslation("好的，let us start now"))

@@ -40,6 +40,8 @@ export interface AppSettings {
   hasCompletedOnboarding: boolean;
   llm: LlmSettings;
   copilotEnabled: boolean;
+  autoPromptEnabled: boolean;
+  autoTranslateEnabled: boolean;
   copilotAutoPopupInCall: boolean;
   userNameAliases: string;
   autoLearnMeetingVoiceprints: boolean;
@@ -312,6 +314,7 @@ export interface TimelineDayPayload {
 export interface BootstrapPayload {
   settings: AppSettings;
   hasApiKey: boolean;
+  llmReady: boolean;
   days: DaySummary[];
   today: TimelineDayPayload;
   todos: UnifiedTodoItem[];
