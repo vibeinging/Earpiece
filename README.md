@@ -6,9 +6,9 @@
 
 **开会时，只有你自己看得见的桌面「隐形提词器」（macOS & Windows）**
 
-<a href="https://vibeinging.github.io/Earpiece/demo/"><img src="website/demo/lab.webp" width="720" alt="播放 60 秒组会演示。导师突然点名，去掉数据增强后，准确率降了多少？" /></a>
+https://github.com/user-attachments/assets/c082b73c-3881-4b35-82ed-6e01740c86f9
 
-**[▶ 观看 60 秒组会演示](https://vibeinging.github.io/Earpiece/demo/)** · [下载视频](https://github.com/vibeinging/Earpiece/releases/download/v0.2.0/Earpiece-Lab-Demo-zh-CN.mp4)
+**60 秒组会演示** · 点音量图标听旁白 · [分章节观看（可选中文字幕）](https://vibeinging.github.io/Earpiece/demo/) · [下载高清原片](https://github.com/vibeinging/Earpiece/releases/download/v0.2.0/Earpiece-Lab-Demo-zh-CN.mp4)
 
 导师追问实验数据，耳返自动核对实验表和上周的组会记录，给出回复建议，标明数据出处。
 
