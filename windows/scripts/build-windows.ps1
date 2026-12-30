@@ -45,6 +45,10 @@ try {
     $started = [DateTime]::UtcNow
     Invoke-BuildTool pnpm $build
 
+    $daemonBuild = @('build', '-p', 'earpiece-daemon', '--target', $target)
+    if ($Release) { $daemonBuild += '--release' }
+    Invoke-BuildTool cargo $daemonBuild
+
     $bundle = Join-Path $targetDir "$target/$profile/bundle"
     $installers = foreach ($pattern in 'nsis/*-setup.exe', 'msi/*.msi') {
         $found = @(Get-ChildItem -Path (Join-Path $bundle $pattern) -File |
@@ -52,7 +56,14 @@ try {
         if (!$found.Count) { throw "No new installer matching $pattern under $bundle" }
         $found
     }
-    $sums = foreach ($installer in $installers) {
+    $daemonExe = Join-Path $targetDir "$target/$profile/earpiece-daemon.exe"
+    if (!(Test-Path -LiteralPath $daemonExe)) { throw "Missing daemon binary: $daemonExe" }
+    $daemonZipPath = Join-Path $bundle 'earpiece-daemon-win32-x64.zip'
+    if (Test-Path -LiteralPath $daemonZipPath) { Remove-Item -LiteralPath $daemonZipPath -Force }
+    Compress-Archive -LiteralPath $daemonExe -DestinationPath $daemonZipPath -Force
+    $releaseFiles = @($installers) + @(Get-Item -LiteralPath $daemonZipPath)
+
+    $sums = foreach ($installer in $releaseFiles) {
         Write-Host $installer.FullName
         $hash = (Get-FileHash -LiteralPath $installer.FullName -Algorithm SHA256).Hash
         "$($hash.ToLowerInvariant())  $($installer.Name)"

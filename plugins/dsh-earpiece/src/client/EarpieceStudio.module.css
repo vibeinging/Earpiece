@@ -31,11 +31,11 @@
 :global([data-theme="light"]) .studio { color-scheme: light; }
 :global([data-theme="dark"]) .studio { color-scheme: dark; }
 
-:where(.sidebar, .stream, .canvas, .todoPage, .context, .fallback, .modal, .playbackCapsule, .empty, .alert),
-:where(.sidebar, .stream, .canvas, .todoPage, .context, .fallback, .modal, .playbackCapsule, .empty, .alert) * {
+:where(.sidebar, .stream, .canvas, .todoPage, .context, .fallback, .modal, .playbackCapsule, .empty, .alert, .readiness),
+:where(.sidebar, .stream, .canvas, .todoPage, .context, .fallback, .modal, .playbackCapsule, .empty, .alert, .readiness) * {
   box-sizing: border-box;
 }
-:where(.sidebar, .stream, .canvas, .todoPage, .context, .fallback, .modal, .playbackCapsule, .empty, .alert) button {
+:where(.sidebar, .stream, .canvas, .todoPage, .context, .fallback, .modal, .playbackCapsule, .empty, .alert, .readiness) button {
   padding: 0;
   border: none;
   background: none;
@@ -44,7 +44,7 @@
   cursor: pointer;
 }
 .studio button:where(:disabled) { cursor: default; }
-:where(.sidebar, .stream, .canvas, .todoPage, .context, .fallback, .modal, .playbackCapsule) button:disabled { opacity: .54; }
+:where(.sidebar, .stream, .canvas, .todoPage, .context, .fallback, .modal, .playbackCapsule, .empty, .readiness) button:disabled { opacity: .54; }
 :where(.sidebar, .stream, .canvas, .todoPage, .context, .fallback, .modal, .playbackCapsule) :focus-visible {
   outline: 2px solid var(--ep-blue);
   outline-offset: 2px;
@@ -218,7 +218,7 @@
 .hero h1 { font-size: 22px; line-height: 1.35; }
 .hero small { display: block; margin-top: 5px; }
 .document .hero small, .speech time { font: 13px/1.6 var(--ep-mono); color: var(--ep-muted); }
-.pill, .primary, .quiet, .jump, .focus, .minutes strong {
+.pill, .primary, .quiet, .jump, .focus, .minutesHead > strong {
   display: inline-flex;
   align-items: center;
   gap: 5px;
@@ -237,11 +237,44 @@
   padding: 18px 22px;
   margin-bottom: 14px;
 }
-.minutes strong { font-weight: 600; color: var(--ep-secondary); }
+.minutesHead { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.minutesActions { display: inline-flex; align-items: center; gap: 4px; }
+.minutesHead > strong { font-weight: 600; color: var(--ep-secondary); }
 .minutes svg { color: var(--ep-blue); }
+.autoBanner {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  padding: 9px 14px; margin: 8px 0 10px; border-radius: 12px;
+  background: var(--ep-tint); color: var(--ep-accent); font-size: 13px; font-weight: 500;
+}
+.notesSection { margin: 14px 0; }
+.notesSection h3 { font-size: 13px; font-weight: 600; color: var(--ep-secondary); margin: 0 0 8px; }
+.noteRow {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  padding: 6px 10px; margin-bottom: 6px; border-radius: 10px;
+  background: var(--ep-soft); font-size: 13.5px; line-height: 1.5;
+}
+.noteInput {
+  width: 100%; box-sizing: border-box; padding: 8px 12px; margin-bottom: 10px;
+  border-radius: 10px; border: 1px solid var(--ep-line); background: var(--ep-paper);
+  color: var(--ep-text); font-size: 13px;
+}
+.noteInput:focus { outline: none; border-color: var(--ep-blue); }
+.snippets { margin-top: 10px; border-top: 1px solid var(--ep-line); padding-top: 8px; }
+.snippets > summary {
+  cursor: pointer; list-style: none; font-size: 12px; color: var(--ep-muted);
+  padding: 4px 6px 8px; user-select: none;
+}
+.snippets > summary::before { content: "▸ "; }
+.snippets[open] > summary::before { content: "▾ "; }
+.minutesBody { margin-top: 8px; }
+.minutes h4 { font-size: 14px; font-weight: 600; color: var(--ep-text); margin: 14px 0 6px; }
+.minutes h4:first-child { margin-top: 4px; }
 .minutes p { margin-top: 8px; line-height: 1.75; white-space: pre-wrap; }
-.minutes ul { padding-left: 17px; margin: 10px 0 0; color: var(--ep-preview); font-size: 13.5px; line-height: 1.8; }
+.minutes ul { padding-left: 17px; margin: 6px 0 0; color: var(--ep-text); font-size: 13.5px; line-height: 1.8; }
+.minutes ul ul { padding-left: 18px; margin: 3px 0 6px; color: var(--ep-preview); list-style-type: circle; }
+.minutes li > strong { font-weight: 600; color: var(--ep-text); }
 .minutes li::marker { color: #3b82f6; }
+.minutes ul ul li::marker { color: var(--ep-muted); }
 .inlineTodos { border-top: 1px solid light-dark(#e1ecfe, #2a4161); margin-top: 14px; padding-top: 9px; }
 .document summary {
   position: sticky;
@@ -284,7 +317,8 @@
 .quiet { font-size: 12px; padding: 4px 8px; }
 @media (hover: hover) {
   .quiet { opacity: 0; }
-  :is(.todo, .line):is(:hover, :focus-within) .quiet { opacity: 1; }
+  :is(.todo, .line):is(:hover, :focus-within) .quiet,
+  :is(.minutesActions, .autoBanner) .quiet { opacity: 1; }
 }
 .jump { padding: 4px 9px; background: light-dark(#e7f0ff, #203858); font: 12px var(--ep-mono); }
 .todoPage { padding: 32px 34px 96px; }
@@ -318,6 +352,22 @@
 .focus:focus-within { box-shadow: 0 0 0 2px var(--ep-blue); }
 .fallback { margin: auto; width: min(90%, 600px); color: var(--ep-muted); text-align: center; }
 .fallback textarea { display: block; width: 100%; min-height: 110px; padding: 14px; margin-bottom: 12px; font: inherit; color: var(--ep-text); background: var(--ep-soft); border: 1px solid var(--ep-line); border-radius: 14px; }
+.readiness {
+  margin: 12px 16px 0;
+  padding: 8px 14px;
+  border: 1px solid var(--ep-line);
+  border-radius: 16px;
+  background: linear-gradient(120deg, var(--ep-tint), var(--ep-mist));
+  color: var(--ep-secondary);
+  font-size: 13px;
+}
+.readiness > div { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 4px 0; }
+.readiness span { flex: 1 1 210px; }
+.readiness .primary { background: var(--ep-paper); box-shadow: 0 1px 4px #10204012; }
+.readiness .primary:enabled:hover { background: var(--ep-active); }
+.readiness progress { width: min(180px, 100%); accent-color: var(--ep-blue); }
+.readiness b { font-variant-numeric: tabular-nums; }
+.readiness [role="alert"], .empty .alert { color: var(--ep-orange); overflow-wrap: anywhere; }
 .empty { margin: auto; padding: 42px 20px; text-align: center; color: var(--ep-muted); }
 .empty a { display: inline-block; margin: 12px; color: var(--ep-accent); }
 .alert { padding: 8px 18px; color: var(--ep-orange); background: var(--ep-peach); }

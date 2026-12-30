@@ -2,6 +2,7 @@ import AearAudio
 import AearCore
 import AppKit
 import Carbon.HIToolbox
+import Combine
 import SwiftUI
 
 enum HUDTab: String, CaseIterable { case teleprompter, chat }
@@ -25,6 +26,7 @@ final class CopilotCoordinator: ObservableObject {
     }
     @Published private(set) var isIndexingWorkspace = false
     @Published private(set) var insight = CopilotInsightSnapshot()
+    @Published private(set) var insightHistory: [ArchivedInsight] = []
     @Published private(set) var liveTurns: [CopilotTurn] = []
     @Published var sessionGoal = ""
     @Published var activeTab: HUDTab = .teleprompter
@@ -54,6 +56,8 @@ final class CopilotCoordinator: ObservableObject {
             insight.evidence != nil || !insight.interjectionCue.isEmpty
     }
     @Published private(set) var notice: String?
+    @Published private(set) var isGeneratingAutoSummary = false
+    @Published private(set) var recentAutoSummary: ConversationSummaryRecord?
     @Published private(set) var sourcePreview: SourcePreview? { didSet { resizeHUD() } }
     @Published private(set) var previewedMeetingHit: HistoricalMeetingHit?
     @Published private(set) var focusedMeeting: MeetingCopilotEngine.FocusedMeetingBrief?
@@ -62,6 +66,12 @@ final class CopilotCoordinator: ObservableObject {
         let title: String
         let text: String
         let file: URL?
+    }
+
+    struct ArchivedInsight: Identifiable, Equatable {
+        let id: UUID
+        let timestampMS: Int64
+        let snapshot: CopilotInsightSnapshot
     }
 
     let recorder: RecorderController
@@ -87,9 +97,17 @@ final class CopilotCoordinator: ObservableObject {
     private var sawStreamingChat = false
     private var deliveredTurns: [CopilotTurn] = []
     #endif
+    private static let defaultExpandedSize = NSSize(width: 428, height: 556)
+    private static let minExpandedSize = NSSize(width: 360, height: 360)
+    private static let maxExpandedSize = NSSize(width: 1100, height: 1200)
+    private static let hudWidthDefaultsKey = "earpiece.hud.width"
+    private static let hudHeightDefaultsKey = "earpiece.hud.height"
+    private var customExpandedSize: NSSize?
+    private var isApplyingHUDFrame = false
+    private var panelResizeObserver: NSObjectProtocol?
+    private var transcriptCancellables: Set<AnyCancellable> = []
     private var meetingUpdate: Task<Void, Never>?
     private var permissionRefresh: Task<Void, Never>?
-    private var autoShown = false
     private var demanding = false
     private var index = WorkspaceIndexer()
     private var indexingGeneration = 0
@@ -130,6 +148,26 @@ final class CopilotCoordinator: ObservableObject {
             notice = "工作区读取失败，\(error.localizedDescription)"
         }
         sessionGoal = activeProfile?.sessionGoal ?? ""
+        #if !EARPIECE_HUD_TESTS
+        let savedW = UserDefaults.standard.double(forKey: Self.hudWidthDefaultsKey)
+        let savedH = UserDefaults.standard.double(forKey: Self.hudHeightDefaultsKey)
+        if savedW >= Self.minExpandedSize.width, savedH >= Self.minExpandedSize.height {
+            customExpandedSize = NSSize(
+                width: min(savedW, Self.maxExpandedSize.width),
+                height: min(savedH, Self.maxExpandedSize.height)
+            )
+        }
+        #endif
+        transcript.$isGeneratingAutoSummary
+            .sink { [weak self] generating in
+                self?.isGeneratingAutoSummary = generating
+            }
+            .store(in: &transcriptCancellables)
+        transcript.$recentAutoSummaryBanner
+            .sink { [weak self] summary in
+                self?.recentAutoSummary = summary
+            }
+            .store(in: &transcriptCancellables)
     }
 
     var activeProfile: CopilotWorkspaceProfile? {
@@ -168,6 +206,10 @@ final class CopilotCoordinator: ObservableObject {
         stopInspection()
         clearSpeakerTasks()
         hideHUD()
+        if let panelResizeObserver {
+            NotificationCenter.default.removeObserver(panelResizeObserver)
+            self.panelResizeObserver = nil
+        }
         panel?.contentView = nil
         panel = nil
         hotkey.unregister()
@@ -200,11 +242,31 @@ final class CopilotCoordinator: ObservableObject {
         guard !isHUDVisible else { return }
         if panel == nil {
             let frame = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1024, height: 768)
-            panel = StealthCopilotPanel.makeStealthPanel(contentRect: .zero)
+            let created = StealthCopilotPanel.makeStealthPanel(contentRect: .zero)
+            panel = created
             let host = NSHostingView(rootView: CopilotHUD(coordinator: self))
             host.sizingOptions = []
-            panel?.contentView = host
-            panel?.setFrame(NSRect(x: frame.maxX - 446, y: frame.maxY - 60, width: 428, height: 44), display: false)
+            created.contentView = host
+            let initialSize = expandedTargetSize(in: frame)
+            created.setFrame(
+                NSRect(
+                    x: max(frame.minX, frame.maxX - initialSize.width - 18),
+                    y: max(frame.minY, frame.maxY - initialSize.height - 16),
+                    width: initialSize.width,
+                    height: initialSize.height
+                ),
+                display: false
+            )
+            panelResizeObserver = NotificationCenter.default.addObserver(
+                forName: NSWindow.didResizeNotification,
+                object: created,
+                queue: .main
+            ) { [weak self, weak created] _ in
+                Task { @MainActor [weak self, weak created] in
+                    guard let self, let created, !self.isApplyingHUDFrame, !self.isHUDCollapsed else { return }
+                    self.updateCustomExpandedSize(created.frame.size, applyToPanel: false)
+                }
+            }
         }
         resizeHUD()
         panel?.orderFrontRegardless()
@@ -215,8 +277,48 @@ final class CopilotCoordinator: ObservableObject {
     func hideHUD() {
         panel?.orderOut(nil)
         isHUDVisible = false
-        autoShown = false
         updateDemand()
+    }
+
+    func updateCustomExpandedSize(_ size: NSSize, applyToPanel: Bool = true) {
+        let clamped = NSSize(
+            width: min(max(size.width.rounded(), Self.minExpandedSize.width), Self.maxExpandedSize.width),
+            height: min(max(size.height.rounded(), Self.minExpandedSize.height), Self.maxExpandedSize.height)
+        )
+        customExpandedSize = clamped
+        #if !EARPIECE_HUD_TESTS
+        UserDefaults.standard.set(Double(clamped.width), forKey: Self.hudWidthDefaultsKey)
+        UserDefaults.standard.set(Double(clamped.height), forKey: Self.hudHeightDefaultsKey)
+        #endif
+        if applyToPanel, !isHUDCollapsed {
+            resizeHUD()
+        }
+    }
+
+    func openSummaryInMainWindow(_ summary: ConversationSummaryRecord) {
+        transcript.jumpToConversation(day: summary.day, conversationStartMS: summary.conversationStartMS)
+        transcript.dismissAutoSummaryBanner()
+        if NSApp.activationPolicy() != .regular {
+            NSApp.setActivationPolicy(.regular)
+        }
+        if NSApp.isHidden {
+            NSApp.unhide(nil)
+        }
+        if let window = NSApp.windows.first(where: {
+            !($0 is NSPanel) && $0.level == .normal
+                && ($0.styleMask.contains(.titled) || $0.styleMask.contains(.closable))
+        }) {
+            if window.isMiniaturized { window.deminiaturize(nil) }
+            window.makeKeyAndOrderFront(nil)
+            window.orderFrontRegardless()
+        } else {
+            _ = NSApp.delegate?.applicationShouldHandleReopen?(NSApp, hasVisibleWindows: false)
+        }
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    func dismissAutoSummary() {
+        transcript.dismissAutoSummaryBanner()
     }
 
     func toggleCollapse() {
@@ -237,20 +339,48 @@ final class CopilotCoordinator: ObservableObject {
     func setEditingWorkspace(_ editing: Bool) {
         isEditingWorkspace = editing
         resizeHUD()
+        if editing, let panel {
+            NSApp.activate(ignoringOtherApps: true)
+            panel.makeKeyAndOrderFront(nil)
+        }
+    }
+
+    private func expandedTargetSize(in bounds: NSRect) -> NSSize {
+        let preferred = customExpandedSize ?? Self.defaultExpandedSize
+        let maxW = max(Self.minExpandedSize.width, min(Self.maxExpandedSize.width, bounds.width - 24))
+        let maxH = max(Self.minExpandedSize.height, min(Self.maxExpandedSize.height, bounds.height - 32))
+        return NSSize(
+            width: min(max(preferred.width, Self.minExpandedSize.width), maxW),
+            height: min(max(preferred.height, Self.minExpandedSize.height), maxH)
+        )
     }
 
     private func hudFrame(from frame: NSRect, in bounds: NSRect) -> NSRect {
-        let width: CGFloat = isHUDCollapsed ? 256 : 428
-        // Only an explicit collapse changes the footprint. A turn, a citation
-        // or an incoming suggestion must never displace the conversation.
-        let height: CGFloat = isHUDCollapsed ? 40 : min(556, bounds.height - 32)
-        return NSRect(x: max(bounds.minX, min(frame.maxX, bounds.maxX) - width),
-                      y: max(bounds.minY, min(frame.maxY, bounds.maxY) - height),
-                      width: width, height: height)
+        let target: NSSize = isHUDCollapsed ? NSSize(width: 256, height: 40) : expandedTargetSize(in: bounds)
+        return NSRect(x: max(bounds.minX, min(frame.maxX, bounds.maxX) - target.width),
+                      y: max(bounds.minY, min(frame.maxY, bounds.maxY) - target.height),
+                      width: target.width, height: target.height)
     }
 
     private func resizeHUD() {
         guard let panel, let bounds = (panel.screen ?? NSScreen.main)?.visibleFrame else { return }
+        isApplyingHUDFrame = true
+        defer { isApplyingHUDFrame = false }
+        if isHUDCollapsed {
+            if panel.styleMask.contains(.resizable) {
+                panel.styleMask.remove(.resizable)
+                panel.sharingType = .none
+            }
+            panel.minSize = NSSize(width: 256, height: 40)
+            panel.maxSize = NSSize(width: 256, height: 40)
+        } else {
+            if !panel.styleMask.contains(.resizable) {
+                panel.styleMask.insert(.resizable)
+                panel.sharingType = .none
+            }
+            panel.minSize = Self.minExpandedSize
+            panel.maxSize = Self.maxExpandedSize
+        }
         let frame = hudFrame(from: panel.frame, in: bounds)
         if frame != panel.frame { panel.setFrame(frame, display: true) }
     }
@@ -271,13 +401,12 @@ final class CopilotCoordinator: ObservableObject {
         guard isActive != inCall else { return }
         inCall = isActive
         stopInspection()
-        resetSession()
-        if isActive { startInspection() }
-        if isActive && settings.copilotEnabled && settings.copilotAutoPopupInCall && !isHUDVisible {
-            showHUD()
-            autoShown = true
-        } else if !isActive && autoShown {
-            hideHUD()
+        if isActive {
+            resetSession()
+            startInspection()
+            if settings.copilotEnabled && settings.copilotAutoPopupInCall && !isHUDVisible {
+                showHUD()
+            }
         }
         updateDemand()
     }
@@ -429,6 +558,7 @@ final class CopilotCoordinator: ObservableObject {
     private func syncAutoPrompt() {
         let enabled = autoPromptEnabled
         if !enabled && !insight.isManualPrompt {
+            archiveCurrentInsightIfNeeded()
             insight = CopilotInsightSnapshot()
             hasUnreadInsight = false
         }
@@ -442,7 +572,6 @@ final class CopilotCoordinator: ObservableObject {
         let old = self.settings
         self.settings = settings
         if old.peerLanguageMode != peerLanguageMode { transcript.setPeerLanguageMode(peerLanguageMode) }
-        if !settings.copilotEnabled && autoShown { hideHUD() }
         updateDemand()
         let changedProfile = activeProfileID != settings.activeWorkspaceProfileID
         activeProfileID = settings.activeWorkspaceProfileID
@@ -534,28 +663,27 @@ final class CopilotCoordinator: ObservableObject {
         }
     }
 
-    func isConversationPinned(day: String, conversationStartMS: Int64) -> Bool {
-        guard let profile = activeProfile else { return false }
-        return profile.pinnedMeetingKeys.contains("\(day)#\(conversationStartMS)")
-    }
-
-    func togglePinConversationToActiveProfile(day: String, conversationStartMS: Int64, title: String) {
-        var profile = activeProfile ?? CopilotWorkspaceProfile(name: title.isEmpty ? "会议备战" : title)
-        let key = "\(day)#\(conversationStartMS)"
-        if let idx = profile.pinnedMeetingKeys.firstIndex(of: key) {
-            profile.pinnedMeetingKeys.remove(at: idx)
-        } else {
-            profile.pinnedMeetingKeys.append(key)
+    func quickBindWorkspaceFolder() {
+        NSApp.activate(ignoringOtherApps: true)
+        let picker = NSOpenPanel()
+        picker.canChooseDirectories = true
+        picker.canChooseFiles = false
+        picker.allowsMultipleSelection = true
+        picker.prompt = "关联工作区"
+        picker.sharingType = .none
+        picker.level = NSWindow.Level(rawValue: max(NSWindow.Level.modalPanel.rawValue, NSWindow.Level.floating.rawValue + 1))
+        guard picker.runModal() == .OK else { return }
+        let paths = Array(NSOrderedSet(array: picker.urls.map(\.path)).compactMap { $0 as? String })
+        guard !paths.isEmpty else { return }
+        if let existing = workspaceProfiles.first(where: { Set($0.folderPaths) == Set(paths) }) {
+            selectWorkspaceProfile(existing.id)
+            return
         }
-        saveWorkspaceProfile(profile)
-    }
-
-    func pinConversationToActiveProfile(day: String, conversationStartMS: Int64, title: String) {
-        var profile = activeProfile ?? CopilotWorkspaceProfile(name: title.isEmpty ? "会议备战" : title)
-        let key = "\(day)#\(conversationStartMS)"
-        guard !profile.pinnedMeetingKeys.contains(key) else { return }
-        profile.pinnedMeetingKeys.append(key)
-        saveWorkspaceProfile(profile)
+        let name = picker.urls.first?.lastPathComponent.trimmingCharacters(in: .whitespacesAndNewlines)
+        saveWorkspaceProfile(CopilotWorkspaceProfile(
+            name: (name?.isEmpty == false ? name! : "工作区"),
+            folderPaths: paths
+        ))
     }
 
     func recentMeetings() async -> [ConversationSummaryRecord] {
@@ -569,10 +697,11 @@ final class CopilotCoordinator: ObservableObject {
             sessionGoal = activeProfile?.sessionGoal ?? ""
             return
         }
+        let preserveLive = inCall || isRecording || !liveTurns.isEmpty
         indexing?.cancel()
         indexingGeneration &+= 1
         let gen = indexingGeneration
-        cancelTranslations()
+        if !preserveLive { cancelTranslations() }
         let profile = activeProfile
         sessionGoal = profile?.sessionGoal ?? ""
         activeBrief = nil
@@ -587,7 +716,7 @@ final class CopilotCoordinator: ObservableObject {
         appChatNotice = nil
         dismissAppChatSource()
         previewedMeetingHit = nil
-        resetSession()
+        resetSession(preserveLiveTranscript: preserveLive)
         guard wantsIndexing, profile != nil else { indexing = nil; return }
         let role = settings.userRoleBrief
         indexing = Task.detached(priority: .utility) { [weak self, index, store] in
@@ -622,27 +751,40 @@ final class CopilotCoordinator: ObservableObject {
         }
     }
 
-    private func resetSession() {
-        // SpeechAnalyzer timestamps can lag wall time after silence suppression.
-        // Exclude already displayed utterances by identity, not by the current clock.
-        previousSessionIDs = Set(transcript.liveUtterances.map(\.id))
-        latestRawLines = []
+    private func resetSession(preserveLiveTranscript: Bool = false) {
+        if !preserveLiveTranscript {
+            // SpeechAnalyzer timestamps can lag wall time after silence suppression.
+            // Exclude already displayed utterances by identity, not by the current clock.
+            previousSessionIDs = Set(transcript.liveUtterances.map(\.id))
+            latestRawLines = []
+            seen.removeAll()
+            clearSpeakerTasks()
+            liveTurns = []
+            insightHistory = []
+            for task in translations.values { task.cancel() }
+            translations.removeAll()
+        } else {
+            archiveCurrentInsightIfNeeded()
+            turnDelivery?.cancel()
+            turnDelivery = nil
+        }
         sourcePreview = nil
-        seen.removeAll()
-        clearSpeakerTasks()
-        liveTurns = []
         chatMessages = []
         chatInputText = ""
         hasUnreadInsight = false
         insight = CopilotInsightSnapshot()
         resizeHUD()
-        for task in translations.values { task.cancel() }
-        translations.removeAll()
         retireEngine()
         engine = MeetingCopilotEngine(workspaceIndexer: index, store: store)
         syncAutoPrompt()
         syncMeetingContext()
         configure()
+        if preserveLiveTranscript {
+            let aliases = userAliases
+            for line in latestRawLines where line.isFinal {
+                enqueueTurn(annotatedTurn(line, aliases: aliases))
+            }
+        }
     }
 
     /// Keychain writes do not change AppSettings. Keep the meeting context, but
@@ -689,7 +831,6 @@ final class CopilotCoordinator: ObservableObject {
                     if messages.last?.isStreaming == true { self.sawStreamingChat = true }
                     #endif
                     self.chatMessages = messages
-                    self.resizeHUD()
                 }
             }
             await engine.setOnTodosChanged { [weak self] in
@@ -724,8 +865,44 @@ final class CopilotCoordinator: ObservableObject {
         return settings.copilotEnabled && llm.isReady(apiKey: apiKey)
     }
 
+    private static func hasSubstantiveContent(_ snapshot: CopilotInsightSnapshot) -> Bool {
+        !snapshot.focus.isEmpty || !snapshot.subtext.isEmpty || !snapshot.replies.isEmpty ||
+            snapshot.evidence != nil || !snapshot.interjectionCue.isEmpty
+    }
+
+    private func archiveCurrentInsightIfNeeded() {
+        guard hasActiveInsight else { return }
+        var archived = insight
+        archived.isStreaming = false
+        archived.activeSearchStatus = ""
+        if let latest = insightHistory.first,
+           latest.snapshot.focus == archived.focus,
+           latest.snapshot.subtext == archived.subtext,
+           latest.snapshot.replies == archived.replies,
+           latest.snapshot.evidence == archived.evidence {
+            return
+        }
+        let ts = archived.lastUpdatedMS > 0 ? archived.lastUpdatedMS : DayTime.nowMS()
+        insightHistory.insert(ArchivedInsight(id: UUID(), timestampMS: ts, snapshot: archived), at: 0)
+        if insightHistory.count > 20 {
+            insightHistory.removeLast(insightHistory.count - 20)
+        }
+    }
+
+    func clearInsightHistory() {
+        insightHistory = []
+    }
+
     private func receiveInsight(_ value: CopilotInsightSnapshot) {
         guard autoPromptEnabled || value.isManualPrompt || value == CopilotInsightSnapshot() else { return }
+        if hasActiveInsight {
+            let incomingHasContent = Self.hasSubstantiveContent(value)
+            let replacedFinished = !insight.isStreaming && incomingHasContent &&
+                value.lastUpdatedMS != insight.lastUpdatedMS && !value.focus.hasPrefix(insight.focus)
+            if !incomingHasContent || replacedFinished {
+                archiveCurrentInsightIfNeeded()
+            }
+        }
         insight = value
         if activeTab == .chat && (!value.focus.isEmpty || !value.replies.isEmpty) { hasUnreadInsight = true }
     }
@@ -1311,8 +1488,14 @@ extension CopilotCoordinator {
         check(556)
         receiveInsight(.init(isStreaming: true, activeSearchStatus: "正在查询本地资料…"))
         check(556)
-        receiveInsight(.init(focus: "交付时间", replies: [.init(stance: "确认", primaryText: "周五。")]))
+        receiveInsight(.init(focus: "交付时间", replies: [.init(stance: "确认", primaryText: "周五。")], lastUpdatedMS: 1000))
         check(556)
+        receiveInsight(.init(isStreaming: true, lastUpdatedMS: 2000, activeSearchStatus: "正在查询本地资料…"))
+        precondition(insightHistory.first?.snapshot.focus == "交付时间")
+        receiveInsight(.init(focus: "预算上限", replies: [.init(stance: "说明", primaryText: "已锁定。")], lastUpdatedMS: 2001))
+        precondition(insight.focus == "预算上限" && insightHistory.first?.snapshot.focus == "交付时间")
+        clearInsightHistory()
+        precondition(insightHistory.isEmpty)
         receiveInsight(.init())
         check(556)
         let small = NSRect(x: -800, y: 0, width: 800, height: 500)
@@ -1330,6 +1513,14 @@ extension CopilotCoordinator {
         toggleCollapse()
         check(40, width: 256)
         toggleCollapse()
+        check(556)
+        updateCustomExpandedSize(NSSize(width: 560, height: 680), applyToPanel: false)
+        check(680, width: 560)
+        toggleCollapse()
+        check(40, width: 256)
+        toggleCollapse()
+        check(680, width: 560)
+        customExpandedSize = nil
         check(556)
         engine = MeetingCopilotEngine(workspaceIndexer: index, store: store, streamingTransport: TestTranslationTransport())
         loadLLMKey = { nil }
@@ -1412,6 +1603,17 @@ extension CopilotCoordinator {
         precondition(deliveredTurns[1].mentionsMe)
         inCall = true
         participantSnapshot = merged
+        // Associating a workspace mid-call must preserve live captions instead of wiping them.
+        let midCallFolder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try? FileManager.default.createDirectory(at: midCallFolder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: midCallFolder) }
+        saveWorkspaceProfile(CopilotWorkspaceProfile(name: "MidCallRepo", folderPaths: [midCallFolder.path]))
+        precondition(activeProfile?.name == "MidCallRepo" && !liveTurns.isEmpty)
+        // Ending a call must keep the HUD open (manual close only) and preserve live transcript content.
+        isHUDVisible = true
+        handleCallStateChanged(isActive: false)
+        precondition(isHUDVisible && !inCall && !liveTurns.isEmpty)
+        inCall = true
         mentionBannerText = "提醒"
         windowInspector.start(meeting: ActiveMeeting(app: .otherCall, processObjectIDs: []),
                               excludedSelfNames: []) { _ in }

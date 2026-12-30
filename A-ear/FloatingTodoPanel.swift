@@ -462,34 +462,9 @@ private struct FloatingTodoPanelContent: View {
                             .monospacedDigit()
                     }
 
-                    if !summary.summary.isEmpty {
-                        Text(summary.summary)
-                            .font(.system(size: 13))
-                            .foregroundStyle(.primary.opacity(0.9))
-                            .lineSpacing(4)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .textSelection(.enabled)
-                    }
-
-                    if !summary.keyPoints.isEmpty {
-                        VStack(alignment: .leading, spacing: 5) {
-                            Text("核心要点")
-                                .font(.system(size: 12, weight: .semibold))
-                                .foregroundStyle(AearTheme.secondaryInk(scheme))
-                            ForEach(summary.keyPoints, id: \.self) { point in
-                                HStack(alignment: .top, spacing: 6) {
-                                    Text("·")
-                                        .font(.system(size: 13, weight: .bold))
-                                        .foregroundStyle(AearTheme.cerulean)
-                                    Text(point)
-                                        .font(.system(size: 12.5))
-                                        .foregroundStyle(AearTheme.secondaryInk(scheme))
-                                        .lineSpacing(3)
-                                        .fixedSize(horizontal: false, vertical: true)
-                                        .textSelection(.enabled)
-                                }
-                            }
-                        }
+                    let bodyMarkdown = summary.renderedMarkdown
+                    if !bodyMarkdown.isEmpty {
+                        MarkdownMessageView(text: bodyMarkdown, compact: true)
                     }
                 }
                 .padding(.vertical, 2)

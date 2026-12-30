@@ -9,8 +9,8 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { ConnectionRpcResult } from '@deepseek-ai/dsh-client-connection/client'
 import type { WebRoute, WebServer } from '@deepseek-ai/dsh-host-webserver'
 import { z } from 'zod'
-import { todoWriter } from './tools.ts'
-import type { EarpieceSearchRequest } from './types.ts'
+import { saveSummarySchema, todoWriter } from './tools.ts'
+import type { EarpieceRecorderActionRequest, EarpieceSearchRequest } from './types.ts'
 import type { DaemonBridge } from './daemon-bridge.ts'
 import type { EarpieceRepository } from './earpiece-db.ts'
 import { EARPIECE_RPC_CHANNEL as channel, type EarpieceOverviewResponse, type EarpieceRpcResult } from './types.ts'
@@ -35,8 +35,16 @@ const addTodoSchema = z.strictObject({
 })
 const deleteTodoSchema = z.strictObject({ id: z.string().min(1), source: z.enum(['manual', 'ai']) })
 const toggle = z.strictObject({ id: z.string().min(1), source: z.enum(['manual', 'ai']), isDone: z.boolean() })
+const deleteSummarySchema = z.strictObject({ day: z.iso.date(), conversationStartMs: z.int().nonnegative() })
+const addNoteSchema = z.strictObject({
+  text: z.string().trim().min(1), day: z.iso.date().optional(), conversationStartMs: z.int().nonnegative().nullish(),
+})
+const deleteNoteSchema = z.strictObject({ noteId: z.int().positive() })
 const recorderAction = z.union([
-  z.strictObject({ action: z.enum(['toggle', 'start', 'stop']) }),
+  z.strictObject({ action: z.enum(['toggle', 'start', 'stop', 'install_model', 'install_daemon']) }),
+  z.strictObject({
+    action: z.literal('authorize'), includeSystemAudio: z.boolean().optional(), openSettings: z.boolean().optional(),
+  }),
   z.strictObject({ action: z.literal('set_mode'), mode: z.enum(['meetingsOnly', 'continuous']) }),
   z.strictObject({ action: z.literal('set_mute_mic'), muted: z.boolean() }),
 ])
@@ -63,6 +71,20 @@ export function dispatchEarpiece(repo: EarpieceRepository, endpoint: string, pay
         const a = searchSchema.parse(payload) as EarpieceSearchRequest
         return { ok: true, data: repo.search(a.query, a) }
       }
+      case 'summaries/save':
+        return { ok: true, data: repo.saveSummary(saveSummarySchema.parse(payload)) }
+      case 'summaries/delete': {
+        const a = deleteSummarySchema.parse(payload)
+        return { ok: true, data: repo.deleteSummary(a.day, a.conversationStartMs) }
+      }
+      case 'notes/add': {
+        const a = addNoteSchema.parse(payload)
+        return { ok: true, data: repo.addNote(a.text, a.day, a.conversationStartMs) }
+      }
+      case 'notes/delete': {
+        const { noteId } = deleteNoteSchema.parse(payload)
+        return { ok: true, data: repo.deleteNote(noteId) }
+      }
       case 'todos/add': {
         const a = addTodoSchema.parse(payload)
         return { ok: true, data: repo.addManualTodo(a.task, a.owner, a.day, a.conversationStartMs, a.sourceTitle) }
@@ -86,6 +108,26 @@ async function request(repo: EarpieceRepository, bridge: DaemonBridge | undefine
   if (bridge) {
     try {
       switch (method) {
+        case 'summaries/save': {
+          const input = saveSummarySchema.parse(payload)
+          const writer = await todoWriter(repo, bridge)
+          return { ok: true, data: await writer.summarySave(input) }
+        }
+        case 'summaries/delete': {
+          const a = deleteSummarySchema.parse(payload)
+          const writer = await todoWriter(repo, bridge)
+          return { ok: true, data: await writer.summaryDelete(a.day, a.conversationStartMs) }
+        }
+        case 'notes/add': {
+          const a = addNoteSchema.parse(payload)
+          const writer = await todoWriter(repo, bridge)
+          return { ok: true, data: await writer.noteAdd(a) }
+        }
+        case 'notes/delete': {
+          const { noteId } = deleteNoteSchema.parse(payload)
+          const writer = await todoWriter(repo, bridge)
+          return { ok: true, data: await writer.noteDelete(noteId) }
+        }
         case 'todos/add': {
           const input = addTodoSchema.parse(payload)
           const writer = await todoWriter(repo, bridge)
@@ -111,18 +153,20 @@ async function request(repo: EarpieceRepository, bridge: DaemonBridge | undefine
     if (!input.success) return { ok: false, error: '耳返请求参数无效' }
     if (!bridge) return { ok: false, error: '未启用耳返录音服务' }
     try {
-      return { ok: true, data: await bridge.control(input.data) }
+      return { ok: true, data: await bridge.control(input.data as EarpieceRecorderActionRequest) }
     } catch (error) { return { ok: false, error: String(error) } }
   }
+  if (method !== 'overview' || !bridge?.hasBinary) return dispatchEarpiece(repo, method, payload)
+  // The daemon may create the database on its first status request.
+  let recorder
+  let error
+  try { recorder = await bridge.getStatus(repo.paths.exists) }
+  catch (cause) { error = String(cause) }
   const result = dispatchEarpiece(repo, method, payload)
-  if (method !== 'overview' || !bridge || !result.ok) return result
+  if (!result.ok) return result
   const data = result.data as EarpieceOverviewResponse
-  try {
-    return { ok: true, data: { ...data, recorder: await bridge.getStatus(data.installed) } }
-  } catch (error) {
-    // Meeting history remains available when the optional daemon fails.
-    return { ok: true, data: { ...data, error: String(error) } }
-  }
+  if (!recorder) return { ok: true, data: { ...data, error } }
+  return { ok: true, data: { ...data, recorder, installed: data.installed || recorder.controllable } }
 }
 
 function trusted(req: IncomingMessage) {
@@ -201,7 +245,7 @@ export function earpieceRoute(repo: EarpieceRepository, bridge?: DaemonBridge): 
       const audio = /^\/earpiece\/audio\/([1-9]\d*)$/.exec(path)
       if (req.method === 'GET' && audio) return serveAudio(repo, Number(audio[1]), req, res)
       const method = path.slice(channel.length + 1)
-      if (!path.startsWith(channel + '/') || !['overview', 'meeting', 'live', 'search', 'todos/toggle', 'todos/add', 'todos/delete', 'recorder/control'].includes(method) ||
+      if (!path.startsWith(channel + '/') || !['overview', 'meeting', 'live', 'search', 'todos/toggle', 'todos/add', 'todos/delete', 'summaries/save', 'summaries/delete', 'notes/add', 'notes/delete', 'recorder/control'].includes(method) ||
           req.method !== 'POST' || req.headers['content-type']?.split(';')[0]?.trim().toLowerCase() !== 'application/json') {
         return reply(res, 404, { ok: false, error: 'not found' })
       }

@@ -33,6 +33,7 @@ export interface EarpieceMeetingSummaryItem {
   readonly segmentCount: number
   readonly speakers: readonly string[]
   readonly isDualTrack: boolean
+  readonly isNoiseSnippet?: boolean
 }
 
 export interface EarpieceTranscriptSegment {
@@ -88,6 +89,9 @@ export interface EarpieceSearchHit {
 
 export type EarpieceRecorderMode = 'meetingsOnly' | 'continuous'
 
+export type EarpiecePermissionState = 'granted' | 'denied' | 'undetermined' | 'unsupported'
+export type EarpieceModelState = 'ready' | 'missing' | 'downloading' | 'error'
+
 export interface EarpieceRecorderStatus {
   readonly controllable: boolean
   readonly running: boolean
@@ -97,6 +101,13 @@ export interface EarpieceRecorderStatus {
   readonly systemLevel: number
   readonly activeMeetingName: string | null
   readonly source: 'daemon' | 'app' | 'none'
+  readonly micPermission?: EarpiecePermissionState
+  readonly modelStatus?: EarpieceModelState
+  readonly modelProgress?: number | null
+  readonly hasInputDevice?: boolean
+  readonly externalAppRunning?: boolean
+  readonly pendingChunks?: number
+  readonly lastCallEndedAtMs?: number | null
 }
 
 export interface EarpieceOverviewResponse {
@@ -114,9 +125,64 @@ export interface EarpieceOverviewResponse {
 }
 
 export interface EarpieceRecorderActionRequest {
-  readonly action: 'toggle' | 'start' | 'stop' | 'set_mode' | 'set_mute_mic'
+  readonly action: 'toggle' | 'start' | 'stop' | 'set_mode' | 'set_mute_mic' | 'authorize' | 'install_model' | 'install_daemon'
   readonly mode?: EarpieceRecorderMode
   readonly muted?: boolean
+  readonly includeSystemAudio?: boolean
+  readonly openSettings?: boolean
+}
+
+export interface EarpieceSummaryActionInput {
+  readonly id?: string
+  readonly owner?: string
+  readonly task: string
+  readonly segmentId?: number | null
+  readonly timeMs?: number | null
+}
+
+export interface EarpieceSaveSummaryRequest {
+  readonly day: string
+  readonly conversationStartMs: number
+  readonly conversationEndMs?: number
+  readonly title: string
+  readonly summary: string
+  readonly keyPoints?: readonly string[]
+  readonly actionItems?: readonly EarpieceSummaryActionInput[]
+  readonly model?: string
+}
+
+export interface EarpieceSaveSummaryResponse {
+  readonly day: string
+  readonly conversationStartMs: number
+  readonly conversationEndMs: number
+  readonly title: string
+  readonly todoCount: number
+}
+
+export interface EarpieceDeleteSummaryRequest {
+  readonly day: string
+  readonly conversationStartMs: number
+}
+
+export interface EarpieceDeleteSummaryResponse {
+  readonly day: string
+  readonly conversationStartMs: number
+  readonly deleted: boolean
+}
+
+export interface EarpieceAddNoteRequest {
+  readonly text: string
+  readonly day?: string | undefined
+  readonly conversationStartMs?: number | null | undefined
+}
+
+export interface EarpieceDeleteNoteRequest {
+  readonly noteId: number
+}
+
+export interface EarpieceDeleteNoteResponse {
+  readonly id: number
+  readonly deleted: boolean
 }
 
 export interface EarpieceAddTodoRequest {

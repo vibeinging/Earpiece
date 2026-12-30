@@ -5,8 +5,10 @@ import { passiveRecorder } from './daemon-bridge.ts'
 import { DatabaseSync } from 'node:sqlite'
 import { resolveEarpiecePaths } from './paths.ts'
 import type {
+  EarpieceDeleteNoteResponse, EarpieceDeleteSummaryResponse,
   EarpieceLiveSnapshot, EarpieceLiveUtterance, EarpieceMeetingDetail, EarpieceMeetingSummaryItem,
   EarpieceNoteItem, EarpieceOverviewResponse, EarpieceSearchHit, EarpieceTodoItem,
+  EarpieceSaveSummaryRequest, EarpieceSaveSummaryResponse,
   EarpieceToggleTodoResponse, EarpieceTranscriptSegment,
 } from './types.ts'
 
@@ -24,8 +26,10 @@ type Summary = {
   title: string, summary: string, keyPointsJSON: string, actionItemsJSON: string, dismissedTasksJSON: string
 }
 type Segment = EarpieceTranscriptSegment & {
-  day: string, speakerId: string | null, rawLabel: string | null, speakerSource: string | null, score: number | null
+  day: string, speakerId: string | null, rawLabel: string | null, speakerSource: string | null,
+  score: number | null, charLen?: number,
 }
+type ChunkMeta = { id: number, startMS: number, durationMS: number, deviceName: string, origin: string }
 type TodoGroup = { summary?: Summary, key?: string, items: unknown[] }
 type MeetingOptions = { day?: string, days?: number, limit?: number }
 
@@ -51,8 +55,78 @@ function array(raw: unknown, strict = false): unknown[] {
   return []
 }
 
-function columns(db: DatabaseSync, table: 'chunks' | 'segments' | 'speakers' | 'notes' | 'conversation_summaries' | 'meta') {
+function columns(db: DatabaseSync, table: 'chunks' | 'segments' | 'speakers' | 'notes' | 'conversation_summaries' | 'meta' | 'events') {
   return new Set(db.prepare(`PRAGMA table_info(${table})`).all().map(row => String(row.name)))
+}
+
+const meetingMarkers = ['腾讯会议', '飞书', '微信', '企业微信', 'FaceTime', 'Zoom', 'Teams', '钉钉', 'QQ', 'Slack', 'Discord', '通话', '线上讲座']
+
+function isMeetingDevice(deviceName: string) {
+  if (deviceName.includes('系统') || deviceName.includes('TRTC Audio Device')) return true
+  const idx = deviceName.lastIndexOf(' · ')
+  if (idx < 0) return false
+  const suffix = deviceName.slice(idx + 3)
+  return meetingMarkers.some(m => suffix.includes(m))
+}
+
+function chunksMeta(db: DatabaseSync, from: string, exact = false): ChunkMeta[] {
+  const fields = columns(db, 'chunks')
+  if (!fields.size || !fields.has('id')) return []
+  const dayFilter = fields.has('day') ? `WHERE day ${exact ? '=' : '>='} ?` : ''
+  const sql = `SELECT id, ${fields.has('startMS') ? 'startMS' : '0'} AS startMS,
+    ${fields.has('durationMS') ? 'durationMS' : '0'} AS durationMS,
+    ${fields.has('deviceName') ? "COALESCE(deviceName,'')" : "''"} AS deviceName,
+    ${fields.has('origin') ? "COALESCE(origin,'recorded')" : "'recorded'"} AS origin
+    FROM chunks ${dayFilter} ORDER BY startMS`
+  return (dayFilter ? db.prepare(sql).all(from) : db.prepare(sql).all()) as unknown as ChunkMeta[]
+}
+
+function callEventTimes(db: DatabaseSync): number[] {
+  const fields = columns(db, 'events')
+  if (!fields.has('timeMS')) return []
+  const msgCol = fields.has('message') ? 'message' : fields.has('detail') ? 'detail' : null
+  if (!msgCol) return []
+  return db.prepare(`SELECT timeMS FROM events WHERE ${msgCol} LIKE '%通话%' OR ${msgCol} LIKE '%会议%' ORDER BY timeMS`)
+    .all().map(r => Number(r.timeMS)).filter(Number.isSafeInteger)
+}
+
+function inferCallChunkIds(speech: Segment[], chunks: ChunkMeta[], callEvents: number[]): Set<number> {
+  const ids = new Set<number>()
+  for (const chunk of chunks) {
+    if (isMeetingDevice(chunk.deviceName)) ids.add(chunk.id)
+  }
+  if (callEvents.length && chunks.length) {
+    const local = chunks.filter(c => c.origin === 'recorded').sort((a, b) => a.startMS - b.startMS)
+    for (let i = 0; i < local.length;) {
+      const first = local[i]!
+      if (callEvents.some(ev => first.startMS >= ev - 2_000 && first.startMS <= ev + 15_000)) {
+        ids.add(first.id)
+        let prevEnd = first.startMS + Math.max(first.durationMS, 0)
+        let j = i + 1
+        while (j < local.length && local[j]!.startMS <= prevEnd + 5_000) {
+          ids.add(local[j]!.id)
+          prevEnd = Math.max(prevEnd, local[j]!.startMS + Math.max(local[j]!.durationMS, 0))
+          j++
+        }
+        i = j
+      } else {
+        i++
+      }
+    }
+  }
+  const unscoredSelf = new Map<number, number>()
+  const scored = new Set<number>()
+  for (const seg of speech) {
+    if (seg.rawLabel === '对方' || seg.speakerId === 'spk_peer') ids.add(seg.chunkId)
+    if (seg.score !== null) scored.add(seg.chunkId)
+    else if (seg.speakerId === 'spk_self' && seg.rawLabel === '我' && seg.speakerSource === 'auto') {
+      unscoredSelf.set(seg.chunkId, (unscoredSelf.get(seg.chunkId) ?? 0) + 1)
+    }
+  }
+  for (const [id, count] of unscoredSelf) {
+    if (count >= 2 && !scored.has(id)) ids.add(id)
+  }
+  return ids
 }
 
 function segments(db: DatabaseSync, where: string, params: (string | number)[], tail: string, metadataOnly = false) {
@@ -69,6 +143,7 @@ function segments(db: DatabaseSync, where: string, params: (string | number)[], 
       ${optional('speakerID')} AS speakerId, ${label} AS rawLabel,
       ${optional('speakerSource')} AS speakerSource, ${optional('speakerScore')} AS score,
       COALESCE(${speakers ? "NULLIF(p.name,'')" : 'NULL'}, NULLIF(${label},'')) AS speakerLabel,
+      LENGTH(TRIM(COALESCE(NULLIF(TRIM(${optional('refinedText')}),''),s.text))) AS charLen,
       ${metadataOnly ? "''" : `COALESCE(NULLIF(TRIM(${optional('refinedText')}),''),s.text)`} AS text,
       ${metadataOnly ? 'NULL' : optional('translatedText')} AS translatedText
     FROM segments s ${speakers ? 'LEFT JOIN speakers p ON p.id=s.speakerID' : ''}
@@ -105,6 +180,23 @@ function todo(group: TodoGroup, value: unknown, index: number): EarpieceTodoItem
   }
 }
 
+// Match ConversationSummaryRecord.reconcileActionItems, including reworded tasks.
+function tasksMatch(left: string, right: string, sameSegment = false) {
+  const normalize = (text: string) => text.toLowerCase().replace(/[^\p{L}\p{N}\p{M}]/gu, '')
+  const a = normalize(left)
+  const b = normalize(right)
+  if (!a || !b) return false
+  if (a === b || (a.length >= 4 && b.length >= 4 && (a.includes(b) || b.includes(a)))) return true
+  const pairs = (text: string) => {
+    const chars = Array.from(text)
+    return new Set(chars.slice(1).map((c, i) => chars[i]! + c))
+  }
+  const x = pairs(a)
+  const y = pairs(b)
+  const common = [...x].filter(pair => y.has(pair)).length
+  return common / (x.size + y.size - common) >= (sameSegment ? 0.30 : 0.55)
+}
+
 function allTodos(db: DatabaseSync, rows = summaries(db)) {
   const groups: TodoGroup[] = rows.map(summary => ({ summary, items: array(summary.actionItemsJSON) }))
   groups.push(...manualGroups(db))
@@ -121,11 +213,19 @@ function notes(db: DatabaseSync, from: string, exact = false) {
     FROM notes WHERE day ${exact ? '=' : '>='} ? ORDER BY createdMS`).all(from) as unknown as EarpieceNoteItem[]
 }
 
-// Summaries are explicit boundaries. Uncovered speech starts a new meeting after five minutes of silence.
+// Summaries are explicit boundaries. Uncovered speech uses call-aware grouping (dual-track call chunks,
+// back-to-back call events within 5 min, origin switches, and 5-minute silence fallback).
 function meetings(db: DatabaseSync, options: MeetingOptions, todos: EarpieceTodoItem[], detail = false) {
   const from = options.day || dayKey(bound(options.days, 30, 36500) - 1)
-  const rows = summaries(db, from, !!options.day)
-  const speech = segments(db, options.day ? 'day = ?' : 'day >= ?', [from], 'ORDER BY day,startMs,id', !detail)
+  const exact = !!options.day
+  const rows = summaries(db, from, exact)
+  const speech = segments(db, exact ? 'day = ?' : 'day >= ?', [from], 'ORDER BY day,startMs,id', !detail)
+  const chunks = chunksMeta(db, from, exact)
+  const origins = new Map(chunks.map(c => [c.id, c.origin]))
+  const callEvents = callEventTimes(db)
+  const callChunkIds = inferCallChunkIds(speech, chunks, callEvents)
+  const dayNotes = notes(db, from, exact)
+
   const groups: { day: string, start: number, end: number, summary: Summary | undefined, parts: Segment[] }[] = rows.map(summary => ({
     day: summary.day, start: summary.conversationStartMS, end: summary.conversationEndMS,
     summary, parts: [],
@@ -138,12 +238,32 @@ function meetings(db: DatabaseSync, options: MeetingOptions, todos: EarpieceTodo
     const anchor = groups[cursor]
     if (anchor && anchor.day === part.day && part.startMs <= anchor.end) {
       current = anchor
-    } else if (!current || current.day !== part.day || part.startMs - current.end >= 5 * minute) {
-      current = { day: part.day, start: part.startMs, end: part.endMs, summary: undefined, parts: [] }
-      groups.push(current)
+    } else {
+      let shouldSplit = !current || current.day !== part.day || current.summary !== undefined
+      if (!shouldSplit && current && current.parts.length > 0) {
+        const prev = current.parts[current.parts.length - 1]!
+        const prevInCall = callChunkIds.has(prev.chunkId)
+        const currInCall = callChunkIds.has(part.chunkId)
+        const gap = part.startMs - current.end
+        if (prevInCall !== currInCall) {
+          shouldSplit = true
+        } else if (prevInCall && currInCall && gap >= 10_000
+          && callEvents.some(t => t >= prev.endMs - 1_000 && t <= part.startMs + 3_000)) {
+          shouldSplit = true
+        } else {
+          const prevOrigin = origins.get(prev.chunkId)
+          const currOrigin = origins.get(part.chunkId)
+          const switched = !currInCall && prevOrigin && currOrigin && prevOrigin !== currOrigin
+          shouldSplit = gap >= (switched ? 2 * minute : 5 * minute)
+        }
+      }
+      if (shouldSplit) {
+        current = { day: part.day, start: part.startMs, end: part.endMs, summary: undefined, parts: [] }
+        groups.push(current)
+      }
     }
-    current.parts.push(part)
-    current.end = Math.max(current.end, part.endMs)
+    current!.parts.push(part)
+    current!.end = Math.max(current!.end, part.endMs)
   }
   const linked = new Map<string, EarpieceTodoItem[]>()
   for (const item of todos) {
@@ -153,6 +273,16 @@ function meetings(db: DatabaseSync, options: MeetingOptions, todos: EarpieceTodo
   }
   return groups.sort((a, b) => b.start - a.start).map(({ day, start, end, summary, parts }) => {
     const tasks = linked.get(`${day}:${start}`) ?? []
+    const isDualTrack = parts.some(p => p.rawLabel === '对方' || p.speakerId === 'spk_peer') ||
+      (!parts.some(p => p.score !== null) && parts.filter(p => p.speakerId === 'spk_self' &&
+        p.rawLabel === '我' && p.speakerSource === 'auto').length >= 2)
+    const isCall = isDualTrack || parts.some(p => callChunkIds.has(p.chunkId))
+    const hasNotes = dayNotes.some(n => n.day === day && (n.conversationStartMs === start ||
+      (n.conversationStartMs === null && n.createdMs >= start && n.createdMs <= end)))
+    const charCount = parts.reduce((sum, p) => sum + (p.charLen ?? p.text.trim().length), 0)
+    const isNoiseSnippet = !summary && !hasNotes && !isDualTrack && (
+      isCall ? (parts.length <= 2 && charCount < 10) : (parts.length <= 3 && charCount < 25)
+    )
     const meeting: EarpieceMeetingSummaryItem = {
       day, conversationStartMs: start, conversationEndMs: end,
       title: summary?.title || `${day} ${new Date(start).toTimeString().slice(0, 5)}`,
@@ -160,9 +290,8 @@ function meetings(db: DatabaseSync, options: MeetingOptions, todos: EarpieceTodo
       totalTodoCount: tasks.length, pendingTodoCount: tasks.filter(t => !t.isDone).length,
       speakers: [...new Set(parts.map(p => p.speakerLabel).filter((s): s is string => !!s))],
       segmentCount: parts.length,
-      isDualTrack: parts.some(p => p.rawLabel === '对方' || p.speakerId === 'spk_peer') ||
-        (!parts.some(p => p.score !== null) && parts.filter(p => p.speakerId === 'spk_self' &&
-          p.rawLabel === '我' && p.speakerSource === 'auto').length >= 2),
+      isDualTrack,
+      isNoiseSnippet,
     }
     return { meeting, parts, todos: tasks }
   })
@@ -267,7 +396,7 @@ export class EarpieceRepository {
         ...base, live: this.live(db), meetings: list.slice(0, bound(options.limitMeetings, 10, 100)).map(m => m.meeting),
         todos: todos.filter(t => options.includeDoneTodos || !t.isDone),
         pendingTodoCount: todos.filter(t => !t.isDone).length,
-        todayMeetingCount: list.filter(m => m.meeting.day === today).length,
+        todayMeetingCount: list.filter(m => m.meeting.day === today && !m.meeting.isNoiseSnippet).length,
       }
     })
   }
@@ -393,6 +522,69 @@ export class EarpieceRepository {
 
   listTodos(includeDone = false, limit = 100) {
     return this.access(db => allTodos(db).filter(t => includeDone || !t.isDone).slice(0, bound(limit, 100, 1000)))
+  }
+
+  saveSummary(input: EarpieceSaveSummaryRequest): EarpieceSaveSummaryResponse {
+    return this.access(db => {
+      const { day, conversationStartMs, title, summary } = input
+      const previous = db.prepare('SELECT * FROM conversation_summaries WHERE day=? AND conversationStartMS=?')
+        .get(day, conversationStartMs) as Summary | undefined
+      const conversationEndMs = input.conversationEndMs ?? previous?.conversationEndMS ??
+        segments(db, 'day = ? AND startMs >= ?', [day, conversationStartMs], 'ORDER BY endMs DESC LIMIT 1', true)[0]?.endMs ??
+        conversationStartMs
+      if (conversationEndMs < conversationStartMs) throw new Error('纪要结束时间早于开始时间')
+      const dismissed = previous ? array(previous.dismissedTasksJSON, true).map(str) : []
+      const done = previous ? array(previous.actionItemsJSON, true)
+        .map((value, i) => todo({ summary: previous, items: [] }, value, i))
+        .filter((item): item is EarpieceTodoItem => !!item?.isDone) : []
+      const items = (input.actionItems ?? []).filter(item => !dismissed.some(task => tasksMatch(task, item.task)))
+        .map(item => {
+          const index = done.findIndex(old => tasksMatch(old.task, item.task, old.segmentId !== null && old.segmentId === item.segmentId))
+          const match = index < 0 ? undefined : done.splice(index, 1)[0]
+          return {
+            id: match?.id ?? item.id ?? randomUUID(), owner: str(item.owner) || '我', task: item.task.trim(),
+            segmentID: item.segmentId, timeMS: item.timeMs, isDone: !!match,
+          }
+        })
+      db.prepare(`INSERT INTO conversation_summaries
+        (day,conversationStartMS,conversationEndMS,title,summary,keyPointsJSON,actionItemsJSON,dismissedTasksJSON,model,updatedMS)
+        VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(day,conversationStartMS) DO UPDATE SET
+        conversationEndMS=excluded.conversationEndMS,title=excluded.title,summary=excluded.summary,
+        keyPointsJSON=excluded.keyPointsJSON,actionItemsJSON=excluded.actionItemsJSON,
+        model=excluded.model,updatedMS=excluded.updatedMS`)
+        .run(day, conversationStartMs, conversationEndMs, title, summary, JSON.stringify(input.keyPoints ?? []),
+          JSON.stringify(items), JSON.stringify(dismissed), input.model ?? 'dsh', Date.now())
+      return { day, conversationStartMs, conversationEndMs, title, todoCount: items.length }
+    }, true)
+  }
+
+  deleteSummary(day: string, conversationStartMs: number): EarpieceDeleteSummaryResponse {
+    return this.access(db => {
+      const result = db.prepare('DELETE FROM conversation_summaries WHERE day=? AND conversationStartMS=?')
+        .run(day, conversationStartMs)
+      return { day, conversationStartMs, deleted: Number(result.changes) > 0 }
+    }, true)
+  }
+
+  addNote(text: string, day = dayKey(), conversationStartMs?: number | null): EarpieceNoteItem {
+    const clean = text.trim()
+    if (!clean) throw new Error('速记内容不能为空')
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(day) || !Number.isFinite(Date.parse(day)) ||
+        new Date(day).toISOString().slice(0, 10) !== day) throw new Error('速记日期无效')
+    return this.access(db => {
+      const createdMs = Date.now()
+      const start = conversationStartMs ?? null
+      const result = db.prepare('INSERT INTO notes(createdMS,day,text,conversationStartMS) VALUES(?,?,?,?)')
+        .run(createdMs, day, clean, start)
+      return { id: Number(result.lastInsertRowid), createdMs, day, text: clean, conversationStartMs: start }
+    }, true)
+  }
+
+  deleteNote(noteId: number): EarpieceDeleteNoteResponse {
+    return this.access(db => {
+      const result = db.prepare('DELETE FROM notes WHERE id=?').run(noteId)
+      return { id: noteId, deleted: Number(result.changes) > 0 }
+    }, true)
   }
 
   addManualTodo(task: string, owner = '我', day = dayKey(), conversationStartMs?: number, sourceTitle?: string) {

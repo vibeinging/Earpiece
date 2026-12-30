@@ -11,10 +11,9 @@ export interface EarpieceRecorderBarProps {
   updateRecorder: (status: EarpieceRecorderStatus) => void
 }
 
-export function EarpieceRecorderBar({ t, client, data, updateRecorder }: EarpieceRecorderBarProps): JSX.Element {
+export function useRecorderControl({ t, client, updateRecorder }: Omit<EarpieceRecorderBarProps, 'data'>) {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
-  const status = data?.recorder
 
   async function control(request: EarpieceRecorderActionRequest) {
     setBusy(true)
@@ -30,15 +29,22 @@ export function EarpieceRecorderBar({ t, client, data, updateRecorder }: Earpiec
     }
   }
 
+  return { busy, error, control }
+}
+
+export function EarpieceRecorderBar({ t, client, data, updateRecorder }: EarpieceRecorderBarProps): JSX.Element {
+  const { busy, error, control } = useRecorderControl({ t, client, updateRecorder })
+  const status = data?.recorder
   const inCall = status?.source === 'daemon' ? !!status.activeMeetingName : data?.live.isLive
-  const state = !status?.running ? 'pausedListening' : inCall ? 'inCallNow'
+  const appListening = !status?.running && status?.externalAppRunning
+  const state = appListening ? 'standbyListening' : !status?.running ? 'pausedListening' : inCall ? 'inCallNow'
     : status.mode === 'continuous' ? 'recordingNow' : 'standbyListening'
   const action = status?.running ? 'stop' : 'start'
-  const disabled = busy || !status?.controllable
+  const disabled = busy || !status?.controllable || appListening
   return <div className={css.recorderCard}>
     <span className={css.statusDot} data-state={state} />
     <div className={css.recorderStatus}>
-      <strong>{t(state)}</strong>
+      <strong>{t(appListening ? 'appListening' : state)}</strong>
       {status?.mutedMic && <em className={css.mutedBadge}>{t('mutedShort')}</em>}
     </div>
     <button type="button" className={css.playCircle} disabled={disabled} aria-label={t(action)} onClick={() => void control({ action })}>

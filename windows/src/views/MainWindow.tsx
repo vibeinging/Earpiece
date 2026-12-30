@@ -416,7 +416,6 @@ function Workspace({ state, run }: WindowProps) {
       {state.activeBrief && (
         <small>
           {state.activeBrief.indexedFileCount} 个文件 ·{" "}
-          {active?.pinnedMeetingKeys.length ?? 0} 场会议 ·{" "}
           {state.activeBrief.buildElapsedMs} ms
         </small>
       )}
@@ -928,11 +927,6 @@ export default function MainWindow(props: WindowProps) {
   const tasks = state.todos.filter(
     (t) => t.day === day && t.conversationStartMs === c?.startMs
   );
-  const profile = state.profiles.find(
-    (p) => p.id === state.settings.activeWorkspaceProfileId
-  );
-  const pin = day + "#" + c?.startMs;
-  const pinned = profile?.pinnedMeetingKeys.includes(pin);
   const jump: Jump = (day, start, segmentId) => {
     setDay(day);
     select(start);
@@ -965,25 +959,6 @@ export default function MainWindow(props: WindowProps) {
         .getElementById("seg" + target)
         ?.scrollIntoView?.({ block: "center" });
   }, [page, day, c?.startMs, target]);
-  function pinMeeting() {
-    const p = profile ?? newProfile();
-    void run(
-      async () => {
-        await call("save_workspace_profile", {
-          profile: {
-            ...p,
-            pinnedMeetingKeys: pinned
-              ? p.pinnedMeetingKeys.filter((k) => k !== pin)
-              : [...p.pinnedMeetingKeys, pin],
-            updatedMs: Date.now(),
-          },
-        });
-        if (!profile)
-          await call("activate_workspace_profile", { profileId: p.id });
-      },
-      pinned ? "已移出备战" : "已加入备战"
-    );
-  }
   const meetingButtons = (noise: boolean) =>
     meetings
       .filter((m) => m.isNoiseSnippet === noise)
@@ -1085,13 +1060,6 @@ export default function MainWindow(props: WindowProps) {
             {page === "doc" && c && (
               <>
                 <button
-                  className={pinned ? "tag green" : ""}
-                  onClick={pinMeeting}
-                >
-                  <Icon name="spark" />
-                  {pinned ? "已加入备战" : "加入备战"}
-                </button>
-                <button
                   onClick={() =>
                     void run(
                       () =>
@@ -1187,7 +1155,7 @@ export default function MainWindow(props: WindowProps) {
                   </div>
                   <section>
                     <div className="row between">
-                      <h2>核心结论</h2>
+                      <h2>会议纪要</h2>
                       <button
                         className="link"
                         onClick={() =>

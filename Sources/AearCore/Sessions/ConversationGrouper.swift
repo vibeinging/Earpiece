@@ -177,7 +177,8 @@ public enum ConversationGrouper {
         gapMS: Int64 = defaultGapMS,
         windows: [ConversationContextWindow] = [],
         callChunkIDs: Set<Int64>? = nil,
-        chunkOrigins: [Int64: ChunkOrigin] = [:]
+        chunkOrigins: [Int64: ChunkOrigin] = [:],
+        callEventTimesMS: [Int64] = []
     ) -> [Conversation] {
         let sorted = segments.sorted {
             if $0.startMS != $1.startMS { return $0.startMS < $1.startMS }
@@ -215,11 +216,17 @@ public enum ConversationGrouper {
                 if prevInCall != currInCall {
                     shouldSplit = true
                 } else {
-                    let prevOrigin = chunkOrigins[prev.chunkID]
-                    let currOrigin = chunkOrigins[segment.chunkID]
-                    let switchedDevice = !currInCall && prevOrigin != nil && currOrigin != nil && prevOrigin != currOrigin
-                    let effectiveGap = switchedDevice ? min(gapMS, deviceSwitchGapMS) : gapMS
-                    shouldSplit = (segment.startMS - last.endMS) >= effectiveGap
+                    let gap = segment.startMS - last.endMS
+                    if prevInCall && currInCall && gap >= 10_000
+                        && callEventTimesMS.contains(where: { $0 >= prev.endMS - 1_000 && $0 <= segment.startMS + 3_000 }) {
+                        shouldSplit = true
+                    } else {
+                        let prevOrigin = chunkOrigins[prev.chunkID]
+                        let currOrigin = chunkOrigins[segment.chunkID]
+                        let switchedDevice = !currInCall && prevOrigin != nil && currOrigin != nil && prevOrigin != currOrigin
+                        let effectiveGap = switchedDevice ? min(gapMS, deviceSwitchGapMS) : gapMS
+                        shouldSplit = gap >= effectiveGap
+                    }
                 }
             }
 
@@ -270,6 +277,7 @@ public enum ConversationGrouper {
         windows: [ConversationContextWindow] = [],
         callChunkIDs: Set<Int64>? = nil,
         isCallCurrentlyActive: Bool = false,
+        immediateAfterCallEnd: Bool = false,
         requireSelfParticipation: Bool = false,
         selfSpeakerID: String? = nil
     ) -> Bool {
@@ -291,7 +299,9 @@ public enum ConversationGrouper {
 
         // 1. Substance gate: avoid wasting LLM calls on 3-sentence small talk.
         let isSubstantive: Bool
-        if isCall || matchedWindow != nil {
+        if isCall && !isCallCurrentlyActive && immediateAfterCallEnd {
+            isSubstantive = conversation.segments.count >= 2 || conversation.characterCount >= 12
+        } else if isCall || matchedWindow != nil {
             isSubstantive = conversation.segments.count >= minMeetingAutoSummarySentences
         } else {
             isSubstantive = conversation.segments.count >= minOfflineAutoSummarySentences
@@ -304,8 +314,10 @@ public enum ConversationGrouper {
         if quietMS >= defaultGapMS {
             return true
         }
-        if isCall && !isCallCurrentlyActive && quietMS >= postMeetingGraceMS {
-            return true
+        if isCall && !isCallCurrentlyActive {
+            if immediateAfterCallEnd || quietMS >= postMeetingGraceMS {
+                return true
+            }
         }
         if let matchedWindow, nowMS >= matchedWindow.endMS + postMeetingGraceMS, quietMS >= postMeetingGraceMS {
             return true

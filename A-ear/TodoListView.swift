@@ -280,26 +280,9 @@ private struct TodoListRowView: View {
 
                 if isExpanded, let summary = transcript.summary(for: item) {
                     VStack(alignment: .leading, spacing: 7) {
-                        if !summary.summary.isEmpty {
-                            Text(summary.summary)
-                                .font(AearFont.callout)
-                                .foregroundStyle(.primary.opacity(0.88))
-                                .lineSpacing(4)
-                                .fixedSize(horizontal: false, vertical: true)
-                                .textSelection(.enabled)
-                        }
-                        if !summary.keyPoints.isEmpty {
-                            VStack(alignment: .leading, spacing: 4) {
-                                ForEach(summary.keyPoints, id: \.self) { pt in
-                                    HStack(alignment: .top, spacing: 6) {
-                                        Text("·").foregroundStyle(AearTheme.cerulean)
-                                        Text(pt)
-                                            .font(AearFont.meta)
-                                            .foregroundStyle(AearTheme.secondaryInk(scheme))
-                                            .fixedSize(horizontal: false, vertical: true)
-                                    }
-                                }
-                            }
+                        let bodyMarkdown = summary.renderedMarkdown
+                        if !bodyMarkdown.isEmpty {
+                            MarkdownMessageView(text: bodyMarkdown, compact: true)
                         }
                         HStack {
                             Spacer()

@@ -1,7 +1,8 @@
 import { EARPIECE_RPC_CHANNEL } from '../types.ts'
 import type {
-  EarpieceAddTodoRequest, EarpieceDeleteTodoRequest, EarpieceDeleteTodoResponse,
-  EarpieceLiveSnapshot, EarpieceMeetingDetail, EarpieceOverviewResponse,
+  EarpieceAddNoteRequest, EarpieceAddTodoRequest, EarpieceDeleteNoteRequest, EarpieceDeleteNoteResponse,
+  EarpieceDeleteSummaryRequest, EarpieceDeleteSummaryResponse, EarpieceDeleteTodoRequest, EarpieceDeleteTodoResponse,
+  EarpieceLiveSnapshot, EarpieceMeetingDetail, EarpieceNoteItem, EarpieceOverviewResponse,
   EarpieceRecorderActionRequest, EarpieceRecorderStatus,
   EarpieceRpcResult, EarpieceSearchHit, EarpieceSearchRequest, EarpieceTodoItem,
   EarpieceToggleTodoRequest, EarpieceToggleTodoResponse,
@@ -13,6 +14,9 @@ interface Methods {
   live: [{ minutes?: number, limit?: number }, EarpieceLiveSnapshot]
   search: [EarpieceSearchRequest, EarpieceSearchHit[] | string[]]
   'recorder/control': [EarpieceRecorderActionRequest, EarpieceRecorderStatus]
+  'summaries/delete': [EarpieceDeleteSummaryRequest, EarpieceDeleteSummaryResponse]
+  'notes/add': [EarpieceAddNoteRequest, EarpieceNoteItem]
+  'notes/delete': [EarpieceDeleteNoteRequest, EarpieceDeleteNoteResponse]
   'todos/toggle': [EarpieceToggleTodoRequest, EarpieceToggleTodoResponse]
   'todos/add': [EarpieceAddTodoRequest, EarpieceTodoItem]
   'todos/delete': [EarpieceDeleteTodoRequest, EarpieceDeleteTodoResponse]

@@ -921,7 +921,7 @@ checksum = "d0881ea181b1df73ff77ffaaf9c7544ecc11e82fba9b5f27b262a3c73a332555"
 
 [[package]]
 name = "earpiece-copilot"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "async-trait",
  "chrono",
@@ -939,7 +939,7 @@ dependencies = [
 
 [[package]]
 name = "earpiece-daemon"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "earpiece-storage",
  "earpiece-types",
@@ -956,7 +956,7 @@ dependencies = [
 
 [[package]]
 name = "earpiece-desktop"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -982,7 +982,7 @@ dependencies = [
 
 [[package]]
 name = "earpiece-storage"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "chrono",
  "earpiece-types",
@@ -1000,7 +1000,7 @@ dependencies = [
 
 [[package]]
 name = "earpiece-types"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "chrono",
  "serde",
@@ -1011,7 +1011,7 @@ dependencies = [
 
 [[package]]
 name = "earpiece-win-audio"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1034,7 +1034,7 @@ dependencies = [
 
 [[package]]
 name = "earpiece-win-platform"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",

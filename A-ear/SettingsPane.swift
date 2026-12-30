@@ -1929,7 +1929,7 @@ private struct WorkspaceProfilesCard: View {
                     Spacer()
                     Button("新增预设") { draft = CopilotWorkspaceProfile(name: "") }
                 }
-                Text("选择项目目录后，副驾可查找相关资料。在对话详情点「加入备战」可关联历史会议。")
+                Text("选择项目目录后，副驾可在会议中查找相关代码与文档资料。")
                     .font(AearFont.meta)
                     .foregroundStyle(.secondary)
                 ForEach(copilot.workspaceProfiles) { profile in
@@ -1938,7 +1938,7 @@ private struct WorkspaceProfilesCard: View {
                     HStack {
                         VStack(alignment: .leading, spacing: 3) {
                             Text(profile.name).lineLimit(1)
-                            Text("\(profile.folderPaths.count) 个目录 · \(profile.pinnedMeetingKeys.count) 场会议")
+                            Text("\(profile.folderPaths.count) 个目录")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }

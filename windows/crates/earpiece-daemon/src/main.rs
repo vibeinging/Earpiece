@@ -34,6 +34,9 @@ fn resolve_paths() -> Result<AppPaths> {
 fn main() -> Result<()> {
     tracing_subscriber::fmt().with_writer(io::stderr).init();
     let mut runtime = DaemonRuntime::new(resolve_paths()?)?;
+    if let Err(error) = runtime.boot_from_settings() {
+        tracing::warn!("自动启动监听失败: {error}");
+    }
     let (tx, rx) = mpsc::sync_channel(1);
     thread::spawn(move || {
         for line in io::stdin().lock().lines() {

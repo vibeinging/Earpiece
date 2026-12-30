@@ -132,6 +132,71 @@ public struct ConversationSummaryRecord: Codable, Equatable, Sendable, Identifia
 
     public var id: Int64 { conversationStartMS }
 
+    /// True when `summary` already carries structured Markdown sections (e.g. `### 核心结论`).
+    public var hasStructuredMarkdown: Bool {
+        let trimmed = summary.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        return trimmed.hasPrefix("### ")
+            || trimmed.hasPrefix("## ")
+            || trimmed.contains("\n### ")
+            || trimmed.contains("\n## ")
+            || trimmed.contains("\n- **")
+    }
+
+    /// Unified Markdown representation for both new five-section executive summaries and
+    /// legacy paragraph + flat `keyPoints` summaries.
+    public var renderedMarkdown: String {
+        let cleanSummary = summary.trimmingCharacters(in: .whitespacesAndNewlines)
+        if hasStructuredMarkdown || keyPoints.isEmpty {
+            return cleanSummary
+        }
+        let bullets = keyPoints
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .map { "- \($0)" }
+            .joined(separator: "\n")
+        if cleanSummary.isEmpty { return bullets }
+        return bullets.isEmpty ? cleanSummary : "\(cleanSummary)\n\n\(bullets)"
+    }
+
+    /// Clean plain-text preview stripped of Markdown headings, bold category headers, and bullets
+    /// for 2-line sidebar cards and menu-bar previews.
+    public var plainPreviewText: String {
+        let lines = summary
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .components(separatedBy: "\n")
+        var parts: [String] = []
+        for raw in lines {
+            var line = raw.trimmingCharacters(in: .whitespaces)
+            guard !line.isEmpty else { continue }
+            if line.hasPrefix("#") { continue }
+            for prefix in ["- ", "* ", "• ", "◦ "] {
+                if line.hasPrefix(prefix) {
+                    line = String(line.dropFirst(prefix.count)).trimmingCharacters(in: .whitespaces)
+                    break
+                }
+            }
+            if line.hasPrefix("**"), line.hasSuffix("**"),
+               !line.contains("："), !line.contains(":") {
+                continue
+            }
+            line = line
+                .replacingOccurrences(of: "**", with: "")
+                .replacingOccurrences(of: "`", with: "")
+                .trimmingCharacters(in: .whitespaces)
+            if !line.isEmpty {
+                parts.append(line)
+            }
+        }
+        if !parts.isEmpty {
+            return parts.joined(separator: " ")
+        }
+        return keyPoints
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .joined(separator: " · ")
+    }
+
     public init(
         day: String,
         conversationStartMS: Int64,

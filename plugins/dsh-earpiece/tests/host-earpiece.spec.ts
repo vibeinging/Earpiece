@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process'
 import { mkdtempSync, mkdirSync, readFileSync, symlinkSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
@@ -227,11 +228,10 @@ it('loads all tools and RPCs through Cordis and disposes them with the plugin', 
   } })
   vi.stubEnv('PATH', '')
   const fiber = await ctx.plugin(plugin, { dataDir })
-  vi.unstubAllEnvs()
   try {
     await vi.waitFor(() => expect(prompt?.()).toContain(safety))
     expect(prompt?.()).toContain('正在开会')
-    expect(tools.size).toBe(5)
+    expect(tools.size).toBe(6)
     const cases = [
       ['live_transcript', {}, { isLive: true }], ['list_meetings', { day }, expect.any(Array)],
       ['read_meeting', { day, conversationStartMs: start }, { meeting: { title: '评审' } }],
@@ -302,7 +302,7 @@ it('switches from late Web fallback to native RPC without duplicate routes and r
   ctx.provide('tools', { register: () => () => {} })
   const prompt = vi.fn()
   ctx.provide('systemPrompt', { context: prompt })
-  const fiber = await ctx.plugin(plugin, { dataDir, injectSystemPromptContext: false })
+  const fiber = await ctx.plugin(plugin, { dataDir, injectSystemPromptContext: false, autoStartDaemon: false })
   const unregister = vi.fn()
   const register = vi.fn(() => unregister)
   const dispose = vi.fn(async () => {})
@@ -498,19 +498,20 @@ it('keeps the app visible without an executable and rejects control through HTTP
   fixture()
   vi.stubEnv('PATH', '')
   const bridge = new DaemonBridge(dataDir)
-  vi.unstubAllEnvs()
-  expect(await bridge.getStatus(true)).toMatchObject({ source: 'app', controllable: false })
-  const server = createServer(earpieceRoute(repo, bridge).handler)
-  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
   try {
-    const address = server.address()
-    if (!address || typeof address === 'string') throw new Error('missing port')
-    const response = await fetch(`http://127.0.0.1:${address.port}/earpiece/recorder/control`, {
-      method: 'POST', headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ type: 'client-request', rpcId: '1', method: 'recorder/control', payload: { action: 'start' } }),
-    })
-    expect(await response.json()).toMatchObject({ result: { ok: true, value: { ok: false, error: expect.stringContaining('未找到') } } })
-  } finally { await new Promise<void>(resolve => server.close(() => resolve())) }
+    expect(await bridge.getStatus(true)).toMatchObject({ source: 'app', controllable: false })
+    const server = createServer(earpieceRoute(repo, bridge).handler)
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+    try {
+      const address = server.address()
+      if (!address || typeof address === 'string') throw new Error('missing port')
+      const response = await fetch(`http://127.0.0.1:${address.port}/earpiece/recorder/control`, {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ type: 'client-request', rpcId: '1', method: 'recorder/control', payload: { action: 'start' } }),
+      })
+      expect(await response.json()).toMatchObject({ result: { ok: true, value: { ok: false, error: expect.stringContaining('未找到') } } })
+    } finally { await new Promise<void>(resolve => server.close(() => resolve())) }
+  } finally { vi.unstubAllEnvs() }
 })
 
 it('keeps meeting history available when the configured executable cannot start', async () => {
@@ -533,4 +534,242 @@ it('keeps meeting history available when the configured executable cannot start'
     await bridge.dispose()
     await new Promise<void>(resolve => server.close(() => resolve()))
   }
+})
+
+const summaryInput = {
+  day, conversationStartMs: start, title: '发布评审', summary: '确认重试方案', keyPoints: ['限制次数'],
+  actionItems: [{ task: '重试测试。', segmentId: 1, timeMs: start }, { task: '旧任务' }, { task: '通知客户', owner: '小王' }],
+}
+
+it('reconciles completed and dismissed tasks across SQLite RPC and tool saves', async () => {
+  fixture()
+  repo.toggleTodo('a', 'ai', true)
+  expect(dispatchEarpiece(repo, 'summaries/save', summaryInput)).toEqual({
+    ok: true, data: { day, conversationStartMs: start, conversationEndMs: start + 3000, title: '发布评审', todoCount: 2 },
+  })
+  const detail = repo.readMeeting(day, start)
+  expect(detail.meeting).toMatchObject({ summary: summaryInput.summary, keyPoints: ['限制次数'] })
+  expect(detail.todos).toContainEqual(expect.objectContaining({ id: 'a', isDone: true, segmentId: 1, timeMs: start }))
+  const task = detail.todos.find(t => t.owner === '小王')!
+  expect(repo.deleteTodo(task.id, 'ai')).toBe(true)
+  const tool = createEarpieceTools(repo).find(t => t.name === 'earpiece_save_summary')!
+  expect(await tool.execute(summaryInput, { signal } as ToolRunContext)).toMatchObject({ ok: true, data: { todoCount: 1 } })
+  expect(repo.listTodos(true).filter(t => t.source === 'ai')).toMatchObject([{ id: 'a', isDone: true }])
+  const next = { ...summaryInput, conversationStartMs: start + 500000 }
+  expect(repo.saveSummary(next)).toMatchObject({ conversationEndMs: start + 501000, todoCount: 3 })
+  expect(repo.saveSummary({ ...next, conversationEndMs: start + 505000 })).toMatchObject({ conversationEndMs: start + 505000 })
+})
+
+it('rejects disabled, malformed and corrupt summary writes without overwriting history', async () => {
+  fixture()
+  const locked = new EarpieceRepository({ dataDir, allowTodoWrites: false })
+  expect(() => locked.saveSummary(summaryInput)).toThrow('禁用')
+  const tool = createEarpieceTools(locked).find(t => t.name === 'earpiece_save_summary')!
+  expect(await tool.execute(summaryInput, { signal } as ToolRunContext)).toMatchObject({ ok: false, error: expect.stringContaining('禁用') })
+  for (const invalid of [{ conversationEndMs: start - 1 }, { actionItems: [{ task: ' ' }] }, { cmd: 'stop' }]) {
+    expect(dispatchEarpiece(repo, 'summaries/save', { ...summaryInput, ...invalid }).ok).toBe(false)
+  }
+  const db = new DatabaseSync(repo.paths.dbPath)
+  try { db.exec("UPDATE conversation_summaries SET dismissedTasksJSON='broken'") } finally { db.close() }
+  expect(() => repo.saveSummary(summaryInput)).toThrow('损坏')
+  expect(repo.readMeeting(day, start).meeting.title).toBe('评审')
+})
+
+const standaloneScript = `#!${process.execPath}
+const fs = require('node:fs')
+const dir = process.env.EARPIECE_DATA_DIR
+require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
+  const { id, cmd, day, conversationStartMs, title } = JSON.parse(line)
+  if (cmd === 'shutdown') process.exit(0)
+  fs.appendFileSync(dir + '/commands', line + '\\n')
+  if (cmd === 'status') fs.closeSync(fs.openSync(dir + '/earpiece.sqlite3', 'a'))
+  if (title === '拒绝') return console.log(JSON.stringify({ id, ok: false, error: '拒绝写入' }))
+  const data = cmd === 'summary_save'
+    ? { day, conversationStartMs, conversationEndMs: conversationStartMs + 100, title, todoCount: 3 }
+    : { running: true, mode: 'meetingsOnly', mutedMic: false, micLevel: 0, systemLevel: 0, activeMeetingName: null,
+        micPermission: 'granted', modelStatus: cmd === 'install_model' ? 'downloading' : 'missing',
+        modelProgress: cmd === 'install_model' ? 0 : null, hasInputDevice: true, externalAppRunning: false }
+  console.log(JSON.stringify({ id, ok: true, data }))
+})
+`
+
+function commands() {
+  return readFileSync(join(dataDir, 'commands'), 'utf8').trim().split('\n').map(line => JSON.parse(line))
+}
+
+async function serveRpc(bridge: DaemonBridge) {
+  const server = createServer(earpieceRoute(repo, bridge).handler)
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+  const address = server.address()
+  if (!address || typeof address === 'string') throw new Error('missing port')
+  return {
+    async request(method: string, payload: unknown) {
+      const response = await fetch(`http://127.0.0.1:${address.port}/earpiece/${method}`, {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ type: 'client-request', rpcId: '1', method, payload }),
+      })
+      return (await response.json()).result.value
+    },
+    async close() {
+      await bridge.dispose()
+      await new Promise<void>(resolve => server.close(() => resolve()))
+    },
+  }
+}
+
+it.skipIf(process.platform === 'win32')('installs a local daemon over HTTP, forwards readiness actions and rediscovers bin', async () => {
+  const download = createServer((_, res) => res.end(standaloneScript))
+  await new Promise<void>(resolve => download.listen(0, '127.0.0.1', resolve))
+  const address = download.address()
+  if (!address || typeof address === 'string') throw new Error('missing port')
+  vi.stubEnv('PATH', '')
+  const bridge = new DaemonBridge(dataDir, '', `http://127.0.0.1:${address.port}/binary`)
+  const rpc = await serveRpc(bridge)
+  const control = (payload: unknown) => rpc.request('recorder/control', payload)
+  try {
+    expect(bridge.hasBinary).toBe(false)
+    expect(await control({ action: 'install_daemon', url: 'https://example.org' })).toMatchObject({ ok: false })
+    expect(await control({ action: 'install_daemon' })).toMatchObject({ ok: true, data: {
+      running: true, source: 'daemon', micPermission: 'granted', hasInputDevice: true, externalAppRunning: false,
+      modelStatus: 'missing', modelProgress: null,
+    } })
+    expect(bridge.hasBinary).toBe(true)
+    expect(await control({ action: 'authorize', includeSystemAudio: true, openSettings: false })).toMatchObject({ ok: true })
+    expect(await control({ action: 'install_model' })).toMatchObject({ data: { modelStatus: 'downloading', modelProgress: 0 } })
+    expect(commands()).toMatchObject([{ cmd: 'status' }, { cmd: 'authorize', includeSystemAudio: true, openSettings: false }, { cmd: 'install_model' }])
+  } finally {
+    await rpc.close()
+    await new Promise<void>(resolve => download.close(() => resolve()))
+    vi.unstubAllEnvs()
+  }
+  vi.stubEnv('PATH', '')
+  expect(new DaemonBridge(dataDir).hasBinary).toBe(true)
+})
+
+it.skipIf(process.platform === 'win32')('reads the newly created database on the first overview', async () => {
+  const bin = join(dataDir, 'aearctl')
+  writeFileSync(bin, standaloneScript, { mode: 0o755 })
+  const rpc = await serveRpc(new DaemonBridge(dataDir, bin))
+  try {
+    expect(repo.paths.exists).toBe(false)
+    expect(await rpc.request('overview', {})).toMatchObject({ data: {
+      installed: true, dbPath: repo.paths.dbPath, recorder: { controllable: true, running: true },
+    } })
+  } finally { await rpc.close() }
+})
+
+it.skipIf(process.platform === 'win32')('uses the daemon as sole summary writer for RPC and tools, including rejected saves', async () => {
+  fixture()
+  const bin = join(dataDir, 'aearctl')
+  writeFileSync(bin, standaloneScript, { mode: 0o755 })
+  const bridge = new DaemonBridge(dataDir, bin)
+  const rpc = await serveRpc(bridge)
+  try {
+    const tool = createEarpieceTools(repo, bridge).find(t => t.name === 'earpiece_save_summary')!
+    const expected = { ok: true, data: { todoCount: 3, conversationEndMs: start + 100 } }
+    expect(await rpc.request('summaries/save', summaryInput)).toMatchObject(expected)
+    expect(await tool.execute(summaryInput, { signal } as ToolRunContext)).toMatchObject(expected)
+    expect(await rpc.request('summaries/save', { ...summaryInput, title: '拒绝' })).toMatchObject({ ok: false, error: expect.stringContaining('拒绝写入') })
+    expect(commands().filter(c => c.cmd === 'summary_save')).toMatchObject([summaryInput, summaryInput, { title: '拒绝' }])
+    expect(repo.readMeeting(day, start).meeting.title).toBe('评审')
+  } finally { await rpc.close() }
+})
+
+it.skipIf(process.platform === 'win32')('boots on plugin load by default and respects autoStartDaemon=false', async () => {
+  const daemonBin = join(dataDir, 'aearctl')
+  writeFileSync(daemonBin, standaloneScript, { mode: 0o755 })
+  const ctx = new Context()
+  ctx.provide('tools', { register: () => () => {} })
+  const disabled = await ctx.plugin(plugin, { dataDir, daemonBin, autoStartDaemon: false })
+  await disabled.dispose()
+  expect(repo.paths.exists).toBe(false)
+  const enabled = await ctx.plugin(plugin, { dataDir, daemonBin })
+  try {
+    await vi.waitFor(() => expect(repo.paths.exists).toBe(true))
+    expect(commands()).toMatchObject([{ cmd: 'status' }])
+  } finally { await enabled.dispose() }
+})
+
+it.each([['darwin', 'arm64', 'aearctl'], ['win32', 'x64', 'earpiece-daemon.exe']] as const)(
+  'stages a %s platform package with the expected executable', (platform, arch, name) => {
+    const bin = join(dataDir, 'input')
+    const out = join(dataDir, 'package')
+    writeFileSync(bin, standaloneScript)
+    execFileSync(process.execPath, ['scripts/stage-platform-package.mjs', '--platform', platform, '--arch', arch, '--bin', bin, '--out', out])
+    expect(JSON.parse(readFileSync(join(out, 'package.json'), 'utf8'))).toMatchObject({
+      name: `@vibeinging/dsh-earpiece-${platform}-${arch}`, os: [platform], cpu: [arch], files: ['bin'],
+    })
+    expect(readFileSync(join(out, 'bin', name), 'utf8')).toBe(standaloneScript)
+  },
+)
+
+it.skipIf(process.platform === 'win32').each(['tar.gz', 'zip'])('installs only the daemon from a nested %s archive', async suffix => {
+  const name = process.platform === 'darwin' ? 'aearctl' : 'earpiece-daemon'
+  const archive = 'daemon.' + suffix
+  mkdirSync(join(dataDir, 'package'))
+  writeFileSync(join(dataDir, 'package', name), standaloneScript)
+  writeFileSync(join(dataDir, 'package', 'extra'), 'unused')
+  if (suffix === 'zip') execFileSync('zip', ['-qr', archive, 'package'], { cwd: dataDir })
+  else execFileSync('tar', ['-czf', archive, 'package'], { cwd: dataDir })
+  const bytes = readFileSync(join(dataDir, archive))
+  const server = createServer((_, res) => res.end(bytes))
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+  const bridge = new DaemonBridge(dataDir)
+  try {
+    const address = server.address()
+    if (!address || typeof address === 'string') throw new Error('missing port')
+    expect(await bridge.installDaemon(`http://127.0.0.1:${address.port}/${archive}?v=1`)).toMatchObject({ running: true })
+    expect(readFileSync(join(dataDir, 'bin', name), 'utf8')).toBe(standaloneScript)
+    expect(() => readFileSync(join(dataDir, 'bin', 'extra'))).toThrow()
+  } finally {
+    await bridge.dispose()
+    await new Promise<void>(resolve => server.close(() => resolve()))
+  }
+})
+
+it('splits back-to-back calls on call events, flags noise snippets, and supports summary delete and note CRUD', () => {
+  const db = new DatabaseSync(repo.paths.dbPath)
+  try {
+    db.exec(`
+      CREATE TABLE chunks(id INTEGER PRIMARY KEY, startMS INTEGER, durationMS INTEGER, day TEXT, filePath TEXT, byteCount INTEGER, deviceName TEXT, origin TEXT, audioState TEXT);
+      CREATE TABLE segments(id INTEGER PRIMARY KEY, chunkID INTEGER, startMS INTEGER, endMS INTEGER, day TEXT, text TEXT, speakerID TEXT, speakerLabel TEXT, speakerSource TEXT, speakerScore REAL, mergedIntoID INTEGER, refinedText TEXT, translatedText TEXT);
+      CREATE TABLE notes(id INTEGER PRIMARY KEY AUTOINCREMENT, createdMS INTEGER, day TEXT, text TEXT, conversationStartMS INTEGER);
+      CREATE TABLE events(id INTEGER PRIMARY KEY AUTOINCREMENT, timeMS INTEGER, kind TEXT, message TEXT);
+      CREATE TABLE conversation_summaries(day TEXT, conversationStartMS INTEGER, conversationEndMS INTEGER, title TEXT, summary TEXT, keyPointsJSON TEXT, actionItemsJSON TEXT, dismissedTasksJSON TEXT, model TEXT, updatedMS INTEGER, PRIMARY KEY(day, conversationStartMS));
+      CREATE TABLE speakers(id TEXT PRIMARY KEY, name TEXT);
+      CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT);
+    `)
+    const t0 = Date.parse(`${day}T10:00:00Z`)
+    // Call 1 (chunk 1) and Call 2 (chunk 2) separated by only 60s (< 5 min) with a new call detection event.
+    db.prepare('INSERT INTO chunks VALUES(?,?,?,?,?,?,?,?,?)').run(1, t0, 60_000, day, 'a.caf', 100, 'MacBook + 系统音频', 'recorded', 'kept')
+    db.prepare('INSERT INTO chunks VALUES(?,?,?,?,?,?,?,?,?)').run(2, t0 + 120_000, 60_000, day, 'b.caf', 100, 'MacBook + 系统音频', 'recorded', 'kept')
+    db.prepare('INSERT INTO chunks VALUES(?,?,?,?,?,?,?,?,?)').run(3, t0 + 600_000, 10_000, day, 'c.caf', 100, 'MacBook 麦克风', 'recorded', 'kept')
+    db.prepare('INSERT INTO events(timeMS,kind,message) VALUES(?,?,?)').run(t0, 'recovered', '检测到「腾讯会议」通话')
+    db.prepare('INSERT INTO events(timeMS,kind,message) VALUES(?,?,?)').run(t0 + 118_000, 'recovered', '检测到「微信通话」通话')
+    db.prepare('INSERT INTO segments VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)').run(1, 1, t0 + 1_000, t0 + 5_000, day, '第一通会议开始讨论方案', 'spk_self', '我', 'auto', null, null, null, null)
+    db.prepare('INSERT INTO segments VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)').run(2, 1, t0 + 10_000, t0 + 15_000, day, '好的第一通先到这里', null, '对方', 'auto', null, null, null, null)
+    db.prepare('INSERT INTO segments VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)').run(3, 2, t0 + 120_000, t0 + 125_000, day, '第二通微信通话接通了', 'spk_self', '我', 'auto', null, null, null, null)
+    db.prepare('INSERT INTO segments VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)').run(4, 2, t0 + 130_000, t0 + 135_000, day, '说一下上线时间', null, '对方', 'auto', null, null, null, null)
+    // Short ambient noise snippet (1 sentence, < 25 chars).
+    db.prepare('INSERT INTO segments VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)').run(5, 3, t0 + 601_000, t0 + 603_000, day, '嗯嗯好的', null, null, 'auto', null, null, null, null)
+  } finally { db.close() }
+
+  const list = repo.listMeetings({ day })
+  expect(list).toHaveLength(3)
+  expect(list.filter(m => !m.isNoiseSnippet)).toHaveLength(2)
+  expect(list.filter(m => m.isNoiseSnippet)).toHaveLength(1)
+
+  const call2 = list.find(m => m.conversationStartMs === Date.parse(`${day}T10:00:00Z`) + 120_000)!
+  const noteRes = dispatchEarpiece(repo, 'notes/add', { text: '重点校准词：Mako', day, conversationStartMs: call2.conversationStartMs })
+  expect(noteRes).toMatchObject({ ok: true, data: { text: '重点校准词：Mako', day, conversationStartMs: call2.conversationStartMs } })
+  const noteId = (noteRes.data as { id: number }).id
+  expect(repo.readMeeting(day, call2.conversationStartMs).notes.map(n => n.text)).toContain('重点校准词：Mako')
+  expect(dispatchEarpiece(repo, 'notes/delete', { noteId })).toEqual({ ok: true, data: { id: noteId, deleted: true } })
+  expect(repo.readMeeting(day, call2.conversationStartMs).notes).toHaveLength(0)
+
+  repo.saveSummary({ day, conversationStartMs: call2.conversationStartMs, title: '测试纪要', summary: '### 核心结论\n- 已确认' })
+  expect(dispatchEarpiece(repo, 'summaries/delete', { day, conversationStartMs: call2.conversationStartMs })).toEqual({
+    ok: true, data: { day, conversationStartMs: call2.conversationStartMs, deleted: true },
+  })
+  expect(repo.readMeeting(day, call2.conversationStartMs).meeting.summary).toBe('')
 })

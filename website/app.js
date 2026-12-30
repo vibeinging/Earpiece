@@ -2,15 +2,15 @@
   "use strict";
 
   const FALLBACK_RELEASE = {
-    version: "v0.2.0",
-    dmgName: "Earpiece-0.2.0.dmg",
-    dmgUrl: "https://github.com/vibeinging/Earpiece/releases/download/v0.2.0/Earpiece-0.2.0.dmg",
-    sizeText: "13.5 MB",
-    sha256: "e78f2db5a8a82932f2bb021abf5354ae5f60abd0aae705f69a2aab1b32f9532d",
-    intelDmgName: "Earpiece-0.2.0-intel-x86_64.dmg",
-    intelDmgUrl: "https://github.com/vibeinging/Earpiece/releases/download/v0.2.0/Earpiece-0.2.0-intel-x86_64.dmg",
-    intelSizeText: "8.0 MB",
-    intelSha256: "338517281bc0a2b28274a3fbb4799726953ffcc9836fc9144ec3dcc0a16bbc42"
+    version: "v0.2.1",
+    dmgName: "Earpiece-0.2.1.dmg",
+    dmgUrl: "https://github.com/vibeinging/Earpiece/releases/download/v0.2.1/Earpiece-0.2.1.dmg",
+    sizeText: "23.0 MB",
+    sha256: "d8191ec46235ea70da2943932152e7e1b01f57d37f8e851769e94ba40b4ae4bc",
+    intelDmgName: "Earpiece-0.2.1-intel-x86_64.dmg",
+    intelDmgUrl: "https://github.com/vibeinging/Earpiece/releases/download/v0.2.1/Earpiece-0.2.1-intel-x86_64.dmg",
+    intelSizeText: "11.5 MB",
+    intelSha256: "042fb3371d9082c2466f8833c5a35437c1891933d657f354a734d59057487d1a"
   };
 
   let activeRelease = Object.assign({}, FALLBACK_RELEASE);
@@ -175,7 +175,7 @@
       },
       summary: {
         recording: false,
-        title: "通话挂断 30 秒 · 已离线转写并生成纪要与待办",
+        title: "通话挂断即刻封存 · 已离线转写并生成五段式纪要与待办",
         micText: "已落盘 · 16kHz AAC",
         sysText: "已分离 · 零串轨",
         lines: [

@@ -4,12 +4,12 @@ import type {
   EarpieceMeetingDetail as Detail, EarpieceMeetingSummaryItem as Meeting, EarpieceSearchHit as Hit,
   EarpieceTodoItem as Todo, EarpieceTranscriptSegment as Segment,
 } from '../types.ts'
-import { EarpieceRecorderBar } from './EarpieceFooterAction.tsx'
+import { EarpieceRecorderBar, useRecorderControl } from './EarpieceFooterAction.tsx'
 import { useOverview } from './EarpieceHeaderAction.tsx'
 import { PlaybackCapsule, type PlaybackRequest } from './PlaybackCapsule.tsx'
 import {
-  formatLivePrompt, formatMeetingMarkdown, formatMeetingPrompt, formatQuotesPrompt, formatTodoPrompt,
-  meetingRef, speakerClassKey, taskLine, type ComposeMeetingRef,
+  formatLivePrompt, formatMeetingMarkdown, formatMeetingPrompt, formatQuotesPrompt, formatSummarizePrompt, formatTodoPrompt,
+  meetingRef, plainSummaryPreview, speakerClassKey, taskLine, type ComposeMeetingRef,
 } from './compose.ts'
 import type { EarpieceKey } from './locales.ts'
 import type { EarpieceClient } from './rpc-client.ts'
@@ -184,8 +184,10 @@ function EmbeddedChat({ sessions, SessionProvider, renderSlot, useWorkspaces, us
 
 export function EarpieceWorkbench(props: EarpieceWorkbenchProps) {
   const { t, client, sessions, SessionProvider, renderSlot, publishPrompt, uiWorkspace, startSession } = props
-  const state = useOverview(client)
+  const [autoSummarizingKey, setAutoSummarizingKey] = useState<string>()
+  const state = useOverview(client, autoSummarizingKey !== undefined)
   const { data, revision, refresh, writing, readError, writeError } = state
+  const setup = useRecorderControl({ t, client, updateRecorder: state.updateRecorder })
   const [page, setPage] = useState<Page>('records')
   const [day, setDay] = useState<string>()
   const [selection, setSelection] = useState<number | 'live'>()
@@ -193,6 +195,7 @@ export function EarpieceWorkbench(props: EarpieceWorkbenchProps) {
   const [searching, setSearching] = useState(false)
   const [filter, setFilter] = useState<typeof filters[number]>('filterPending')
   const [task, setTask] = useState('')
+  const [noteText, setNoteText] = useState('')
   const [target, setTarget] = useState<Hit>()
   const [focus, setFocus] = useState<Focus>(null)
   const [chat, setChat] = useState(0)
@@ -202,16 +205,61 @@ export function EarpieceWorkbench(props: EarpieceWorkbenchProps) {
   const [detail, setDetail] = useState<Detail>()
   const [failed, setFailed] = useState(false)
   const playback = useRef(0)
+  const wasInCall = useRef(false)
+  const postCallPending = useRef(false)
+  const autoSummarized = useRef(new Set<string>())
   const today = dayKey(new Date())
   const meetings = data?.meetings ?? []
   const selectedDay = day ?? meetings[0]?.day ?? today
   const matching = meetings.filter(m => m.day === selectedDay && [m.title, m.summary, ...m.speakers, ...m.keyPoints]
     .some(text => text.toLowerCase().includes(query.trim().toLowerCase())))
+  const filtering = query.trim().length > 0
+  const substantive = filtering ? matching : matching.filter(m => !m.isNoiseSnippet)
+  const snippets = filtering ? [] : matching.filter(m => m.isNoiseSnippet)
   const live = data?.live.isLive && (selection === 'live' || (!matching.length && selectedDay === today && !query && selection === undefined))
-  const start = live ? undefined : typeof selection === 'number' ? selection : matching[0]?.conversationStartMs
+  const start = live ? undefined : typeof selection === 'number'
+    ? selection : (substantive[0] ?? matching[0])?.conversationStartMs
   const current = detail?.meeting.day === selectedDay && detail.meeting.conversationStartMs === start ? detail : undefined
   const embedded = !!(sessions && SessionProvider && renderSlot)
   const date = (key: string) => dateOf(key).toLocaleDateString(t('today') === '今天' ? 'zh-CN' : 'en-US', { month: 'short', day: 'numeric' })
+
+  useEffect(() => {
+    const rec = data?.recorder
+    const inCall = rec?.source === 'daemon' ? !!rec.activeMeetingName : !!data?.live.isLive
+    if (inCall) {
+      wasInCall.current = true
+    } else if (wasInCall.current) {
+      wasInCall.current = false
+      postCallPending.current = true
+    }
+    if (autoSummarizingKey) {
+      const done = meetings.some(m => `${m.day}:${m.conversationStartMs}` === autoSummarizingKey && !!m.summary)
+      if (done) setAutoSummarizingKey(undefined)
+    }
+    if (!embedded || !publishPrompt || !data?.allowTodoWrites) return
+    if (rec?.source !== 'daemon' || rec.externalAppRunning || (rec.pendingChunks ?? 0) > 0) return
+    const recentEnd = rec.lastCallEndedAtMs != null && Date.now() - rec.lastCallEndedAtMs < 90_000
+    if (!postCallPending.current && !recentEnd) return
+    const candidate = meetings.find(m =>
+      m.day === today && !m.summary && !m.keyPoints.length && !m.isNoiseSnippet
+      && m.segmentCount >= 2 && Date.now() - m.conversationEndMs < 180_000,
+    )
+    if (!candidate) return
+    const key = `${candidate.day}:${candidate.conversationStartMs}`
+    if (autoSummarized.current.has(key)) return
+    autoSummarized.current.add(key)
+    postCallPending.current = false
+    setAutoSummarizingKey(key)
+    setFocus(candidate)
+    setChat(v => v || 1)
+    publishPrompt(formatSummarizePrompt(candidate, t('summarizeDraft')), true)
+  }, [data, meetings, today, embedded, publishPrompt, autoSummarizingKey])
+
+  useEffect(() => {
+    if (!autoSummarizingKey) return
+    const timer = window.setTimeout(() => setAutoSummarizingKey(undefined), 90_000)
+    return () => window.clearTimeout(timer)
+  }, [autoSummarizingKey])
 
   useEffect(() => {
     function shortcut(e: KeyboardEvent) {
@@ -238,14 +286,23 @@ export function EarpieceWorkbench(props: EarpieceWorkbenchProps) {
   }, [client, selectedDay, start, revision, page])
 
   const retry = <button className={css.pill} onClick={() => { setPlayError(''); refresh() }}>{t('refresh')}</button>
-  if (!data?.installed) return <div className={css.studio}><div className={css.empty}>
+  if (!data?.installed && !data?.recorder.controllable) return <div className={css.studio}><div className={css.empty}>
     {data ? <>
-      <h2>{t('missing')}</h2><p>{t('guide')}</p>
+      <h2>{t('missing')}</h2><p>{t('standaloneGuide')}</p>
+      <div><button className={css.primary} disabled={setup.busy} onClick={() => setup.control({ action: 'install_daemon' })}>
+        {t(setup.busy ? 'installingEngine' : 'installEngine')}
+      </button></div>
+      {setup.error && <p role="alert" className={css.alert}>{setup.error}</p>}
       <a href={EARPIECE_RELEASE_URL} target="_blank" rel="noreferrer">{t('download')}</a>
       <a href={EARPIECE_HOMEPAGE_URL} target="_blank" rel="noreferrer">{t('homepage')}</a>{retry}
     </> : readError ? <>{t('error')} {retry}</> : t('loading')}
   </div></div>
 
+  const { controllable, externalAppRunning, micPermission, modelStatus, modelProgress } = data.recorder
+  const denied = micPermission === 'denied'
+  const needsAccess = denied || micPermission === 'undetermined'
+  const needsModel = modelStatus === 'missing' || modelStatus === 'error'
+  const downloading = modelStatus === 'downloading'
   const days = new Map<string, number>([[today, 0]])
   for (const m of meetings) days.set(m.day, (days.get(m.day) ?? 0) + m.conversationEndMs - m.conversationStartMs)
   const todos = data.todos.filter(todo => filter === 'filterAll' || todo.isDone === (filter === 'filterDone'))
@@ -324,13 +381,44 @@ export function EarpieceWorkbench(props: EarpieceWorkbenchProps) {
         <Copy t={t} text={formatMeetingMarkdown(m, todos)}/>
       </header>
       <section className={css.minutes}>
-        <strong><Icon name="spark"/>{t('aiMinutes')}</strong>
-        {m.summary && <p>{m.summary}</p>}
-        {!!m.keyPoints.length && <ul>{m.keyPoints.map((point, i) => <li key={i}>{point}</li>)}</ul>}
+        <div className={css.minutesHead}>
+          <strong><Icon name="spark"/>{t('aiMinutes')}</strong>
+          {(m.summary || m.keyPoints.length > 0) && <div className={css.minutesActions}>
+            <button className={css.quiet} onClick={() => ask(m, formatSummarizePrompt(m, t('summarizeDraft')), true)}>
+              {t('regenerateMinutes')}
+            </button>
+            {!readonly && <button className={css.closeBtn} aria-label={t('deleteMinutes')} title={t('deleteMinutes')}
+              disabled={disabled} onClick={() => void state.deleteSummary(m.day, m.conversationStartMs)}>×</button>}
+          </div>}
+        </div>
+        {autoSummarizingKey === `${m.day}:${m.conversationStartMs}` && <div className={css.autoBanner}>
+          <span>{t('autoSummarizing')}</span>
+          <button className={css.quiet} onClick={() => setPage('chat')}>{t('viewProgress')}</button>
+        </div>}
+        {!m.summary && !m.keyPoints.length && !todos.length && autoSummarizingKey !== `${m.day}:${m.conversationStartMs}` && <>
+          <p>{t('noMinutesYet')}</p>
+          <button className={css.primary} onClick={() => ask(m, formatSummarizePrompt(m, t('summarizeDraft')), true)}>
+            {t('generateMinutes')}
+          </button>
+        </>}
+        <MinutesBody summary={m.summary} keyPoints={m.keyPoints}/>
         {!!todos.length && <div className={css.inlineTodos}>{todos.map(todo => todoRow(todo, detail))}</div>}
       </section>
-      {!!notes.length && <section><h3>{t('notes')}</h3>{notes.map(note =>
-        <p key={note.id} ref={target?.kind === 'note' && target.id === String(note.id) ? reveal : undefined}>{note.text}</p>)}</section>}
+      {(notes.length > 0 || !readonly) && <section className={css.notesSection}>
+        <h3>{t('notes')}</h3>
+        {notes.map(note => <div className={css.noteRow} key={note.id}
+          ref={target?.kind === 'note' && target.id === String(note.id) ? reveal : undefined}>
+          <span>{note.text}</span>
+          {!readonly && <button className={css.closeBtn} aria-label={t('deleteNote')} disabled={disabled}
+            onClick={() => void state.deleteNote(note.id)}>×</button>}
+        </div>)}
+        {!readonly && <input className={css.noteInput} placeholder={t('addNotePlaceholder')} disabled={disabled}
+          value={noteText} onChange={e => setNoteText(e.target.value)}
+          onKeyDown={async e => {
+            if (e.key !== 'Enter' || e.nativeEvent.isComposing || !noteText.trim()) return
+            if (await state.addNote(noteText.trim(), m.day, m.conversationStartMs)) setNoteText('')
+          }}/>}
+      </section>}
       <details open key={target?.id}>
         <summary>{t('transcript')} · {segments.length} {t('sentences')} <small>{t('clickToPlay')}</small></summary>
         {segments.map(segment => {
@@ -364,6 +452,7 @@ export function EarpieceWorkbench(props: EarpieceWorkbenchProps) {
       <button className={css.search} onClick={() => setSearching(true)}><Icon name="search"/>{t('searchAll')}<kbd>⌘K</kbd></button>
       <nav>{(Object.keys(nav) as Page[]).map(key => <button key={key} aria-current={page === key}
         onClick={() => {
+          if (page === 'chat' && key !== 'chat') refresh()
           setPage(key)
           if (key === 'chat') setChat(value => value || 1)
         }}>
@@ -378,6 +467,29 @@ export function EarpieceWorkbench(props: EarpieceWorkbenchProps) {
         </button>)}
     </aside>
     <main className={style.main}>
+      {controllable && !externalAppRunning && (needsAccess || needsModel || downloading) &&
+        <div className={css.readiness}>
+          {needsAccess && <div>
+            <span>{t(denied ? 'micDenied' : 'needMicPermission')}</span>
+            <button className={css.primary} disabled={setup.busy} onClick={() => setup.control(denied
+              ? { action: 'authorize', openSettings: true }
+              : { action: 'authorize', includeSystemAudio: true })}>
+              {t(denied ? 'openSettings' : 'grantPermission')}
+            </button>
+          </div>}
+          {needsModel && <div>
+            <span>{t('needModel')}</span>
+            <button className={css.primary} disabled={setup.busy} onClick={() => setup.control({ action: 'install_model' })}>
+              {t('downloadModel')}
+            </button>
+          </div>}
+          {downloading && <div>
+            <span>{t('downloadingModel')}</span>
+            {modelProgress != null && <b>{Math.round(modelProgress * 100)}%</b>}
+            <progress aria-label={t('downloadingModel')} max={1} value={modelProgress ?? undefined}/>
+          </div>}
+          {setup.error && <div role="alert">{setup.error}</div>}
+        </div>}
       {(readError || writeError || playError) && <div role="alert" className={css.alert}>
         {playError || t(writeError ? 'writeError' : 'error')} {retry}
         {playError && <button onClick={() => setPlayError('')}>×</button>}
@@ -389,7 +501,7 @@ export function EarpieceWorkbench(props: EarpieceWorkbenchProps) {
             <button aria-label={t('prevDay')} onClick={() => step(-1)}>‹</button>
             <button aria-label={t('nextDay')} onClick={() => step(1)}>›</button>
           </header>
-          <small>{matching.length} {t('recordsCount')}</small>
+          <small>{(substantive.length || matching.length)} {t('recordsCount')}</small>
           <label className={css.search}><Icon name="search"/>
             <input type="search" placeholder={t('filterDay')} value={query}
               onChange={e => { setQuery(e.target.value); setSelection(undefined) }}/>
@@ -398,19 +510,38 @@ export function EarpieceWorkbench(props: EarpieceWorkbenchProps) {
             <strong>{t('liveCardTitle')}</strong>
             <span>{data.live.utterances.slice(-2).map(line => line.text).join(' ') || t('liveCardHint')}</span>
           </button>}
-          {matching.map(m => <button className={css.card} key={m.conversationStartMs} aria-current={m.conversationStartMs === start}
+          {substantive.map(m => <button className={css.card} key={m.conversationStartMs} aria-current={m.conversationStartMs === start}
             onClick={() => { setSelection(m.conversationStartMs); setTarget(undefined) }}>
             <div><strong>{m.title}</strong><time>{duration(m)}</time></div>
             <time>{clock.format(m.conversationStartMs)}</time>
             {m.pendingTodoCount > 0 && <b>{m.pendingTodoCount} {t('todoUnit')}</b>}
-            <span>{m.summary}</span>
+            <span>{plainSummaryPreview(m.summary, m.keyPoints)}</span>
           </button>)}
+          {snippets.length > 0 && <details className={css.snippets} open={snippets.some(s => s.conversationStartMs === start)}>
+            <summary>{t('noiseSnippets')} · {snippets.length}</summary>
+            {snippets.map(m => <button className={css.card} key={m.conversationStartMs} aria-current={m.conversationStartMs === start}
+              onClick={() => { setSelection(m.conversationStartMs); setTarget(undefined) }}>
+              <div><strong>{m.title}</strong><time>{duration(m)}</time></div>
+              <time>{clock.format(m.conversationStartMs)}</time>
+              <span>{plainSummaryPreview(m.summary, m.keyPoints)}</span>
+            </button>)}
+          </details>}
         </section>
         <section className={css.canvas} key={String(start)}>
+          {autoSummarizingKey && (!current || autoSummarizingKey !== `${current.meeting.day}:${current.meeting.conversationStartMs}`) && <div className={css.autoBanner}>
+            <span>{t('autoSummarizing')}</span>
+            <button className={css.quiet} onClick={() => setPage('chat')}>{t('viewProgress')}</button>
+          </div>}
           {live ? <article className={css.document}>
             <header className={css.hero}><h1>{t('liveCardTitle')}</h1>
               <button className={css.primary} onClick={() => ask('live', formatLivePrompt(data.live.utterances.slice(-10), t('liveDraft') + '\n' + t('safety')))}>
                 <Icon name="spark"/>{t('askAi')}</button></header>
+            {!readonly && <input className={css.noteInput} placeholder={t('addNotePlaceholder')} disabled={disabled}
+              value={noteText} onChange={e => setNoteText(e.target.value)}
+              onKeyDown={async e => {
+                if (e.key !== 'Enter' || e.nativeEvent.isComposing || !noteText.trim()) return
+                if (await state.addNote(noteText.trim(), today, null)) setNoteText('')
+              }}/>}
             {!data.live.utterances.length && t('emptyLive')}
             {data.live.utterances.map((line, i) => <div className={css.speech} key={i}>
               <time>{stamp.format(line.startMs)}</time><Speaker name={line.speakerLabel || t(line.track === 'me' ? 'me' : 'peer')}/>
@@ -484,6 +615,74 @@ export function EarpieceWorkbench(props: EarpieceWorkbenchProps) {
       }} onNext={play}/>
     </main>
     {searching && <Search t={t} client={client} close={() => setSearching(false)} select={select}/>}
+  </div>
+}
+
+function renderInlineBold(text: string): ReactNode[] {
+  return text.split(/(\*\*[^*]+\*\*)/g).filter(Boolean).map((part, i) =>
+    part.startsWith('**') && part.endsWith('**') && part.length > 4
+      ? <strong key={i}>{part.slice(2, -2)}</strong>
+      : part,
+  )
+}
+
+function MinutesBody({ summary, keyPoints }: { summary: string, keyPoints: readonly string[] }) {
+  const clean = summary.trim()
+  const structured = /(?:^|\n)(?:#{2,4}\s+|-\s+)/.test(clean)
+  if (!structured) {
+    return <>
+      {clean && <p>{clean}</p>}
+      {!!keyPoints.length && <ul>{keyPoints.map((point, i) => <li key={i}>{renderInlineBold(point)}</li>)}</ul>}
+    </>
+  }
+
+  type ListEntry = { text: string, children: string[] }
+  type Block = { kind: 'heading', text: string } | { kind: 'paragraph', text: string } | { kind: 'list', items: ListEntry[] }
+  const blocks: Block[] = []
+  let activeList: ListEntry[] | null = null
+
+  const flushList = () => {
+    if (activeList && activeList.length) blocks.push({ kind: 'list', items: activeList })
+    activeList = null
+  }
+
+  for (const raw of clean.replace(/\r\n/g, '\n').split('\n')) {
+    const trimmed = raw.trim()
+    if (!trimmed) {
+      flushList()
+      continue
+    }
+    const heading = trimmed.match(/^#{2,4}\s+(.+)$/)
+    if (heading) {
+      flushList()
+      blocks.push({ kind: 'heading', text: heading[1]!.replace(/[：:]\s*$/, '') })
+      continue
+    }
+    const item = raw.match(/^(\s*)(?:[-*•◦]|\d+[.)])\s+(.+)$/)
+    if (item) {
+      const indent = item[1]!.replace(/\t/g, '  ').length
+      const text = item[2]!.trim()
+      if (!activeList) activeList = []
+      if (indent >= 2 && activeList.length > 0) activeList[activeList.length - 1]!.children.push(text)
+      else activeList.push({ text, children: [] })
+      continue
+    }
+    flushList()
+    blocks.push({ kind: 'paragraph', text: trimmed })
+  }
+  flushList()
+
+  return <div className={css.minutesBody}>
+    {blocks.map((block, idx) => {
+      if (block.kind === 'heading') return <h4 key={idx}>{block.text}</h4>
+      if (block.kind === 'paragraph') return <p key={idx}>{renderInlineBold(block.text)}</p>
+      return <ul key={idx}>
+        {block.items.map((entry, i) => <li key={i}>
+          {renderInlineBold(entry.text)}
+          {!!entry.children.length && <ul>{entry.children.map((child, j) => <li key={j}>{renderInlineBold(child)}</li>)}</ul>}
+        </li>)}
+      </ul>
+    })}
   </div>
 }
 

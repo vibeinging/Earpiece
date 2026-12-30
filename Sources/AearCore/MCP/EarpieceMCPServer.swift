@@ -15,7 +15,7 @@ public final class EarpieceMCPServer: Sendable {
     public init(
         tools: [any PiAgentTool],
         serverName: String = "earpiece",
-        serverVersion: String = "0.2.0"
+        serverVersion: String = "0.2.1"
     ) {
         self.tools = tools
         self.serverName = serverName
@@ -26,7 +26,7 @@ public final class EarpieceMCPServer: Sendable {
     public static func makeDefault(
         store: Store,
         liveSnapshotURL: URL? = nil,
-        serverVersion: String = "0.2.0"
+        serverVersion: String = "0.2.1"
     ) -> EarpieceMCPServer {
         EarpieceMCPServer(
             tools: PiAgentToolRegistry.mcpTools(store: store, liveSnapshotURL: liveSnapshotURL),

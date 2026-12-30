@@ -828,6 +828,16 @@ impl Store {
     pub fn delete_note(&self, id: i64) -> Result<()> {
         self.execute("DELETE FROM notes WHERE id=?", [id])
     }
+    pub fn delete_summary(&self, day: &str, conversation_start_ms: i64) -> Result<bool> {
+        let db = self.db.lock();
+        let affected = db
+            .execute(
+                "DELETE FROM conversation_summaries WHERE day=? AND conversationStartMS=?",
+                params![day, conversation_start_ms],
+            )
+            .map_err(sql)?;
+        Ok(affected > 0)
+    }
     pub fn save_summary(&self, summary_record: &ConversationSummaryRecord) -> Result<()> {
         self.transaction(|db| {
             let mut s = summary_record.clone();

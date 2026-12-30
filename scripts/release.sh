@@ -71,6 +71,15 @@ fi
 xcodebuild "${build_args[@]}" build >/dev/null
 
 BUILT_APP="$ROOT/build/DerivedDataRelease/Build/Products/Release/Earpiece.app"
+typeset -a cli_slices
+cli_slices=()
+for arch in arm64 x86_64; do
+  swift build -c release --arch "$arch" --product aearctl
+  cli_slices+=("$(swift build -c release --arch "$arch" --show-bin-path)/aearctl")
+done
+lipo -create "${cli_slices[@]}" -output "$BUILT_APP/Contents/MacOS/aearctl"
+lipo "$BUILT_APP/Contents/MacOS/aearctl" -verify_arch arm64 x86_64
+
 BUILT_ARCHS="$(lipo -archs "$BUILT_APP/Contents/MacOS/Earpiece")"
 echo "==> 编译完成，主程序架构: $BUILT_ARCHS"
 if [[ "$BUILT_ARCHS" != *"x86_64"* || "$BUILT_ARCHS" != *"arm64"* ]]; then
@@ -125,6 +134,9 @@ sign_and_package_dmg() {
   done
   codesign --force --options runtime --timestamp \
     --entitlements "$ENTITLEMENTS" \
+    --sign "$IDENTITY" "$work_app/Contents/MacOS/aearctl"
+  codesign --force --options runtime --timestamp \
+    --entitlements "$ENTITLEMENTS" \
     --sign "$IDENTITY" "$work_app"
 
   codesign --verify --deep --strict --verbose=2 "$work_app"
@@ -172,12 +184,28 @@ sign_and_package_dmg "$BUILT_APP" "$DMG_NAME" "" "$APP"
 typeset -a release_assets
 release_assets=("$DMG" "$SHA_FILE")
 
+DAEMON_ARM64_NAME="earpiece-daemon-darwin-arm64.tar.gz"
+DAEMON_ARM64_TAR="$DIST_DIR/$DAEMON_ARM64_NAME"
+rm -f "$DAEMON_ARM64_TAR" "${DAEMON_ARM64_TAR}.sha256"
+COPYFILE_DISABLE=1 tar -czf "$DAEMON_ARM64_TAR" -C "$APP/Contents/MacOS" aearctl
+(cd "$DIST_DIR" && shasum -a 256 "$DAEMON_ARM64_NAME" > "${DAEMON_ARM64_NAME}.sha256")
+release_assets+=("$DAEMON_ARM64_TAR" "${DAEMON_ARM64_TAR}.sha256")
+
 if [[ "$ALSO_INTEL" -eq 1 ]]; then
   INTEL_DMG_NAME="Earpiece-${VERSION}-intel-x86_64.dmg"
   INTEL_DMG="$DIST_DIR/$INTEL_DMG_NAME"
   INTEL_SHA="${INTEL_DMG}.sha256"
-  sign_and_package_dmg "$BUILT_APP" "$INTEL_DMG_NAME" "x86_64" ""
+  INTEL_APP="$DIST_DIR/.intel-Earpiece.app"
+  sign_and_package_dmg "$BUILT_APP" "$INTEL_DMG_NAME" "x86_64" "$INTEL_APP"
   release_assets+=("$INTEL_DMG" "$INTEL_SHA")
+
+  DAEMON_X64_NAME="earpiece-daemon-darwin-x64.tar.gz"
+  DAEMON_X64_TAR="$DIST_DIR/$DAEMON_X64_NAME"
+  rm -f "$DAEMON_X64_TAR" "${DAEMON_X64_TAR}.sha256"
+  COPYFILE_DISABLE=1 tar -czf "$DAEMON_X64_TAR" -C "$INTEL_APP/Contents/MacOS" aearctl
+  rm -rf "$INTEL_APP"
+  (cd "$DIST_DIR" && shasum -a 256 "$DAEMON_X64_NAME" > "${DAEMON_X64_NAME}.sha256")
+  release_assets+=("$DAEMON_X64_TAR" "${DAEMON_X64_TAR}.sha256")
 fi
 
 if [[ "$NOTARIZE" -ne 1 ]]; then

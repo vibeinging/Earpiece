@@ -224,6 +224,18 @@ struct TranscriptTimelineView: View {
             if transcript.readiness != .ready {
                 ReadinessBanner(transcript: transcript)
             }
+            if transcript.isGeneratingAutoSummary {
+                HStack(spacing: 10) {
+                    ProgressView().controlSize(.small)
+                    Text("会议已结束，正在自动生成会议总结与待办…")
+                        .font(AearFont.calloutMedium)
+                        .foregroundStyle(AearTheme.ceruleanInk(scheme))
+                    Spacer()
+                }
+                .padding(.horizontal, 38)
+                .padding(.vertical, 9)
+                .background(AearTheme.ceruleanTintFill(scheme).opacity(0.8))
+            }
             if let autoSummary = transcript.recentAutoSummaryBanner {
                 autoSummaryBanner(autoSummary)
             }
@@ -527,10 +539,6 @@ private struct ConversationDetailPane: View {
         meta.conversation.segments.first?.day ?? transcript.day
     }
 
-    private var isPinnedToPrep: Bool {
-        copilot.isConversationPinned(day: conversationDay, conversationStartMS: meta.conversation.startMS)
-    }
-
     private var hasTranslation: Bool {
         meta.conversation.segments.contains {
             ($0.translatedText?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
@@ -630,31 +638,6 @@ private struct ConversationDetailPane: View {
             }
 
             Spacer(minLength: 10)
-
-            // Primary Tahoe pill action: 加入备战
-            Button {
-                copilot.togglePinConversationToActiveProfile(
-                    day: conversationDay,
-                    conversationStartMS: meta.conversation.startMS,
-                    title: meta.displayTitle
-                )
-            } label: {
-                HStack(spacing: 5) {
-                    Image(systemName: isPinnedToPrep ? "checkmark" : "sparkles")
-                        .font(.system(size: 11.5, weight: .semibold))
-                    Text(isPinnedToPrep ? "已加入备战" : "加入备战")
-                        .font(.system(size: 12.5, weight: .medium))
-                }
-                .foregroundStyle(isPinnedToPrep ? AearTheme.pineGreenInk(scheme) : AearTheme.neutralPillInk(scheme))
-                .padding(.horizontal, 11)
-                .padding(.vertical, 5.5)
-                .background(
-                    isPinnedToPrep ? AearTheme.pineGreenTintFill(scheme) : AearTheme.subtleFill(scheme),
-                    in: Capsule()
-                )
-            }
-            .buttonStyle(.plain)
-            .help(isPinnedToPrep ? "已关联到当前会前备战预设，点击移出" : "把这场会议加入副驾的会前备战知识库")
 
             // Ask built-in Mini-Pi Agent about this meeting
             if let onAskAI {
@@ -840,7 +823,7 @@ private struct ConversationDetailPane: View {
                 Image(systemName: "sparkles")
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(AearTheme.cerulean)
-                Text("还没有为这场记录提取核心结论与待办")
+                Text("还没有为这场记录整理会议纪要与待办")
                     .font(AearFont.callout)
                     .foregroundStyle(AearTheme.secondaryInk(scheme))
                 Spacer()
@@ -866,12 +849,23 @@ private struct ConversationDetailPane: View {
             sectionDivider
 
             HStack(spacing: 8) {
-                Text("核心结论")
+                Text(summary.hasStructuredMarkdown ? "会议纪要" : "核心结论")
                     .font(AearFont.sectionTitle)
                 Text(summary.model)
                     .font(AearFont.meta)
                     .foregroundStyle(AearTheme.secondaryInk(scheme).opacity(0.75))
                 Spacer()
+
+                Button {
+                    transcript.summarizeConversation(meta.conversation)
+                } label: {
+                    Label(isSummarizing ? "生成中…" : "重新生成", systemImage: "arrow.clockwise")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(AearTheme.secondaryInk(scheme))
+                }
+                .buttonStyle(.plain)
+                .disabled(isSummarizing)
+                .help("按五段式会议纪要规范重新整理")
 
                 Button {
                     copyText(TranscriptController.formatSummaryText(
@@ -904,31 +898,9 @@ private struct ConversationDetailPane: View {
             }
             .padding(.top, 16)
 
-            if !summary.summary.isEmpty {
-                Text(summary.summary)
-                    .font(AearFont.body)
-                    .foregroundStyle(.primary)
-                    .lineSpacing(5)
-                    .textSelection(.enabled)
-            }
-
-            if !summary.keyPoints.isEmpty {
-                VStack(alignment: .leading, spacing: 6) {
-                    ForEach(summary.keyPoints, id: \.self) { point in
-                        HStack(alignment: .firstTextBaseline, spacing: 8) {
-                            Circle()
-                                .fill(AearTheme.cerulean.opacity(0.65))
-                                .frame(width: 4.5, height: 4.5)
-                                .offset(y: -2)
-                            Text(point)
-                                .font(AearFont.callout)
-                                .foregroundStyle(AearTheme.secondaryInk(scheme))
-                                .lineSpacing(4)
-                                .textSelection(.enabled)
-                        }
-                    }
-                }
-                .padding(.top, 2)
+            let bodyMarkdown = summary.renderedMarkdown
+            if !bodyMarkdown.isEmpty {
+                MarkdownMessageView(text: bodyMarkdown, compact: false)
             }
         }
     }

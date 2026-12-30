@@ -179,6 +179,157 @@ final class LLMClientTests: AearTestCase {
         XCTAssertNil(transport.requests.first?.value(forHTTPHeaderField: "Authorization"))
     }
 
+    func testSummarizeConversationHandlesThinkBlockStringLineAndOmittedArrays() async throws {
+        let day = "2026-12-30"
+        let start = ms(hour: 20, minute: 38, day: day)
+        let seg1 = SegmentRecord(
+            id: 201, chunkID: 10, startMS: start + 1_000, endMS: start + 4_000, day: day,
+            text: "发版前把防窥屏缩放改好", speakerID: "spk_self", speakerLabel: "我"
+        )
+        let seg2 = SegmentRecord(
+            id: 202, chunkID: 10, startMS: start + 6_000, endMS: start + 9_000, day: day,
+            text: "好的，今晚验收", speakerLabel: "对方"
+        )
+        let conv = Conversation(startMS: seg1.startMS, endMS: seg2.endMS, segments: [seg1, seg2])
+
+        let responseBody = try chatCompletionJSON("""
+        <think>
+        先分析一下对话内容，里面提到 {防窥屏} 和验收时间。
+        </think>
+        ```json
+        {
+          "title": "防窥屏缩放与验收确认",
+          "summary": "确认发版前完成防窥屏缩放调整并在今晚验收。",
+          "actionItems": [
+            {"owner": "我", "task": "完成防窥屏缩放调整", "line": "#1"},
+            {"owner": "对方", "task": "今晚完成验收", "line": "[#2]"}
+          ]
+        }
+        ```
+        """)
+        let transport = MockTransport { _ in (responseBody, 200) }
+        let settings = LLMSettings(enabled: true, preset: .ollama)
+
+        let draft = try await LLMClient.summarizeConversation(
+            conv,
+            settings: settings,
+            apiKey: nil,
+            transport: transport
+        )
+
+        XCTAssertEqual(draft.title, "防窥屏缩放与验收确认")
+        XCTAssertTrue(draft.keyPoints.isEmpty)
+        XCTAssertEqual(draft.actionItems.count, 2)
+        XCTAssertEqual(draft.actionItems[0].segmentID, 201)
+        XCTAssertEqual(draft.actionItems[0].timeMS, seg1.startMS)
+        XCTAssertEqual(draft.actionItems[1].segmentID, 202)
+        XCTAssertEqual(draft.actionItems[1].timeMS, seg2.startMS)
+
+        // Omitting both keyPoints and actionItems (or null) must also succeed when title/summary exist.
+        let minimalBody = try chatCompletionJSON("""
+        {"title": "简短同步", "summary": "确认无新增待办。", "actionItems": null}
+        """)
+        let minimalTransport = MockTransport { _ in (minimalBody, 200) }
+        let minimalDraft = try await LLMClient.summarizeConversation(
+            conv,
+            settings: settings,
+            apiKey: nil,
+            transport: minimalTransport
+        )
+        XCTAssertEqual(minimalDraft.title, "简短同步")
+        XCTAssertTrue(minimalDraft.keyPoints.isEmpty)
+        XCTAssertTrue(minimalDraft.actionItems.isEmpty)
+    }
+
+    func testSummarizeConversationAssemblesTencentFiveSectionMarkdownAndPlainPreview() async throws {
+        let day = "2026-12-30"
+        let start = ms(hour: 20, minute: 38, day: day)
+        let seg1 = SegmentRecord(
+            id: 301, chunkID: 12, startMS: start + 1_000, endMS: start + 5_000, day: day,
+            text: "先把 H5 网页样式上线，再核对素材", speakerID: "spk_self", speakerLabel: "我"
+        )
+        let seg2 = SegmentRecord(
+            id: 302, chunkID: 12, startMS: start + 7_000, endMS: start + 11_000, day: day,
+            text: "按第一章123加结语单页排布，不拆跳转页", speakerLabel: "对方"
+        )
+        let conv = Conversation(startMS: seg1.startMS, endMS: seg2.endMS, segments: [seg1, seg2])
+
+        let responseBody = try chatCompletionJSON("""
+        {
+          "title": "H5 网站样式上线与布局对齐",
+          "conclusions": [
+            "- 产研侧优先完成 H5 网站框架样式并先行上线，**不等待文案全部定稿**，上线后再逐项核对素材。",
+            "对外落地页沿用参考站单页纵向排布，不拆二级跳转页以避免增加点击漏斗。"
+          ],
+          "sections": [
+            {
+              "heading": "核心现状与问题梳理：",
+              "groups": [
+                {
+                  "category": "**内容定稿进度受限**",
+                  "items": [
+                    "**商业化案例仍在修订**：第三章商业化案例尚未最终定稿，后续大段冗余内容将整体精简删除。"
+                  ]
+                }
+              ]
+            },
+            {
+              "heading": "解决方案与推进共识",
+              "groups": [
+                {
+                  "category": "页面结构排布共识",
+                  "items": [
+                    "单页纵向章节排布：按对外文档第一章各小节与结语从上至下同页呈现，确保阅读连贯性。"
+                  ]
+                }
+              ]
+            }
+          ],
+          "actionItems": [
+            {"owner": "我", "task": "完成H5框架样式上线：优先开发并上线网站基础框架，便于后续逐项替换定稿内容", "line": 1}
+          ]
+        }
+        """)
+        let transport = MockTransport { _ in (responseBody, 200) }
+        let settings = LLMSettings(enabled: true, preset: .ollama)
+
+        let draft = try await LLMClient.summarizeConversation(
+            conv,
+            settings: settings,
+            apiKey: nil,
+            transport: transport
+        )
+
+        XCTAssertEqual(draft.title, "H5 网站样式上线与布局对齐")
+        XCTAssertTrue(draft.keyPoints.isEmpty)
+        XCTAssertTrue(draft.summary.hasPrefix("### 核心结论\n- 产研侧优先完成 H5 网站框架样式"))
+        XCTAssertTrue(draft.summary.contains("### 核心现状与问题梳理\n- **内容定稿进度受限**\n  - 商业化案例仍在修订："))
+        XCTAssertFalse(draft.summary.contains("### 核心现状与问题梳理："))
+        XCTAssertFalse(draft.summary.contains("****"))
+        XCTAssertFalse(draft.summary.contains("**商业化案例仍在修订**："))
+        XCTAssertEqual(draft.actionItems.count, 1)
+        XCTAssertEqual(draft.actionItems[0].owner, "我")
+        XCTAssertEqual(draft.actionItems[0].segmentID, 301)
+
+        let record = ConversationSummaryRecord(
+            day: day,
+            conversationStartMS: conv.startMS,
+            conversationEndMS: conv.endMS,
+            title: draft.title,
+            summary: draft.summary,
+            keyPoints: draft.keyPoints,
+            actionItems: draft.actionItems,
+            model: "deepseek-flash"
+        )
+        XCTAssertTrue(record.hasStructuredMarkdown)
+        XCTAssertEqual(record.renderedMarkdown, draft.summary)
+        let preview = record.plainPreviewText
+        XCTAssertTrue(preview.hasPrefix("产研侧优先完成 H5 网站框架样式并先行上线，不等待文案全部定稿"))
+        XCTAssertFalse(preview.contains("###"))
+        XCTAssertFalse(preview.contains("**"))
+        XCTAssertFalse(preview.contains("内容定稿进度受限"))
+    }
+
     func testLongConversationUsesTwoStageChunkedSummarizationAndPreservesGlobalLineAnchors() async throws {
         let day = "2026-12-14"
         let start = ms(hour: 10, minute: 0, day: day)

@@ -14,8 +14,8 @@ settings:
     # 钥匙串里是统一的 Apple Development 证书，xcodegen 的默认值仍指向旧的 Mac Development。
     CODE_SIGN_IDENTITY: "Apple Development"
     DEVELOPMENT_TEAM: ""
-    MARKETING_VERSION: "0.2.0"
-    CURRENT_PROJECT_VERSION: "7"
+    MARKETING_VERSION: "0.2.1"
+    CURRENT_PROJECT_VERSION: "8"
 targets:
   Earpiece:
     type: application

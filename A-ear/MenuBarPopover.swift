@@ -329,8 +329,9 @@ struct MenuBarPopover: View {
                         .foregroundStyle(.primary)
                         .lineLimit(1)
 
-                    if !summary.summary.isEmpty {
-                        Text(summary.summary)
+                    let preview = summary.plainPreviewText
+                    if !preview.isEmpty {
+                        Text(preview)
                             .font(AearFont.meta)
                             .foregroundStyle(.secondary)
                             .lineLimit(2)

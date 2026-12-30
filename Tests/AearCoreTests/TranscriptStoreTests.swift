@@ -190,6 +190,65 @@ final class ConversationGrouperTests: AearTestCase {
         XCTAssertFalse(ConversationGrouper.isReadyForAutoSummary(conv, nowMS: afterOneMin, isCallCurrentlyActive: true))
         // Call hung up -> summarize promptly after 1-min grace.
         XCTAssertTrue(ConversationGrouper.isReadyForAutoSummary(conv, nowMS: afterOneMin, isCallCurrentlyActive: false))
+
+        // Immediately after call hang-up, skip postMeetingGraceMS and allow short 2-sentence calls.
+        let shortCall = Conversation(
+            startMS: callSegs[0].startMS,
+            endMS: callSegs[1].endMS,
+            segments: Array(callSegs.prefix(2))
+        )
+        let twoSecondsAfterEnd = shortCall.endMS + 2_000
+        XCTAssertFalse(
+            ConversationGrouper.isReadyForAutoSummary(
+                shortCall,
+                nowMS: twoSecondsAfterEnd,
+                isCallCurrentlyActive: false
+            )
+        )
+        XCTAssertTrue(
+            ConversationGrouper.isReadyForAutoSummary(
+                shortCall,
+                nowMS: twoSecondsAfterEnd,
+                isCallCurrentlyActive: false,
+                immediateAfterCallEnd: true
+            )
+        )
+        XCTAssertFalse(
+            ConversationGrouper.isReadyForAutoSummary(
+                shortCall,
+                nowMS: twoSecondsAfterEnd,
+                isCallCurrentlyActive: true,
+                immediateAfterCallEnd: true
+            )
+        )
+    }
+
+    func testBackToBackCallsSplitOnNewCallDetectionEventWithinFiveMinutes() {
+        // Call 1 (腾讯会议): 20:29:17 – 20:37:01 (continuous call with <5min gaps between sentences)
+        let call1Start = ms(hour: 20, minute: 29, day: "2026-12-30") + 17_000
+        let call1Mid = ms(hour: 20, minute: 33, day: "2026-12-30") + 10_000
+        let call1End = ms(hour: 20, minute: 37, day: "2026-12-30") + 1_000
+        // Call 2 (微信通话): 20:38:21 – 20:44:00 (only 80s gap from call 1!)
+        let call2Event = ms(hour: 20, minute: 38, day: "2026-12-30") + 21_000
+        let call2SegStart = call2Event + 2_000
+
+        let segs = [
+            SegmentRecord(id: 1, chunkID: 101, startMS: call1Start, endMS: call1Start + 4_000, day: "2026-12-30", text: "腾讯会议开始了", speakerLabel: "对方"),
+            SegmentRecord(id: 2, chunkID: 101, startMS: call1Mid, endMS: call1Mid + 4_000, day: "2026-12-30", text: "我们看下方案细节", speakerLabel: "我"),
+            SegmentRecord(id: 3, chunkID: 101, startMS: call1End - 4_000, endMS: call1End, day: "2026-12-30", text: "好先这样拜拜", speakerLabel: "我"),
+            SegmentRecord(id: 4, chunkID: 102, startMS: call2SegStart, endMS: call2SegStart + 4_000, day: "2026-12-30", text: "微信语音接通了吗", speakerLabel: "我"),
+            SegmentRecord(id: 5, chunkID: 102, startMS: call2SegStart + 8_000, endMS: call2SegStart + 12_000, day: "2026-12-30", text: "接通了说事吧", speakerLabel: "对方"),
+        ]
+
+        let callChunkIDs: Set<Int64> = [101, 102]
+        let split = ConversationGrouper.group(
+            segs,
+            callChunkIDs: callChunkIDs,
+            callEventTimesMS: [call1Start, call2Event]
+        )
+        XCTAssertEqual(split.count, 2)
+        XCTAssertEqual(split[0].segments.map(\.id), [1, 2, 3])
+        XCTAssertEqual(split[1].segments.map(\.id), [4, 5])
     }
 
     func testAutoSummarySkipsAmbientBystanderChatterWhenSelfVoiceprintEnrolled() {

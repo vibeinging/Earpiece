@@ -1,7 +1,7 @@
 {
   "name": "@vibeinging/dsh-earpiece",
   "description": "Local meeting memory, live transcript, and todo bridge connecting Earpiece (Mac/Windows) to DeepSeek Harness (DSH)",
-  "version": "0.1.0",
+  "version": "0.2.1",
   "publishConfig": {
     "access": "public",
     "registry": "https://registry.npmjs.org/"

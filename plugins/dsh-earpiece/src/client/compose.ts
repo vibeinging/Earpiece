@@ -34,6 +34,10 @@ export function formatMeetingPrompt(meeting: ComposeMeetingRef, instruction = zh
   return instruction + '\n\n' + meetingRef(meeting)
 }
 
+export function formatSummarizePrompt({ day, conversationStartMs }: ComposeMeetingRef, instruction = zh.summarizeDraft): string {
+  return instruction + '\n\n' + JSON.stringify({ day, conversationStartMs })
+}
+
 export function formatQuotesPrompt(meeting: ComposeMeetingRef, quotes: EarpieceTranscriptSegment[]): string {
   return [meetingRef(meeting), ...quotes.map(quoteLine)].join('\n\n')
 }
@@ -60,14 +64,30 @@ type MarkdownMeeting = ComposeMeetingRef & {
   speakers: readonly string[]
 }
 
+export function plainSummaryPreview(summary: string, keyPoints: readonly string[] = []): string {
+  const parts: string[] = []
+  for (const raw of summary.replace(/\r\n/g, '\n').split('\n')) {
+    let line = raw.trim()
+    if (!line || line.startsWith('#')) continue
+    line = line.replace(/^(?:[-*•◦]\s+|\d+[.、)]\s+)/, '').trim()
+    if (line.startsWith('**') && line.endsWith('**') && !line.includes('：') && !line.includes(':')) continue
+    line = line.replace(/\*\*/g, '').replace(/`/g, '').trim()
+    if (line) parts.push(line)
+  }
+  if (parts.length) return parts.join(' ')
+  return keyPoints.map(p => p.trim()).filter(Boolean).join(' · ')
+}
+
 export function formatMeetingMarkdown(meeting: MarkdownMeeting, todos: readonly EarpieceTodoItem[]): string {
   const { title, day, conversationStartMs, conversationEndMs, summary, speakers, keyPoints } = meeting
+  const structured = /(?:^|\n)#{2,3}\s+/.test(summary.trim())
+  const todoBlock = todos.length ? (structured ? '## 待办\n' : '') + todos.map(taskLine).join('\n') : ''
   return [
     '# ' + title,
     [day, clock.format(conversationStartMs) + ' – ' + clock.format(conversationEndMs), ...speakers].join(' · '),
     summary,
-    keyPoints.map(point => '- ' + point).join('\n'),
-    todos.map(taskLine).join('\n'),
+    structured ? '' : keyPoints.map(point => '- ' + point).join('\n'),
+    todoBlock,
   ].filter(Boolean).join('\n\n')
 }
 

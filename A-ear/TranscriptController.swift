@@ -317,6 +317,7 @@ final class TranscriptController: ObservableObject {
     @Published private(set) var isSyncing = false
     @Published private(set) var syncStatusMessage: String?
     @Published private(set) var linkBanner: LinkBanner?
+    @Published private(set) var isGeneratingAutoSummary = false
     @Published private(set) var recentAutoSummaryBanner: ConversationSummaryRecord?
     /// Isolated live utterances from the chunk currently being recorded (replaced once sealed).
     let live = LiveTranscriptState()
@@ -345,6 +346,7 @@ final class TranscriptController: ObservableObject {
     var currentStore: Store { store }
     var databaseStore: Store { store }
     private let callActiveBox = CallActiveBox()
+    private let pendingPostCallSummary = PostCallFlag()
     private let autoSummaryAttempts = AutoSummaryAttemptTracker()
     private let log: @MainActor (EventKind, String) -> Void
     private var run: Task<Void, Never>?
@@ -357,6 +359,7 @@ final class TranscriptController: ObservableObject {
     private var bannerDismissWork: DispatchWorkItem?
     private var autoSummaryDismissWork: DispatchWorkItem?
     private var callEndedSummaryWork: DispatchWorkItem?
+    private var callEndedBackupSummaryWork: DispatchWorkItem?
     private var autoSummaryTimer: Timer?
     private var isCheckingAutoSummaries = false
     private var floatingTodoPanel: FloatingTodoPanelController?
@@ -674,7 +677,13 @@ final class TranscriptController: ObservableObject {
                 chunks: dayChunks,
                 callEventTimesMS: callEvents
             )
-            let convs = ConversationGrouper.group(segments, windows: windows, callChunkIDs: callChunkIDs, chunkOrigins: chunkOrigins)
+            let convs = ConversationGrouper.group(
+                segments,
+                windows: windows,
+                callChunkIDs: callChunkIDs,
+                chunkOrigins: chunkOrigins,
+                callEventTimesMS: callEvents
+            )
             let items = Self.buildConversationItems(
                 conversations: convs,
                 chunkDevices: chunkDevices,
@@ -786,7 +795,7 @@ final class TranscriptController: ObservableObject {
             }
 
             let preview: String
-            if let summaryBody = summary?.summary.trimmingCharacters(in: .whitespacesAndNewlines), !summaryBody.isEmpty {
+            if let summaryBody = summary?.plainPreviewText, !summaryBody.isEmpty {
                 preview = summaryBody
             } else {
                 let joined = conversation.segments.prefix(3)
@@ -1308,6 +1317,27 @@ final class TranscriptController: ObservableObject {
     ) -> String {
         let startClock = String(DayTime.clockString(forMS: startMS).prefix(5))
         let endClock = String(DayTime.clockString(forMS: endMS).prefix(5))
+        if summary.hasStructuredMarkdown {
+            var sections: [String] = []
+            sections.append("# \(title)（\(day) \(startClock)–\(endClock)）")
+            let body = summary.renderedMarkdown
+            if !body.isEmpty {
+                sections.append(body)
+            }
+            if !summary.actionItems.isEmpty {
+                let todoLines = summary.actionItems.map { item -> String in
+                    let mark = item.isDone ? "x" : " "
+                    return "- [\(mark)] \(item.task)"
+                }.joined(separator: "\n")
+                sections.append("## 待办\n\(todoLines)")
+            }
+            if !notes.isEmpty {
+                let noteLines = notes.map { "- \($0.text)" }.joined(separator: "\n")
+                sections.append("## 我的速记\n\(noteLines)")
+            }
+            return sections.joined(separator: "\n\n")
+        }
+
         var sections: [String] = []
         sections.append("📋 \(title)（\(day) \(startClock)–\(endClock)）")
 
@@ -1472,6 +1502,11 @@ final class TranscriptController: ObservableObject {
     }
 
     func setCallLiveCaptionActive(_ active: Bool) {
+        if active {
+            pendingPostCallSummary.set(false)
+            callEndedSummaryWork?.cancel()
+            callEndedBackupSummaryWork?.cancel()
+        }
         guard isCallLiveActive != active else { return }
         isCallLiveActive = active
         reconcileLiveTranscriber()
@@ -1849,17 +1884,27 @@ final class TranscriptController: ObservableObject {
     }
 
     func handleCallEnded() {
+        pendingPostCallSummary.set(true)
         if failed > 0 {
             retryFailed()
         } else {
             kick()
         }
         callEndedSummaryWork?.cancel()
-        let work = DispatchWorkItem { [weak self] in
+        callEndedBackupSummaryWork?.cancel()
+
+        let primary = DispatchWorkItem { [weak self] in
             self?.checkSettledConversationsForAutoSummary()
         }
-        callEndedSummaryWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 33, execute: work)
+        callEndedSummaryWork = primary
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3, execute: primary)
+
+        let backup = DispatchWorkItem { [weak self] in
+            guard let self, self.pendingPostCallSummary.get() else { return }
+            self.checkSettledConversationsForAutoSummary(clearPostCallWhenIdle: true)
+        }
+        callEndedBackupSummaryWork = backup
+        DispatchQueue.main.asyncAfter(deadline: .now() + 12, execute: backup)
     }
 
     func dismissAutoSummaryBanner() {
@@ -1887,7 +1932,9 @@ final class TranscriptController: ObservableObject {
         settings: LLMSettings,
         meetings: [CalendarMeeting],
         isCallCurrentlyActive: Bool,
-        attempts: AutoSummaryAttemptTracker
+        immediateAfterCallEnd: Bool = false,
+        attempts: AutoSummaryAttemptTracker,
+        onGeneratingChange: (@Sendable (Bool) -> Void)? = nil
     ) async -> (created: [ConversationSummaryRecord], errors: [String]) {
         let apiKey = KeychainSecret.load(account: LLMClient.keychainAccount)
         guard settings.isReady(apiKey: apiKey) else { return ([], []) }
@@ -1925,7 +1972,9 @@ final class TranscriptController: ObservableObject {
                 apiKey: apiKey,
                 meetings: meetings,
                 isCallCurrentlyActive: isCallCurrentlyActive,
-                attempts: attempts
+                immediateAfterCallEnd: immediateAfterCallEnd,
+                attempts: attempts,
+                onGeneratingChange: onGeneratingChange
             )
         }
         return ([], [])
@@ -1983,7 +2032,7 @@ final class TranscriptController: ObservableObject {
         }
     }
 
-    private func checkSettledConversationsForAutoSummary() {
+    private func checkSettledConversationsForAutoSummary(clearPostCallWhenIdle: Bool = false) {
         guard llmSettings.enabled, llmSettings.autoSummarizeConversations, !isCheckingAutoSummaries else { return }
 
         isCheckingAutoSummaries = true
@@ -1994,6 +2043,8 @@ final class TranscriptController: ObservableObject {
         let calendar = calendarContext
         let calendarAuthorized = calendarAuthorized
         let isCallLive = callActiveBox.isCallActive
+        let postCallFlag = pendingPostCallSummary
+        let immediateAfterCallEnd = !isCallLive && postCallFlag.get()
         let attempts = autoSummaryAttempts
         Task.detached(priority: .utility) { [weak self] in
             let apiKey = settings.requiresAPIKey ? KeychainSecret.load(account: LLMClient.keychainAccount) : nil
@@ -2011,7 +2062,13 @@ final class TranscriptController: ObservableObject {
                 apiKey: apiKey,
                 meetings: meetings,
                 isCallCurrentlyActive: isCallLive,
-                attempts: attempts
+                immediateAfterCallEnd: immediateAfterCallEnd,
+                attempts: attempts,
+                onGeneratingChange: { [weak self] generating in
+                    Task { @MainActor [weak self] in
+                        self?.isGeneratingAutoSummary = generating
+                    }
+                }
             )
             await MainActor.run { [weak self] in
                 guard let self else { return }
@@ -2020,9 +2077,12 @@ final class TranscriptController: ObservableObject {
                     self.log(.error, "自动生成纪要失败：\(err)")
                 }
                 if let latest = outcome.created.last {
+                    postCallFlag.set(false)
                     self.reload()
                     self.syncDayTranscriptFile(today)
                     self.showAutoSummaryBanner(latest)
+                } else if clearPostCallWhenIdle && self.pending == 0 && self.run == nil {
+                    postCallFlag.set(false)
                 }
             }
         }
@@ -2040,7 +2100,9 @@ final class TranscriptController: ObservableObject {
         apiKey: String?,
         meetings: [CalendarMeeting],
         isCallCurrentlyActive: Bool,
-        attempts: AutoSummaryAttemptTracker
+        immediateAfterCallEnd: Bool = false,
+        attempts: AutoSummaryAttemptTracker,
+        onGeneratingChange: (@Sendable (Bool) -> Void)? = nil
     ) async -> (created: [ConversationSummaryRecord], errors: [String]) {
         let segments = (try? store.segments(onDay: dayKey)) ?? []
         guard !segments.isEmpty else { return ([], []) }
@@ -2053,7 +2115,13 @@ final class TranscriptController: ObservableObject {
             callEventTimesMS: callEvents
         )
         let windows = contextWindows(from: meetings)
-        let conversations = ConversationGrouper.group(segments, windows: windows, callChunkIDs: callChunkIDs, chunkOrigins: chunkOrigins)
+        let conversations = ConversationGrouper.group(
+            segments,
+            windows: windows,
+            callChunkIDs: callChunkIDs,
+            chunkOrigins: chunkOrigins,
+            callEventTimesMS: callEvents
+        )
         guard !conversations.isEmpty else { return ([], []) }
 
         let nowMS = DayTime.nowMS()
@@ -2071,6 +2139,12 @@ final class TranscriptController: ObservableObject {
 
         var createdRecords: [ConversationSummaryRecord] = []
         var errors: [String] = []
+        var notifiedGenerating = false
+        defer {
+            if notifiedGenerating {
+                onGeneratingChange?(false)
+            }
+        }
         for conv in conversations {
             let existing = existingMap[conv.startMS]
             guard existing == nil || existing!.conversationEndMS < conv.endMS else { continue }
@@ -2081,12 +2155,17 @@ final class TranscriptController: ObservableObject {
                 windows: windows,
                 callChunkIDs: callChunkIDs,
                 isCallCurrentlyActive: isCallCurrentlyActive,
+                immediateAfterCallEnd: immediateAfterCallEnd,
                 requireSelfParticipation: hasSelfVoiceprint,
                 selfSpeakerID: selfSpeakerID
             ) else { continue }
 
             let dayNotes = allDayNotes.filter { $0.conversationStartMS == conv.startMS }
             let meetingTitle = CalendarContext.match(conversation: conv, in: meetings)?.title
+            if !notifiedGenerating {
+                notifiedGenerating = true
+                onGeneratingChange?(true)
+            }
             do {
                 let draft = try await LLMClient.summarizeConversation(
                     conv,
@@ -2669,6 +2748,7 @@ final class TranscriptController: ObservableObject {
             let llm = llmSettings
             let meetingsSnapshot = day == DayTime.dayKey(for: Date()) ? dayMeetings : []
             let callBox = callActiveBox
+            let postCallFlag = pendingPostCallSummary
             let attempts = autoSummaryAttempts
             Task.detached(priority: .utility) { [weak self] in
                 var createdSummaries: [ConversationSummaryRecord] = []
@@ -2694,16 +2774,26 @@ final class TranscriptController: ObservableObject {
                         }
                         await self?.onChunkTranscribedForTranslation?(chunkID)
                         let chunkMeetings = meetingsSnapshot.isEmpty ? CalendarContext().meetings(onDay: chunk.day) : meetingsSnapshot
+                        let isCallLive = callBox.isCallActive
                         let outcome = await Self.runAutoLLMEnhancements(
                             chunk: chunk,
                             store: store,
                             settings: llm,
                             meetings: chunkMeetings,
-                            isCallCurrentlyActive: callBox.isCallActive,
-                            attempts: attempts
+                            isCallCurrentlyActive: isCallLive,
+                            immediateAfterCallEnd: !isCallLive && postCallFlag.get(),
+                            attempts: attempts,
+                            onGeneratingChange: { [weak self] generating in
+                                Task { @MainActor [weak self] in
+                                    self?.isGeneratingAutoSummary = generating
+                                }
+                            }
                         )
                         createdSummaries = outcome.created
                         summaryErrors = outcome.errors
+                        if !createdSummaries.isEmpty {
+                            postCallFlag.set(false)
+                        }
                     }
                     _ = try? DayExporter.syncDay(chunk.day, from: store, speakerDiarization: settings.provider)
                     await MainActor.run { [weak self, summaryErrors, createdSummaries] in
@@ -2769,6 +2859,23 @@ private final class CallActiveBox: @unchecked Sendable {
 
     var isCallActive: Bool {
         provider?() ?? false
+    }
+}
+
+private final class PostCallFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var flag = false
+
+    func set(_ value: Bool) {
+        lock.lock()
+        flag = value
+        lock.unlock()
+    }
+
+    func get() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return flag
     }
 }
 
@@ -2998,10 +3105,8 @@ extension TranscriptController {
         recorder.onSettingsChanged = { [weak coordinator] in coordinator?.applySettings($0) }
         let profile = CopilotWorkspaceProfile(name: "Test")
         coordinator.saveWorkspaceProfile(profile)
-        coordinator.pinConversationToActiveProfile(day: day, conversationStartMS: 10, title: "Test")
-        coordinator.pinConversationToActiveProfile(day: day, conversationStartMS: 10, title: "Test")
         let profiles = try store.copilotWorkspaceProfiles()
-        precondition(profiles.count == 1 && profiles[0].pinnedMeetingKeys == ["2026-01-01#10"])
+        precondition(profiles.count == 1 && profiles[0].name == "Test")
         coordinator.deleteWorkspaceProfile(id: profile.id)
         precondition(coordinator.activeProfileID == nil && coordinator.workspaceProfiles.isEmpty)
 

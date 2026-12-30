@@ -63,14 +63,14 @@ test('package entry points and Cordis registration', () => {
 
 test('built Host and declarations', () => {
   const host = read('lib/index.js')
-  for (const feature of ['recorder/control', 'getChunkAudioPath', 'aearctl', '--data-dir', 'todo_toggle', 'todo_add', 'todo_delete']) {
+  for (const feature of ['recorder/control', 'earpiece_save_summary', 'getChunkAudioPath', 'aearctl', '--data-dir', 'todo_toggle', 'todo_add', 'todo_delete']) {
     assert.ok(host.includes(feature), `Host build is missing ${feature}`)
   }
   // A tool such as earpiece_search alone does not expose a browser RPC.
   const routes = host.match(/\[([^[\]]*["']todos\/toggle["'][^[\]]*)\]\.includes\(method\)/u)
   assert.ok(routes, 'Missing HTTP RPC allowlist')
   const methods = routes[1].split(',').map(route => route.trim().slice(1, -1))
-  for (const method of ['search', 'todos/add', 'todos/delete', 'todos/toggle']) {
+  for (const method of ['search', 'todos/add', 'todos/delete', 'todos/toggle', 'summaries/save']) {
     assert.ok(methods.includes(method), `Missing HTTP route: ${method}`)
     assert.match(host, new RegExp(`case\\s+["']${method}["']\\s*:`, 'u'), `Missing Host RPC: ${method}`)
   }

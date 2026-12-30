@@ -122,11 +122,14 @@ function mount(overrides: Partial<EarpieceOverviewResponse> = {}, sessions?: unk
         const selected = data.meetings.find(item => item.day === req.day && item.conversationStartMs === req.conversationStartMs)
         if (!selected) return { ok: false, error: 'Unknown meeting' }
         return { ok: true, data: {
-          meeting: selected, segments: selected === meeting ? segments : [], notes: [], truncated: false,
+          meeting: selected, segments: selected.segmentCount ? segments : [], notes: [], truncated: false,
           todos: todos.filter(item => item.conversationStartMs === selected.conversationStartMs),
         } }
       }
       case 'recorder/control':
+        if (req.action === 'install_daemon') data.recorder = { ...overview.recorder, running: true }
+        if (req.action === 'authorize') data.recorder = { ...data.recorder, micPermission: 'granted' }
+        if (req.action === 'install_model') data.recorder = { ...data.recorder, modelStatus: 'downloading', modelProgress: 0 }
         data.recorder = {
           ...data.recorder, running: req.action === 'start' || (req.action !== 'stop' && data.recorder.running),
           mutedMic: req.muted ?? data.recorder.mutedMic, mode: req.mode ?? data.recorder.mode,
@@ -158,7 +161,7 @@ function mount(overrides: Partial<EarpieceOverviewResponse> = {}, sessions?: unk
     return <Child t={t} {...args} {...props} />
   })
   const view = render(<Main t={t} renderSlot={renderSlot} {...props} />)
-  return { ...host, ...view, call, renderSlot }
+  return { ...host, ...view, call, renderSlot, data }
 }
 
 const click = (name: string | RegExp) => fireEvent.click(screen.getByRole('button', { name }))
@@ -251,8 +254,10 @@ it('plays the clicked transcript line at its chunk offset without a quote checkb
   expect(audio.currentTime).toBe(3.25)
 })
 
+const noEngine = { ...overview.recorder, controllable: false, source: 'none' } as const
+
 it('offers both official links and refresh when no database is installed', async () => {
-  const { call } = mount({ installed: false, meetings: [] })
+  const { call } = mount({ installed: false, meetings: [], recorder: noEngine })
   await screen.findByText(zh.missing)
   expect(screen.getByRole('link', { name: zh.download }).getAttribute('href')).toBe(EARPIECE_RELEASE_URL)
   expect(screen.getByRole('link', { name: zh.homepage }).getAttribute('href')).toBe(EARPIECE_HOMEPAGE_URL)
@@ -503,4 +508,181 @@ it('lets the user review the linked meeting draft before starting a fallback ses
   expect(startSession).toHaveBeenCalledOnce()
   expect(startSession).toHaveBeenCalledWith(undefined, { prompt, whenDraftExists: 'append' })
   expect(draft.value).toBe('')
+})
+
+it('shows installation errors inline and refreshes the empty workspace after retry', async () => {
+  const { call } = mount({ installed: false, meetings: [], todos: [], recorder: noEngine })
+  await screen.findByText(zh.standaloneGuide)
+  call.mockResolvedValueOnce({ ok: false, error: 'Download failed' })
+  click(zh.installEngine)
+  expect(screen.getByRole('button', { name: zh.installingEngine }).hasAttribute('disabled')).toBe(true)
+  expect((await screen.findByRole('alert')).textContent).toBe('Download failed')
+  click(zh.installEngine)
+  await screen.findByText(zh.standbyListening)
+  expect(call).toHaveBeenCalledWith('/earpiece', 'recorder/control', { action: 'install_daemon' })
+  expect(call.mock.calls.filter(([, method]) => method === 'overview')).toHaveLength(2)
+  expect(screen.queryByRole('alert')).toBeNull()
+})
+
+it('opens records directly when the daemon is listening before the first recording', async () => {
+  mount({ installed: false, meetings: [], todos: [], recorder: { ...overview.recorder, running: true } })
+  await screen.findByText(zh.standbyListening)
+  screen.getByText(zh.emptyMeetings)
+  expect(screen.queryByText(zh.installEngine)).toBeNull()
+})
+
+it('keeps existing records accessible without a controllable engine', async () => {
+  mount({ recorder: noEngine })
+  await screen.findByText('定在下周')
+  expect(screen.queryByText(zh.installEngine)).toBeNull()
+})
+
+it.each([
+  ['undetermined', zh.needMicPermission, zh.grantPermission, { includeSystemAudio: true }],
+  ['denied', zh.micDenied, zh.openSettings, { openSettings: true }],
+] as const)('handles %s microphone access', async (micPermission, message, button, options) => {
+  const { call } = mount({ meetings: [], recorder: { ...overview.recorder, micPermission } })
+  await screen.findByText(message)
+  click(button)
+  await waitFor(() => expect(screen.queryByText(message)).toBeNull())
+  expect(call).toHaveBeenCalledWith('/earpiece', 'recorder/control', { action: 'authorize', ...options })
+})
+
+it.each(['missing', 'error'] as const)('starts a background model download when the state is %s', async modelStatus => {
+  const { call } = mount({ meetings: [], recorder: { ...overview.recorder, modelStatus } })
+  await screen.findByText(zh.needModel)
+  click(zh.downloadModel)
+  await screen.findByRole('progressbar', { name: zh.downloadingModel })
+  screen.getByText('0%')
+  expect(call).toHaveBeenCalledWith('/earpiece', 'recorder/control', { action: 'install_model' })
+})
+
+it('refreshes download progress every 1.5 seconds only while visible and downloading', async () => {
+  vi.useFakeTimers()
+  const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(false)
+  const { call, data } = mount({ meetings: [], recorder: {
+    ...overview.recorder, running: true, modelStatus: 'downloading', modelProgress: null,
+  } })
+  const advance = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms) })
+  await advance(0)
+  expect(screen.getByRole('progressbar').hasAttribute('value')).toBe(false)
+  data.recorder = { ...data.recorder, modelProgress: 0.42 }
+  await advance(1499)
+  expect(call).toHaveBeenCalledOnce()
+  await advance(1)
+  screen.getByText('42%')
+  expect(screen.getByRole('progressbar').getAttribute('value')).toBe('0.42')
+  hidden.mockReturnValue(true)
+  fireEvent(document, new Event('visibilitychange'))
+  await advance(6000)
+  expect(call).toHaveBeenCalledTimes(2)
+  hidden.mockReturnValue(false)
+  await act(async () => { fireEvent(document, new Event('visibilitychange')) })
+  data.recorder = { ...data.recorder, modelStatus: 'ready' }
+  await advance(1500)
+  expect(screen.queryByRole('progressbar')).toBeNull()
+  await advance(1500)
+  expect(call).toHaveBeenCalledTimes(4)
+})
+
+it('shows the desktop app with a standby dot and suppresses setup and duplicate recording', async () => {
+  const { container } = mount({ recorder: {
+    ...overview.recorder, externalAppRunning: true, micPermission: 'denied', modelStatus: 'missing',
+  } })
+  await screen.findByText(zh.appListening)
+  expect(container.querySelector('[data-state="standbyListening"]')).toBeTruthy()
+  expect(screen.queryByText(zh.micDenied)).toBeNull()
+  expect(screen.queryByText(zh.downloadModel)).toBeNull()
+  expect(screen.getByRole('button', { name: zh.start }).hasAttribute('disabled')).toBe(true)
+})
+
+it('submits a summary request once and reloads saved minutes and todos on return from chat', async () => {
+  const { props, sessions, inputActions } = chatRuntime()
+  const empty = { ...meeting, summary: '', totalTodoCount: 0, pendingTodoCount: 0 }
+  const { call, data } = mount({ meetings: [empty], todos: [] }, sessions, props)
+  await screen.findByText(zh.noMinutesYet)
+  click(zh.generateMinutes)
+  await waitFor(() => expect(inputActions.submit).toHaveBeenCalledOnce())
+  const prompt = inputActions.setDraft.mock.calls[0]![0]
+  for (const part of ['earpiece_read_meeting', 'earpiece_save_summary', meeting.day, String(start)]) {
+    expect(prompt).toContain(part)
+  }
+  const saved = { ...empty, summary: '新的会议结论' }
+  data.meetings = [saved]
+  call.mockClear()
+  click(zh.navRecords)
+  await screen.findByText(saved.summary, { selector: 'p' })
+  expect(screen.queryByText(zh.generateMinutes)).toBeNull()
+  expect(call).toHaveBeenCalledWith('/earpiece', 'overview', expect.anything())
+  fireEvent.click(within(screen.getByRole('navigation')).getByRole('button', { name: zh.navChat }))
+  call.mockClear()
+  await openTodos()
+  expect(call).toHaveBeenCalledWith('/earpiece', 'overview', expect.anything())
+  expect(inputActions.submit).toHaveBeenCalledOnce()
+})
+
+it('renders structured five-section Markdown minutes cleanly and strips Markdown in sidebar preview', async () => {
+  const structured = [
+    '### 核心结论',
+    '- 产研侧优先完成 H5 网站样式并先行上线，**不等待文案全部定稿**。',
+    '',
+    '### 解决方案与推进共识',
+    '- **页面结构排布共识**',
+    '  - 单页纵向排布：按对外文档第一章各小节与结语从上至下同页呈现。',
+  ].join('\n')
+  mount({ meetings: [{ ...meeting, summary: structured, keyPoints: [] }], todos: [] })
+  await screen.findByText('解决方案与推进共识', { selector: 'h4' })
+  expect(screen.getByText('页面结构排布共识', { selector: 'strong' })).toBeTruthy()
+  expect(screen.getByText('不等待文案全部定稿', { selector: 'strong' })).toBeTruthy()
+  expect(screen.getByText('单页纵向排布：按对外文档第一章各小节与结语从上至下同页呈现。')).toBeTruthy()
+  const preview = document.querySelector('button[aria-current="true"] span')?.textContent ?? ''
+  expect(preview).toContain('产研侧优先完成 H5 网站样式并先行上线，不等待文案全部定稿。')
+  expect(preview).not.toContain('###')
+  expect(preview).not.toContain('**')
+})
+
+it('folds noise snippets, allows deleting minutes and adding/deleting quick notes, and auto-summarizes after call ends', async () => {
+  const { props, sessions, inputActions } = chatRuntime()
+  const now = Date.now()
+  const today = new Intl.DateTimeFormat('sv-SE').format(new Date(now))
+  const callMeeting = {
+    ...meeting, day: today, conversationStartMs: now - 60_000, conversationEndMs: now - 5_000,
+    title: '产品评审', summary: '', keyPoints: [], segmentCount: 4, isNoiseSnippet: false,
+  }
+  const noiseMeeting = {
+    ...meeting, day: today, conversationStartMs: now - 300_000, conversationEndMs: now - 295_000,
+    title: '零碎杂音', summary: '', keyPoints: [], segmentCount: 1, isDualTrack: false, isNoiseSnippet: true,
+  }
+  const { call, data } = mount({
+    meetings: [callMeeting, noiseMeeting],
+    todos: [],
+    recorder: {
+      controllable: true, running: true, mode: 'meetingsOnly', mutedMic: false,
+      micLevel: 0.2, systemLevel: 0.3, activeMeetingName: null, source: 'daemon',
+      externalAppRunning: false, pendingChunks: 0, lastCallEndedAtMs: now - 2_000,
+    },
+  }, sessions, props)
+
+  // Post-call auto-summary fires in background without switching away from Records.
+  await waitFor(() => expect(inputActions.submit).toHaveBeenCalledOnce())
+  expect(screen.getByText(zh.autoSummarizing)).toBeTruthy()
+  expect(screen.getByText(new RegExp(zh.noiseSnippets))).toBeTruthy()
+
+  // Quick note add & delete on meeting detail.
+  const noteInput = await screen.findByPlaceholderText(zh.addNotePlaceholder)
+  fireEvent.change(noteInput, { target: { value: '千问 Qwen3 专有名词' } })
+  fireEvent.keyDown(noteInput, { key: 'Enter' })
+  await waitFor(() => expect(call).toHaveBeenCalledWith('/earpiece', 'notes/add', {
+    text: '千问 Qwen3 专有名词', day: today, conversationStartMs: callMeeting.conversationStartMs,
+  }))
+
+  // Remove minutes button calls summaries/delete.
+  data.meetings = [{ ...callMeeting, summary: '### 核心结论\n- 已确认方案' }, noiseMeeting]
+  click(zh.navTodos)
+  click(zh.navRecords)
+  const removeBtn = await screen.findByRole('button', { name: zh.deleteMinutes })
+  fireEvent.click(removeBtn)
+  await waitFor(() => expect(call).toHaveBeenCalledWith('/earpiece', 'summaries/delete', {
+    day: today, conversationStartMs: callMeeting.conversationStartMs,
+  }))
 })

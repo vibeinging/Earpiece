@@ -5,7 +5,7 @@ import AearCore
 
 // Exit codes: 0 success, 1 the task failed, 2 the command line was wrong.
 
-let optionValues: Set<String> = ["--seconds", "--out", "--chunk-seconds", "--locale", "--engine", "--timeout", "--input", "--from", "--speed", "--day", "--data-dir"]
+let optionValues: Set<String> = ["--seconds", "--out", "--chunk-seconds", "--locale", "--engine", "--timeout", "--input", "--from", "--speed", "--day", "--data-dir", "--start-ms"]
 
 struct Arguments {
     let rest: [String]
@@ -35,7 +35,7 @@ struct Arguments {
 
 func usage() {
     print("""
-    aearctl — 耳返 Earpiece v0.2.0 的命令行验证工具
+    aearctl — 耳返 Earpiece v0.2.1 的命令行验证工具
 
     probe [--locale zh-CN] [--json]        转写引擎、语言包、麦克风权限和输入设备
     setup [--locale zh-CN]                 下载并安装语言包
@@ -53,6 +53,8 @@ func usage() {
                                            把数据库里的转写同步导出到 transcripts/YYYY-MM-DD/
     export-skill [--out DIR] [--data-dir DIR]
                                            导出供外部 Agent 使用的 earpiece Skill（默认到 ~/.agents/skills/earpiece）
+    summarize [--day YYYY-MM-DD] [--start-ms MS] [--data-dir DIR] [--json]
+                                           使用当前已配置的 AI 模型重新生成指定场次或当天的五段式会议纪要
     daemon [--data-dir DIR]                通过标准输入输出控制录音和待办（NDJSON）
     mcp [--data-dir DIR]                   以标准 stdio JSON-RPC 2.0 启动耳返 MCP Server（供 Codex / Claude Code / Cursor 接入）
     """)
@@ -592,6 +594,111 @@ func exportSkill() -> Int32 {
     }
 }
 
+func summarizeMeetings() async -> Int32 {
+    let dataDir = arguments.value("--data-dir").map { URL(fileURLWithPath: $0, isDirectory: true) } ?? StorageLayout.applicationSupportDirectory
+    let day = arguments.value("--day") ?? DayTime.dayKey(for: Date())
+    let targetStartMS: Int64?
+    if let rawStart = arguments.value("--start-ms") {
+        guard let parsed = Int64(rawStart) else {
+            note("--start-ms 需要毫秒整数")
+            return 2
+        }
+        targetStartMS = parsed
+    } else {
+        targetStartMS = nil
+    }
+    let store: Store
+    do {
+        store = try Store(url: dataDir.appendingPathComponent("earpiece.sqlite3"))
+    } catch {
+        note("打不开数据库：\(error.localizedDescription)")
+        return 1
+    }
+    let llm = SettingsStore(store: store).load().llm
+    let apiKey = llm.requiresAPIKey ? KeychainSecret.load(account: LLMClient.keychainAccount) : nil
+    guard llm.isReady(apiKey: apiKey) else {
+        note("AI 模型未启用或缺少配置")
+        return 1
+    }
+    do {
+        let segments = try store.segments(onDay: day)
+        let chunks = try store.chunks(onDay: day)
+        let chunkOrigins = Dictionary(uniqueKeysWithValues: chunks.map { ($0.id, $0.origin) })
+        let callEvents = (try? store.callDetectionTimestampsMS(onDay: day, chunks: chunks)) ?? []
+        let callChunkIDs = ConversationGrouper.inferCallChunkIDs(
+            segments: segments,
+            chunks: chunks,
+            callEventTimesMS: callEvents
+        )
+        let conversations = ConversationGrouper.group(
+            segments,
+            callChunkIDs: callChunkIDs,
+            chunkOrigins: chunkOrigins,
+            callEventTimesMS: callEvents
+        )
+        let targets: [Conversation]
+        if let targetStartMS {
+            targets = conversations.filter { $0.startMS == targetStartMS || ($0.startMS <= targetStartMS && $0.endMS >= targetStartMS) }
+        } else {
+            targets = conversations.filter { $0.segments.count >= 2 }
+        }
+        guard !targets.isEmpty else {
+            note("\(day) 未找到匹配的会议场次")
+            return 1
+        }
+        let allNotes = (try? store.notes(onDay: day)) ?? []
+        let existing = (try? store.conversationSummaries(onDay: day)) ?? []
+        let existingMap = Dictionary(uniqueKeysWithValues: existing.map { ($0.conversationStartMS, $0) })
+        var saved: [ConversationSummaryRecord] = []
+        for conv in targets {
+            let notes = allNotes.filter { $0.conversationStartMS == conv.startMS }
+            let draft = try await LLMClient.summarizeConversation(
+                conv,
+                notes: notes,
+                settings: llm,
+                apiKey: apiKey
+            )
+            let reconciled = ConversationSummaryRecord.reconcileActionItems(
+                incoming: draft.actionItems,
+                previous: existingMap[conv.startMS],
+                filterDismissed: false
+            )
+            let record = ConversationSummaryRecord(
+                day: day,
+                conversationStartMS: conv.startMS,
+                conversationEndMS: conv.endMS,
+                title: draft.title,
+                summary: draft.summary,
+                keyPoints: draft.keyPoints,
+                actionItems: reconciled.actionItems,
+                dismissedActionTasks: reconciled.dismissedActionTasks,
+                model: llm.model
+            )
+            try store.upsertConversationSummary(record)
+            saved.append(record)
+        }
+        if arguments.flag("--json") {
+            print(encode(saved))
+        } else {
+            for rec in saved {
+                print("=== \(rec.title) (\(rec.day) \(DayTime.clockString(forMS: rec.conversationStartMS))) ===")
+                print(rec.summary)
+                if !rec.actionItems.isEmpty {
+                    print("\n## 待办")
+                    for item in rec.actionItems {
+                        print("- [\(item.isDone ? "x" : " ")] [\(item.owner)] \(item.task)")
+                    }
+                }
+                print("")
+            }
+        }
+        return 0
+    } catch {
+        note("生成纪要失败：\(error.localizedDescription)")
+        return 1
+    }
+}
+
 func runMCP() async -> Int32 {
     if let dir = arguments.value("--data-dir") {
         StorageLayout.useRoot(URL(fileURLWithPath: dir, isDirectory: true))
@@ -621,6 +728,7 @@ case "recover": exit(recover())
 case "drain": exit(await drain())
 case "export": exit(exportTranscripts())
 case "export-skill": exit(exportSkill())
+case "summarize": exit(await summarizeMeetings())
 case "daemon":
     if arguments.flag("--data-dir") && arguments.value("--data-dir") == nil {
         note("--data-dir 需要目录路径")

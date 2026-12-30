@@ -929,6 +929,10 @@ final class RecorderController: ObservableObject {
                 if let meeting, previousApp != meeting.app, self.settings.systemAudioMode == .autoInMeeting {
                     self.log(.recovered, "检测到「\(meeting.app.displayName)」通话，已切换双轨录制（左轨「我」/ 右轨「对方」）")
                 } else if hadMeeting, meeting == nil {
+                    if self.settings.recordingMode == .continuous, self.status == .recording {
+                        self.requestRestart()
+                        self.reconcile()
+                    }
                     self.onCallEnded?()
                 }
             }

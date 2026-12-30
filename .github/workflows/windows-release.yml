@@ -70,15 +70,16 @@ jobs:
           $stage = New-Item -ItemType Directory -Path 'target/windows-release'
           Copy-Item "$bundle/SHA256SUMS.txt" $stage
           foreach ($line in Get-Content "$bundle/SHA256SUMS.txt") {
-            if ($line -notmatch '^([a-f0-9]{64})  ([^/\\]+\.(exe|msi))$') { throw "Invalid checksum line $line" }
+            if ($line -notmatch '^([a-f0-9]{64})  ([^/\\]+\.(exe|msi|zip))$') { throw "Invalid checksum line $line" }
             $hash, $name = $Matches[1], $Matches[2]
-            $folder = if ($Matches[3] -eq 'exe') { 'nsis' } else { 'msi' }
-            Copy-Item -LiteralPath "$bundle/$folder/$name" -Destination $stage
+            $folder = if ($Matches[3] -eq 'exe') { 'nsis' } elseif ($Matches[3] -eq 'msi') { 'msi' } else { '.' }
+            $srcPath = if ($folder -eq '.') { "$bundle/$name" } else { "$bundle/$folder/$name" }
+            Copy-Item -LiteralPath $srcPath -Destination $stage
             if ((Get-FileHash -LiteralPath "$stage/$name" -Algorithm SHA256).Hash -ne $hash) {
               throw "Checksum mismatch for $name"
             }
           }
-          foreach ($ext in 'exe', 'msi') {
+          foreach ($ext in 'exe', 'msi', 'zip') {
             if (!(Test-Path "$stage/*.$ext")) { throw "Missing $ext" }
           }
       - uses: actions/upload-artifact@v4
@@ -111,7 +112,7 @@ jobs:
           else
             args=(create "$TAG" --verify-tag --title "$TAG" --generate-notes)
           fi
-          if ! result=$(gh release "${args[@]}" ./*.exe ./*.msi SHA256SUMS.txt 2>&1); then
+          if ! result=$(gh release "${args[@]}" ./*.exe ./*.msi ./*.zip SHA256SUMS.txt 2>&1); then
             if [[ "$result" == *"HTTP 403"* || "$result" == *"Resource not accessible by integration"* ]]; then
               echo "::warning::Release write denied. Download earpiece-windows-x64 from Actions."
             else

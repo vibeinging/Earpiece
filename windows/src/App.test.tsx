@@ -92,7 +92,7 @@ describe("耳返 Windows", () => {
     expect(writeText).toHaveBeenLastCalledWith(command);
     expect(await screen.findByText("已复制")).toBeVisible();
   });
-  it("搜索逐字稿，跳到原话并标记备战", async () => {
+  it("搜索逐字稿并跳到原话", async () => {
     show();
     expect(
       await screen.findByRole("heading", { name: /会员数据/ })
@@ -103,11 +103,7 @@ describe("耳返 Windows", () => {
     expect(screen.getByText(/Could we/).closest(".speech")).toHaveClass(
       "highlight"
     );
-    await click("加入备战");
-    await click("已加入备战");
-    expect(
-      await screen.findByRole("button", { name: "加入备战" })
-    ).toBeVisible();
+    expect(screen.queryByRole("button", { name: /加入备战/ })).toBeNull();
   });
   it("新建、勾选、筛选并删除手动待办", async () => {
     show();
@@ -243,7 +239,7 @@ it("全局搜索事件可以打开已完成的独立待办", async () => {
     return () => {};
   });
   show();
-  await screen.findByText("核心结论");
+  await screen.findByText("会议纪要");
   act(() => emit(IPC_EVENTS.OPEN_SEARCH, null));
   fill("搜索关键词", "独立事项");
   fireEvent.click(await screen.findByRole("button", { name: /独立事项/ }));

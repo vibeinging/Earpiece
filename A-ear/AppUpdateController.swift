@@ -27,9 +27,9 @@ final class AppUpdateController: ObservableObject {
     private var periodicTimer: Timer?
 
     var currentVersion: String {
-        let raw = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.2.0"
+        let raw = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.2.1"
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty ? "0.2.0" : trimmed
+        return trimmed.isEmpty ? "0.2.1" : trimmed
     }
 
     var repository: String {

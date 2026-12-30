@@ -2,8 +2,9 @@
 //! them before a stop, a device change or a microphone change is acknowledged.
 use earpiece_storage::Store;
 use earpiece_types::{
-    day_key_from_ms, now_ms, ActiveMeeting, AppSettings, ChunkRecord, LocalModelStatus,
-    ManualTodoRecord, MeetingStoreProvider, RecordingMode, SegmentRecord, UnifiedTodoItem,
+    day_key_from_ms, now_ms, ActionItem, ActiveMeeting, AppSettings, ChunkRecord,
+    ConversationSummaryRecord, LocalModelStatus, ManualTodoRecord, MeetingStoreProvider,
+    RecordingMode, SegmentRecord, UnifiedTodoItem,
 };
 use earpiece_win_audio::{
     labeled_segment, list_audio_devices, AudioFrameBatch, ChunkWriter, DualTrackCaptureConfig,
@@ -30,6 +31,24 @@ pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + S
 #[serde(tag = "cmd", rename_all = "snake_case")]
 enum Command {
     Status,
+    Authorize,
+    InstallModel,
+    SummarySave(SummaryInput),
+    SummaryDelete {
+        day: String,
+        #[serde(rename = "conversationStartMs")]
+        conversation_start_ms: i64,
+    },
+    NoteAdd {
+        text: String,
+        day: Option<String>,
+        #[serde(rename = "conversationStartMs")]
+        conversation_start_ms: Option<i64>,
+    },
+    NoteDelete {
+        #[serde(rename = "noteId")]
+        note_id: i64,
+    },
     Start,
     Stop,
     SetMode {
@@ -53,6 +72,33 @@ enum Command {
     Shutdown,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SummaryInput {
+    day: String,
+    conversation_start_ms: i64,
+    conversation_end_ms: Option<i64>,
+    title: String,
+    summary: String,
+    #[serde(default)]
+    key_points: Vec<String>,
+    #[serde(default)]
+    action_items: Vec<ActionItem>,
+    model: Option<String>,
+}
+
+#[derive(Default, Clone, Copy)]
+enum ModelDownloadState {
+    #[default]
+    Idle,
+    Downloading(f64),
+    Failed,
+}
+
+fn sensevoice(paths: &AppPaths) -> SenseVoiceService {
+    SenseVoiceService::new(&paths.sensevoice_dir(), &paths.runtime_dir())
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RecorderStatus {
@@ -65,6 +111,13 @@ pub struct RecorderStatus {
     pub system_level: f32,
     pub active_meeting_name: Option<String>,
     pub source: &'static str,
+    pub mic_permission: &'static str,
+    pub model_status: &'static str,
+    pub model_progress: Option<f64>,
+    pub has_input_device: bool,
+    pub external_app_running: bool,
+    pub pending_chunks: usize,
+    pub last_call_ended_at_ms: Option<i64>,
 }
 
 #[derive(Default)]
@@ -95,8 +148,10 @@ pub struct DaemonRuntime {
     store: Arc<Store>,
     mode: RecordingMode,
     muted: bool,
+    download: Arc<Mutex<ModelDownloadState>>,
     detector: Option<WindowsMeetingDetector>,
     meeting: Option<ActiveMeeting>,
+    last_call_ended_at_ms: Option<i64>,
     capture: Option<Capture>,
     live: Arc<Mutex<Live>>,
 }
@@ -110,14 +165,156 @@ impl DaemonRuntime {
             store: Arc::new(store),
             mode: settings.recording_mode,
             muted: settings.mute_mic_listen_only,
+            download: Default::default(),
             detector: None,
             meeting: None,
+            last_call_ended_at_ms: None,
             capture: None,
             live: Default::default(),
         })
     }
 
+    fn is_external_app_running(&self) -> bool {
+        if std::env::var("EARPIECE_ASSUME_EXTERNAL_APP").as_deref() == Ok("1") {
+            return true;
+        }
+        if self.detector.is_some() {
+            return false;
+        }
+        let Some(live) = fs::read(self.paths.data_dir.join("live.json"))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        else {
+            return false;
+        };
+        live["updatedAtMS"]
+            .as_i64()
+            .is_some_and(|ts| (0..=15_000).contains(&now_ms().saturating_sub(ts)))
+            && (live["isRecording"] == true || live["recorder"]["running"] == true)
+    }
+
+    pub fn boot_from_settings(&mut self) -> Result<()> {
+        if self.store.try_load_settings()?.start_recording_at_launch {
+            self.start()?;
+        }
+        Ok(())
+    }
+
+    fn start(&mut self) -> Result<()> {
+        if !self.is_external_app_running() {
+            self.detector
+                .get_or_insert_with(WindowsMeetingDetector::new);
+            self.tick()?;
+        }
+        Ok(())
+    }
+
+    fn model_status(&self) -> (&'static str, Option<f64>) {
+        let state = *self.download.lock();
+        if let ModelDownloadState::Downloading(progress) = state {
+            return ("downloading", Some(progress));
+        }
+        if matches!(
+            sensevoice(&self.paths).status(),
+            LocalModelStatus::Ready { .. }
+        ) {
+            ("ready", None)
+        } else if matches!(state, ModelDownloadState::Failed) {
+            ("error", None)
+        } else {
+            ("missing", None)
+        }
+    }
+
+    fn install_model(&mut self) -> Result<RecorderStatus> {
+        let mut status = self.status();
+        if !matches!(status.model_status, "missing" | "error") {
+            return Ok(status);
+        }
+        let state = self.download.clone();
+        let service = sensevoice(&self.paths);
+        *state.lock() = ModelDownloadState::Downloading(0.);
+        thread::Builder::new()
+            .name("sensevoice-download".into())
+            .spawn(move || {
+                let result = (|| -> Result<()> {
+                    let runtime = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()?;
+                    runtime.block_on(service.download(|p| {
+                        *state.lock() = ModelDownloadState::Downloading(p);
+                    }))?;
+                    Ok(())
+                })();
+                *state.lock() = match result {
+                    Ok(()) => ModelDownloadState::Idle,
+                    Err(error) => {
+                        tracing::warn!("下载 SenseVoice 失败: {error}");
+                        ModelDownloadState::Failed
+                    }
+                };
+            })
+            .inspect_err(|_| *self.download.lock() = ModelDownloadState::Failed)?;
+        status.model_status = "downloading";
+        status.model_progress = Some(0.);
+        Ok(status)
+    }
+
+    fn save_summary(&self, input: SummaryInput) -> Result<Value> {
+        let start = input.conversation_start_ms;
+        let day = &input.day;
+        let existing = || -> Result<Option<ConversationSummaryRecord>> {
+            Ok(self
+                .store
+                .summaries_on_day(day)?
+                .into_iter()
+                .find(|s| s.conversation_start_ms == start))
+        };
+        let end = match input.conversation_end_ms {
+            Some(end) => end,
+            None => match existing()? {
+                Some(previous) => previous.conversation_end_ms,
+                None => self
+                    .store
+                    .segments_on_day(day)?
+                    .into_iter()
+                    .filter(|segment| segment.start_ms >= start)
+                    .map(|segment| segment.end_ms)
+                    .max()
+                    .unwrap_or(start),
+            },
+        };
+        let mut record = ConversationSummaryRecord {
+            day: day.clone(),
+            conversation_start_ms: start,
+            conversation_end_ms: end,
+            title: input.title,
+            summary: input.summary,
+            key_points: input.key_points,
+            action_items: input.action_items,
+            dismissed_action_tasks: vec![],
+            model: input.model.unwrap_or_else(|| "dsh".into()),
+            updated_ms: now_ms(),
+        };
+        // Only the stored user choices may mark generated tasks as done.
+        for item in &mut record.action_items {
+            item.is_done = false;
+        }
+        self.store.save_summary(&record)?;
+        // Store reconciles completed and dismissed tasks inside its write transaction.
+        let saved = existing()?.ok_or("保存后未找到纪要")?;
+        Ok(
+            json!({"day":day, "conversationStartMs":start, "conversationEndMs":saved.conversation_end_ms,
+            "title":saved.title, "todoCount":saved.action_items.len()}),
+        )
+    }
+
     pub fn status(&self) -> RecorderStatus {
+        self.recorder_status(self.is_external_app_running())
+    }
+
+    fn recorder_status(&self, external_app_running: bool) -> RecorderStatus {
+        let (model_status, model_progress) = self.model_status();
         let [mic_level, system_level] = self.live.lock().levels;
         RecorderStatus {
             controllable: true,
@@ -128,6 +325,14 @@ impl DaemonRuntime {
             system_level,
             active_meeting_name: self.meeting.as_ref().map(|m| m.display_name.clone()),
             source: "daemon",
+            mic_permission: "granted",
+            model_status,
+            model_progress,
+            has_input_device: list_audio_devices()
+                .is_ok_and(|devices| devices.iter().any(|d| d.is_input)),
+            external_app_running,
+            pending_chunks: 0,
+            last_call_ended_at_ms: self.last_call_ended_at_ms,
         }
     }
 
@@ -184,13 +389,47 @@ impl DaemonRuntime {
                     let deleted = self.store.delete_todo(&id, &source)?;
                     return Ok(json!({"deleted":deleted, "id":id}));
                 }
-                Command::Status => {}
-                Command::Shutdown | Command::Stop => self.stop()?,
-                Command::Start => {
-                    self.detector
-                        .get_or_insert_with(WindowsMeetingDetector::new);
-                    self.tick()?;
+                Command::Status | Command::Authorize => {}
+                Command::InstallModel => return Ok(json!(self.install_model()?)),
+                Command::SummarySave(input) => return self.save_summary(input),
+                Command::SummaryDelete {
+                    day,
+                    conversation_start_ms,
+                } => {
+                    let deleted = self.store.delete_summary(&day, conversation_start_ms)?;
+                    return Ok(json!({
+                        "day": day,
+                        "conversationStartMs": conversation_start_ms,
+                        "deleted": deleted,
+                    }));
                 }
+                Command::NoteAdd {
+                    text,
+                    day,
+                    conversation_start_ms,
+                } => {
+                    let clean = text.trim();
+                    if clean.is_empty() {
+                        return Err("速记内容不能为空".into());
+                    }
+                    let day_key = day.unwrap_or_else(|| day_key_from_ms(now_ms()));
+                    let note = self
+                        .store
+                        .add_note(&day_key, clean, conversation_start_ms)?;
+                    return Ok(json!({
+                        "id": note.id,
+                        "day": note.day,
+                        "createdMs": note.created_ms,
+                        "text": note.text,
+                        "conversationStartMs": note.conversation_start_ms,
+                    }));
+                }
+                Command::NoteDelete { note_id } => {
+                    self.store.delete_note(note_id)?;
+                    return Ok(json!({"id": note_id, "deleted": true}));
+                }
+                Command::Shutdown | Command::Stop => self.stop()?,
+                Command::Start => self.start()?,
                 Command::SetMode { mode } => {
                     self.mode = mode;
                     self.tick()?;
@@ -234,7 +473,17 @@ impl DaemonRuntime {
             .capture_system(meeting.is_some(), self.muted);
         let wanted = (self.mode == RecordingMode::Continuous || meeting.is_some())
             && earpiece_win_platform::allowed_now(&settings);
+        let had_meeting = self.meeting.is_some();
         let changed = self.meeting.as_ref().map(|m| m.app) != meeting.as_ref().map(|m| m.app);
+        if let Some(m) = &meeting {
+            if changed {
+                let _ = self
+                    .store
+                    .record_event("recovered", &format!("检测到「{}」通话", m.display_name));
+            }
+        } else if had_meeting {
+            self.last_call_ended_at_ms = Some(now_ms());
+        }
         self.meeting = meeting;
         if let Some(c) = &self.capture {
             if wanted
@@ -264,9 +513,9 @@ impl DaemonRuntime {
             system,
             settings.chunk_seconds,
         )?;
-        let service =
-            SenseVoiceService::new(&self.paths.sensevoice_dir(), &self.paths.runtime_dir());
+        let service = sensevoice(&self.paths);
         Ok(Pipeline {
+            paths: self.paths.clone(),
             writer,
             system,
             muted: self.muted,
@@ -356,7 +605,7 @@ impl DaemonRuntime {
         let tmp = dir.join(format!(".live-{}.tmp", std::process::id()));
         let payload = json!({
             "updatedAtMS":now_ms(),
-            "recorder":self.status(),
+            "recorder":self.recorder_status(false),
             "utterances":self.live.lock().utterances,
         });
         if let Err(error) = fs::write(&tmp, serde_json::to_vec(&payload)?)
@@ -378,6 +627,7 @@ impl Drop for DaemonRuntime {
 }
 
 struct Pipeline {
+    paths: AppPaths,
     system: bool,
     muted: bool,
     writer: ChunkWriter,
@@ -419,6 +669,13 @@ impl Pipeline {
             }
             for chunk in chunks {
                 self.seal(chunk)?;
+                // Pick up a newly installed model without interrupting capture.
+                if self.service.is_none() {
+                    let service = sensevoice(&self.paths);
+                    if matches!(service.status(), LocalModelStatus::Ready { .. }) {
+                        self.service = Some(service);
+                    }
+                }
             }
         }
         if let Some(chunk) = self.writer.finish()? {
@@ -525,6 +782,145 @@ mod tests {
         assert_eq!(response["id"], "1");
         assert_eq!(response["ok"], true, "{response}");
         response["data"].clone()
+    }
+
+    #[test]
+    fn boot_respects_launch_setting_and_ignores_stale_snapshots() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut runtime = DaemonRuntime::new(AppPaths::new(dir.path()))?;
+        let mut settings = runtime.store.load_settings();
+        assert!(settings.start_recording_at_launch);
+        assert!(!runtime.status().running);
+        settings.start_recording_at_launch = false;
+        runtime.store.save_settings(&settings)?;
+        runtime.boot_from_settings()?;
+        assert!(!runtime.status().running);
+        settings.start_recording_at_launch = true;
+        runtime.store.save_settings(&settings)?;
+        fs::write(
+            dir.path().join("live.json"),
+            json!({"updatedAtMS":now_ms()-16_000,"isRecording":true}).to_string(),
+        )?;
+        runtime.boot_from_settings()?;
+        let status = runtime.status();
+        assert!(status.running);
+        assert_eq!(status.mode, RecordingMode::MeetingsOnly);
+        assert!(!status.external_app_running);
+        runtime.stop()?;
+        assert!(!runtime.is_external_app_running());
+        Ok(())
+    }
+
+    #[test]
+    fn external_capture_blocks_boot_and_manual_start() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("live.json");
+        let mut runtime = DaemonRuntime::new(AppPaths::new(dir.path()))?;
+        for mut live in [
+            json!({"isRecording":true}),
+            json!({"recorder":{"running":true}}),
+        ] {
+            live["updatedAtMS"] = json!(now_ms());
+            fs::write(&path, live.to_string())?;
+            runtime.boot_from_settings()?;
+            assert!(!runtime.status().running);
+            let status = send(&mut runtime, json!({"cmd":"start"}));
+            assert_eq!(status["externalAppRunning"], true);
+            assert_eq!(status["running"], false);
+            runtime.stop()?;
+            assert_eq!(fs::read_to_string(&path)?, live.to_string());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn authorize_reports_readiness_and_install_is_idempotent() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut runtime = DaemonRuntime::new(AppPaths::new(dir.path()))?;
+        let status = send(&mut runtime, json!({"cmd":"status"}));
+        assert_eq!(status["micPermission"], "granted");
+        assert_eq!(status["externalAppRunning"], false);
+        assert!(status["hasInputDevice"].is_boolean());
+        assert_eq!(status["modelStatus"], "missing");
+        assert_eq!(status.get("modelProgress"), Some(&Value::Null));
+        assert_eq!(
+            send(
+                &mut runtime,
+                json!({"cmd":"authorize","includeSystemAudio":true,
+            "openSettings":false})
+            ),
+            status
+        );
+        *runtime.download.lock() = ModelDownloadState::Downloading(0.42);
+        let active = send(&mut runtime, json!({"cmd":"install_model"}));
+        assert_eq!(active["modelStatus"], "downloading");
+        assert_eq!(active["modelProgress"], 0.42);
+        *runtime.download.lock() = ModelDownloadState::Failed;
+        assert_eq!(runtime.status().model_status, "error");
+        let model = runtime.paths.sensevoice_dir();
+        fs::create_dir_all(&model)?;
+        fs::write(model.join("tokens.txt"), "tokens")?;
+        fs::write(model.join("model.int8.onnx"), "model")?;
+        let ready = send(&mut runtime, json!({"cmd":"install_model"}));
+        assert_eq!(ready["modelStatus"], "ready");
+        assert_eq!(ready["modelProgress"], Value::Null);
+        Ok(())
+    }
+
+    #[test]
+    fn summary_save_preserves_user_choices_and_existing_end() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut runtime = DaemonRuntime::new(AppPaths::new(dir.path()))?;
+        let day = "2026-12-30";
+        let mut request = json!({"cmd":"summary_save","day":day,"conversationStartMs":100,
+            "conversationEndMs":200,"title":"会议","summary":"进展","keyPoints":["测试"],
+            "actionItems":[{"id":"a","task":"补足测试","segmentId":12,"timeMs":120},
+                {"id":"b","task":"通知客户"}]});
+        assert_eq!(
+            send(&mut runtime, request.clone()),
+            json!({"day":day,"conversationStartMs":100,
+            "conversationEndMs":200,"title":"会议","todoCount":2})
+        );
+        assert_eq!(
+            send(
+                &mut runtime,
+                json!({"cmd":"todo_toggle","source":"ai","todoId":"a","isDone":true})
+            )["updated"],
+            true
+        );
+        assert_eq!(
+            send(
+                &mut runtime,
+                json!({"cmd":"todo_delete","source":"ai","todoId":"b"})
+            )["deleted"],
+            true
+        );
+        request.as_object_mut().unwrap().remove("conversationEndMs");
+        request["actionItems"][0]["id"] = json!("regenerated");
+        request["actionItems"][0]["task"] = json!("补足测试。");
+        request["title"] = json!("新版");
+        let result = send(&mut runtime, request);
+        assert_eq!(result["todoCount"], 1);
+        assert_eq!(result["conversationEndMs"], 200);
+        let saved = runtime.store.summaries_on_day(day)?.remove(0);
+        assert_eq!(saved.title, "新版");
+        assert_eq!(saved.model, "dsh");
+        assert_eq!(saved.key_points, ["测试"]);
+        assert_eq!(saved.dismissed_action_tasks, ["通知客户"]);
+        assert_eq!(saved.action_items.len(), 1);
+        let item = &saved.action_items[0];
+        assert!(item.is_done);
+        assert_eq!(item.id, "a");
+        assert_eq!(item.segment_id, Some(12));
+        assert_eq!(item.time_ms, Some(120));
+        let next = send(
+            &mut runtime,
+            json!({"cmd":"summary_save","day":day,
+            "conversationStartMs":300,"title":"下一场","summary":"无待办"}),
+        );
+        assert_eq!(next["conversationEndMs"], 300);
+        assert_eq!(next["todoCount"], 0);
+        Ok(())
     }
 
     #[test]

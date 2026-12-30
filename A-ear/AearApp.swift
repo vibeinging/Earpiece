@@ -190,7 +190,7 @@ enum AearApp {
         }
         do {
             let store = try Store()
-            let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.2.0"
+            let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.2.1"
             let server = EarpieceMCPServer.makeDefault(store: store, serverVersion: version)
             server.runStdioBlocking()
             exit(0)

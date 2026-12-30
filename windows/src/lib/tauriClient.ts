@@ -744,8 +744,8 @@ function createDemo() {
       };
     },
     check_for_updates: (): UpdateCheckResult => ({
-      currentVersion: "0.2.0",
-      latestVersion: "0.2.0",
+      currentVersion: "0.2.1",
+      latestVersion: "0.2.1",
       hasUpdate: false,
       releaseUrl: "https://github.com/vibeinging/Earpiece/releases",
       downloadUrl: null,

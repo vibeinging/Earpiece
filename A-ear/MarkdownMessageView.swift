@@ -30,7 +30,7 @@ struct MarkdownMessageView: View {
         case .heading(let level, let title):
             inlineText(title, fontSize: headingSize(level), weight: .semibold)
                 .foregroundStyle(.primary)
-                .padding(.top, isFirst ? 0 : (compact ? 4 : 6))
+                .padding(.top, isFirst ? 0 : (compact ? 6 : 10))
 
         case .paragraph(let content):
             inlineText(content, fontSize: bodyFontSize)
@@ -53,9 +53,9 @@ struct MarkdownMessageView: View {
                         .foregroundStyle(AearTheme.secondaryInk(scheme))
                         .frame(minWidth: 16, alignment: .trailing)
                 } else {
-                    Text("•")
-                        .font(.system(size: bodyFontSize, weight: .bold))
-                        .foregroundStyle(AearTheme.ceruleanInk(scheme).opacity(0.85))
+                    Text(indentLevel == 0 ? "•" : "◦")
+                        .font(.system(size: indentLevel == 0 ? bodyFontSize : bodyFontSize - 1, weight: indentLevel == 0 ? .bold : .semibold))
+                        .foregroundStyle(indentLevel == 0 ? AearTheme.ceruleanInk(scheme).opacity(0.85) : AearTheme.secondaryInk(scheme))
                         .frame(width: 12, alignment: .center)
                 }
 
@@ -529,8 +529,9 @@ struct WorkspaceProfileEditorView: View {
         picker.canChooseFiles = false
         picker.allowsMultipleSelection = true
         if stealthOpenPanel {
+            NSApp.activate(ignoringOtherApps: true)
             picker.sharingType = .none
-            picker.level = .modalPanel
+            picker.level = NSWindow.Level(rawValue: max(NSWindow.Level.modalPanel.rawValue, NSWindow.Level.floating.rawValue + 1))
         }
         guard picker.runModal() == .OK else { return }
         for url in picker.urls where !profile.folderPaths.contains(url.path) {

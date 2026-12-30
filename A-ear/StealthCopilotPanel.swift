@@ -8,8 +8,12 @@ final class StealthCopilotPanel: NSPanel {
     override var canBecomeMain: Bool { false }
 
     static func makeStealthPanel(contentRect: NSRect) -> NSPanel {
-        let panel = StealthCopilotPanel(contentRect: contentRect, styleMask: [.borderless, .nonactivatingPanel],
-                                        backing: .buffered, defer: false)
+        let panel = StealthCopilotPanel(
+            contentRect: contentRect,
+            styleMask: [.borderless, .nonactivatingPanel, .resizable],
+            backing: .buffered,
+            defer: false
+        )
         panel.sharingType = .none
         panel.level = .floating
         panel.isFloatingPanel = true
@@ -19,6 +23,8 @@ final class StealthCopilotPanel: NSPanel {
         panel.backgroundColor = .clear
         panel.hasShadow = true
         panel.isMovableByWindowBackground = true
+        panel.minSize = NSSize(width: 360, height: 360)
+        panel.maxSize = NSSize(width: 1100, height: 1200)
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
         return panel
     }
@@ -59,6 +65,48 @@ private struct RoundControl: View {
     }
 }
 
+/// The floating panel is normally inactive while the meeting app has focus.
+/// Keep the state visible even when macOS grays out inactive system controls.
+private struct HUDAutomationSwitchStyle: ToggleStyle {
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.isEnabled) private var enabled
+
+    func makeBody(configuration: Configuration) -> some View {
+        let on = configuration.isOn
+        let green = scheme == .dark ? Color(red: 0.043, green: 0.588, blue: 0.420) : AearTheme.pineGreen
+        let gray = scheme == .dark ? Color(white: 0.37) : Color(white: 0.49)
+        Button { configuration.isOn.toggle() } label: {
+            HStack(spacing: 6) {
+                configuration.label
+                Capsule()
+                    .fill(on ? green : gray)
+                    .frame(width: 36, height: 18)
+                    .overlay(alignment: .leading) {
+                        Image(systemName: "checkmark")
+                            .font(.system(size: 9, weight: .heavy))
+                            .foregroundStyle(.white)
+                            .frame(width: 19)
+                            .opacity(on ? 1 : 0)
+                    }
+                    .overlay(alignment: .leading) {
+                        Circle()
+                            .fill(.white)
+                            .frame(width: 14, height: 14)
+                            .shadow(color: .black.opacity(0.18), radius: 1, y: 0.5)
+                            .offset(x: on ? 20 : 2)
+                    }
+                    .animation(reduceMotion ? nil : .easeInOut(duration: 0.14), value: on)
+            }
+            .frame(height: 26)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .opacity(enabled ? 1 : 0.55)
+        .accessibilityRepresentation { Toggle(configuration).toggleStyle(.switch) }
+    }
+}
+
 /// Pure Tahoe Spatial Glass stealth HUD (`#hud` in `dir-3.html`):
 /// Optical Liquid Glass floating panel with `实时提词` + `问 AI` Agent Chat,
 /// zero muddy card walls, elevated white script cards, and docked pill composer.
@@ -70,7 +118,14 @@ struct CopilotHUD: View {
     @State private var editing: CopilotWorkspaceProfile?
     @State private var copied: String?
     @State private var copyReset: Task<Void, Never>?
-    @State private var hoveredReply: Int?
+    @State private var hoveredReplyKey: String?
+    @State private var workspaceMenuAnchor = WeakAnchorView()
+
+    private static let historyClock: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "HH:mm:ss"
+        return formatter
+    }()
 
     private var insight: CopilotInsightSnapshot { coordinator.insight }
     private var collapsed: Bool { coordinator.isHUDCollapsed }
@@ -173,6 +228,8 @@ struct CopilotHUD: View {
                     .frame(height: 1)
                     .padding(.horizontal, 18)
 
+                postCallSummaryBanner
+
                 if coordinator.activeTab == .chat, let notice = coordinator.notice {
                     Text(notice)
                         .font(.system(size: 12))
@@ -194,6 +251,69 @@ struct CopilotHUD: View {
                     .padding(.top, 6)
                     .padding(.bottom, 14)
             }
+        }
+        .overlay(alignment: .bottomTrailing) {
+            HUDResizeGrip { size in
+                coordinator.updateCustomExpandedSize(size, applyToPanel: false)
+            }
+            .frame(width: 16, height: 16)
+            .padding(5)
+            .help("拖动调整防窥屏大小")
+        }
+    }
+
+    @ViewBuilder
+    private var postCallSummaryBanner: some View {
+        if coordinator.isGeneratingAutoSummary {
+            HStack(spacing: 7) {
+                ProgressView().controlSize(.mini)
+                Text("会议已结束，正在自动生成会议总结…")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(AearTheme.ceruleanInk(scheme))
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 7)
+            .background(AearTheme.ceruleanTintFill(scheme), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+            .padding(.horizontal, 18)
+            .padding(.top, 8)
+        } else if let summary = coordinator.recentAutoSummary {
+            HStack(spacing: 7) {
+                Image(systemName: "sparkles")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(AearTheme.pineGreenInk(scheme))
+                Text("已生成总结：《\(summary.title)》")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                Button("查看") {
+                    coordinator.openSummaryInMainWindow(summary)
+                }
+                .buttonStyle(.plain)
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundStyle(AearTheme.ceruleanInk(scheme))
+                .padding(.horizontal, 8)
+                .padding(.vertical, 2.5)
+                .background(AearTheme.ceruleanTintFill(scheme), in: Capsule())
+
+                Button(action: coordinator.dismissAutoSummary) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(AearTheme.secondaryInk(scheme))
+                }
+                .buttonStyle(.plain)
+                .help("关闭提示")
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 7)
+            .background(
+                scheme == .dark ? Color.white.opacity(0.08) : AearTheme.pineGreen.opacity(0.10),
+                in: RoundedRectangle(cornerRadius: 11, style: .continuous)
+            )
+            .padding(.horizontal, 18)
+            .padding(.top, 8)
         }
     }
 
@@ -259,11 +379,7 @@ struct CopilotHUD: View {
                 .font(.system(size: 12, weight: .semibold))
                 .foregroundStyle(on ? AearTheme.pineGreenInk(scheme) : AearTheme.secondaryInk(scheme))
         }
-        .toggleStyle(.switch)
-        .controlSize(.mini)
-        // The panel floats above the active call without taking keyboard focus.
-        .environment(\.appearsActive, true)
-        .tint(Color(red: 0.10, green: 0.73, blue: 0.50))
+        .toggleStyle(HUDAutomationSwitchStyle())
         .disabled(unavailable != nil)
         .help(unavailable ?? help)
     }
@@ -293,137 +409,205 @@ struct CopilotHUD: View {
 
     // MARK: - Call & Workspace Context Strip (`#call`)
 
-    private var callStrip: some View {
+    private var workspaceCapsule: some View {
         let profile = coordinator.activeProfile
         let fileCount = coordinator.activeBrief.map { " · \($0.indexedFileCount)" } ?? ""
+        return Button(action: popWorkspaceMenu) {
+            HStack(spacing: 4.5) {
+                Image(systemName: profile != nil ? "folder.fill" : "folder")
+                    .font(.system(size: 11, weight: .medium))
+                Text((profile?.name ?? "关联工作区") + fileCount)
+                    .font(.system(size: 12, weight: .medium))
+                    .lineLimit(1)
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 8.5, weight: .semibold))
+                    .opacity(0.7)
+            }
+            .foregroundStyle(profile != nil ? AearTheme.ceruleanInk(scheme) : AearTheme.secondaryInk(scheme))
+            .padding(.horizontal, 9)
+            .padding(.vertical, 4)
+            .background(
+                profile != nil
+                    ? AearTheme.ceruleanTintFill(scheme)
+                    : AearTheme.neutralPillFill(scheme).opacity(0.9),
+                in: Capsule()
+            )
+            .overlay(
+                Capsule().strokeBorder(
+                    profile != nil
+                        ? AearTheme.cerulean.opacity(scheme == .dark ? 0.35 : 0.24)
+                        : (scheme == .dark ? Color.white.opacity(0.12) : Color.black.opacity(0.06)),
+                    lineWidth: 1
+                )
+            )
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .background(HUDMenuAnchor(box: workspaceMenuAnchor))
+        .fixedSize(horizontal: false, vertical: true)
+        .help(profile.map { "当前关联工作区：\($0.name)\(fileCount)（点击切换或更换文件夹）" } ?? "在会议中关联本地代码/文档工作区，方便 AI 实时查证")
+    }
+
+    private var audioAndLanguageControls: some View {
         let language = coordinator.peerLanguageMode
         return HStack(spacing: 6) {
-            if coordinator.inCall || !meeting.participants.isEmpty {
-                HStack(spacing: 5) {
-                    Image(systemName: "waveform")
-                        .font(.system(size: 11.5, weight: .semibold))
-                        .foregroundStyle(coordinator.isRecording ? AearTheme.coralAmber : AearTheme.secondaryInk(scheme))
-                    Text(callStatusSummary)
-                        .font(.system(size: 12.5, weight: .medium))
+            AudioQuickSetupMenu(controller: coordinator.recorder) {
+                HStack(spacing: 4) {
+                    Image(systemName: coordinator.recorder.isEffectiveCallMicMuted ? "mic.slash.fill" : "mic.fill")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(
+                            coordinator.recorder.hasAudioRoutingWarning
+                                ? Color.orange
+                                : (coordinator.recorder.isEffectiveCallMicMuted ? AearTheme.coralAmber : AearTheme.ceruleanInk(scheme))
+                        )
+                    Image(systemName: coordinator.recorder.isSystemAudioActive ? "headphones" : "speaker.wave.2")
+                        .font(.system(size: 10, weight: .medium))
                         .foregroundStyle(AearTheme.secondaryInk(scheme))
-                        .lineLimit(1)
-                }
-                .help(([meeting.meetingTitle ?? meeting.appDisplayName].compactMap { $0 } + meeting.participants).joined(separator: " · "))
-            } else {
-                Menu {
-                    Button("不绑定工作区") { coordinator.selectWorkspaceProfile(nil) }
-                    ForEach(coordinator.workspaceProfiles) { item in
-                        Button(item.name) { coordinator.selectWorkspaceProfile(item.id) }
-                    }
-                    Divider()
-                    if let profile {
-                        Button("编辑当前工作区…") { edit(profile) }
-                    }
-                    Button("新建备战工作区…") { edit(CopilotWorkspaceProfile(name: "")) }
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "folder")
-                            .font(.system(size: 11, weight: .medium))
-                        Text((profile?.name ?? "选择备战工作区") + fileCount)
-                            .font(.system(size: 12, weight: .medium))
-                            .lineLimit(1)
-                    }
-                    .foregroundStyle(AearTheme.secondaryInk(scheme))
-                }
-                .menuStyle(.borderlessButton)
-                .menuIndicator(.hidden)
-                .help(coordinator.sessionGoal.isEmpty ? "选择或新建会前备战工作区" : coordinator.sessionGoal)
-            }
-
-            sharingProtection.fixedSize()
-
-            if coordinator.isIndexingWorkspace {
-                ProgressView().controlSize(.mini)
-            }
-
-            Spacer(minLength: 4)
-
-            if let banner = coordinator.mentionBannerText {
-                Button(action: coordinator.dismissMentionBanner) {
-                    TahoeTagPill(text: "点到你了", style: .orange)
-                }
-                .buttonStyle(.plain)
-                .help("\(banner)（点击清除）")
-            } else {
-                if coordinator.inCall && !meeting.accessibilityAuthorized {
-                    Button("开启发言人识别", action: coordinator.requestAccessibilityForSpeakers)
-                        .buttonStyle(.plain)
+                    Text(coordinator.recorder.isEffectiveCallMicMuted ? "闭麦" : "音频")
                         .font(.system(size: 11.5, weight: .medium))
-                        .foregroundStyle(AearTheme.ceruleanInk(scheme))
+                        .foregroundStyle(AearTheme.secondaryInk(scheme))
                 }
+                .padding(.horizontal, 7)
+                .padding(.vertical, 2)
+                .background(
+                    coordinator.recorder.hasAudioRoutingWarning
+                        ? Color.orange.opacity(0.14)
+                        : AearTheme.neutralPillFill(scheme).opacity(0.8),
+                    in: Capsule()
+                )
+            }
+            .fixedSize()
+            .help("麦克风：\(coordinator.recorder.displayedInputName)\n外放：\(coordinator.recorder.displayedOutputName)\n点击自动检测或快捷切换")
 
-                if coordinator.inCall || !meeting.participants.isEmpty {
-                    Menu {
-                        Button("不绑定工作区") { coordinator.selectWorkspaceProfile(nil) }
-                        ForEach(coordinator.workspaceProfiles) { item in
-                            Button(item.name) { coordinator.selectWorkspaceProfile(item.id) }
-                        }
-                        Divider()
-                        if let profile {
-                            Button("编辑「\(profile.name)」…") { edit(profile) }
-                        }
-                        Button("新建备战工作区…") { edit(CopilotWorkspaceProfile(name: "")) }
-                    } label: {
-                        Image(systemName: "folder")
-                            .font(.system(size: 11.5, weight: .medium))
-                            .foregroundStyle(profile != nil ? AearTheme.ceruleanInk(scheme) : AearTheme.secondaryInk(scheme))
-                            .frame(width: 22, height: 22)
-                    }
-                    .menuStyle(.borderlessButton)
-                    .menuIndicator(.hidden)
-                    .help(profile.map { "备战工作区：\($0.name)\(fileCount)" } ?? "挂载备战工作区")
+            Menu {
+                ForEach(PeerLanguageMode.allCases, id: \.self) { mode in
+                    Button(mode.displayName) { coordinator.setPeerLanguageMode(mode) }
                 }
-
-                AudioQuickSetupMenu(controller: coordinator.recorder) {
-                    HStack(spacing: 4) {
-                        Image(systemName: coordinator.recorder.isEffectiveCallMicMuted ? "mic.slash.fill" : "mic.fill")
-                            .font(.system(size: 10.5, weight: .semibold))
-                            .foregroundStyle(
-                                coordinator.recorder.hasAudioRoutingWarning
-                                    ? Color.orange
-                                    : (coordinator.recorder.isEffectiveCallMicMuted ? AearTheme.coralAmber : AearTheme.ceruleanInk(scheme))
-                            )
-                        Image(systemName: coordinator.recorder.isSystemAudioActive ? "headphones" : "speaker.wave.2")
-                            .font(.system(size: 10, weight: .medium))
-                            .foregroundStyle(AearTheme.secondaryInk(scheme))
-                        Text(coordinator.recorder.isEffectiveCallMicMuted ? "闭麦" : "音频")
-                            .font(.system(size: 11.5, weight: .medium))
-                            .foregroundStyle(AearTheme.secondaryInk(scheme))
-                    }
+            } label: {
+                Text(language == .chinese ? "中文" : language == .english ? "EN 同传" : "中 / EN")
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(AearTheme.secondaryInk(scheme))
                     .padding(.horizontal, 7)
                     .padding(.vertical, 2)
-                    .background(
-                        coordinator.recorder.hasAudioRoutingWarning
-                            ? Color.orange.opacity(0.14)
-                            : AearTheme.neutralPillFill(scheme).opacity(0.8),
-                        in: Capsule()
-                    )
-                }
-                .fixedSize()
-                .help("麦克风：\(coordinator.recorder.displayedInputName)\n外放：\(coordinator.recorder.displayedOutputName)\n点击自动检测或快捷切换")
-
-                Menu {
-                    ForEach(PeerLanguageMode.allCases, id: \.self) { mode in
-                        Button(mode.displayName) { coordinator.setPeerLanguageMode(mode) }
-                    }
-                } label: {
-                    Text(language == .chinese ? "中文" : language == .english ? "EN 同传" : "中 / EN")
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundStyle(AearTheme.secondaryInk(scheme))
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 2)
-                        .background(AearTheme.neutralPillFill(scheme).opacity(0.8), in: Capsule())
-                }
-                .menuStyle(.borderlessButton)
-                .menuIndicator(.hidden)
-                .fixedSize()
-                .help("切换对方语言与同传模式")
+                    .background(AearTheme.neutralPillFill(scheme).opacity(0.8), in: Capsule())
             }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .help("切换对方语言与同传模式")
+        }
+    }
+
+    private var callStrip: some View {
+        let activeCall = coordinator.inCall || !meeting.participants.isEmpty
+        return Group {
+            if activeCall {
+                VStack(alignment: .leading, spacing: 7) {
+                    HStack(spacing: 6) {
+                        HStack(spacing: 5) {
+                            Image(systemName: "waveform")
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .foregroundStyle(coordinator.isRecording ? AearTheme.coralAmber : AearTheme.secondaryInk(scheme))
+                            Text(callStatusSummary)
+                                .font(.system(size: 12.5, weight: .medium))
+                                .foregroundStyle(AearTheme.secondaryInk(scheme))
+                                .lineLimit(1)
+                        }
+                        .help(([meeting.meetingTitle ?? meeting.appDisplayName].compactMap { $0 } + meeting.participants).joined(separator: " · "))
+
+                        sharingProtection.fixedSize()
+
+                        Spacer(minLength: 4)
+
+                        if let banner = coordinator.mentionBannerText {
+                            Button(action: coordinator.dismissMentionBanner) {
+                                TahoeTagPill(text: "点到你了", style: .orange)
+                            }
+                            .buttonStyle(.plain)
+                            .fixedSize()
+                            .help("\(banner)（点击清除）")
+                        }
+
+                        audioAndLanguageControls
+                    }
+
+                    HStack(spacing: 6) {
+                        workspaceCapsule
+
+                        if coordinator.isIndexingWorkspace {
+                            ProgressView().controlSize(.mini)
+                        }
+
+                        Spacer(minLength: 4)
+
+                        if coordinator.inCall && !meeting.accessibilityAuthorized {
+                            Button("开启发言人识别", action: coordinator.requestAccessibilityForSpeakers)
+                                .buttonStyle(.plain)
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundStyle(AearTheme.ceruleanInk(scheme))
+                                .fixedSize()
+                        }
+                    }
+                }
+            } else {
+                HStack(spacing: 6) {
+                    workspaceCapsule
+
+                    if coordinator.isIndexingWorkspace {
+                        ProgressView().controlSize(.mini)
+                    }
+
+                    sharingProtection.fixedSize()
+
+                    Spacer(minLength: 4)
+
+                    audioAndLanguageControls
+                }
+            }
+        }
+    }
+
+    private func popWorkspaceMenu() {
+        guard let anchor = workspaceMenuAnchor.view else { return }
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        var actions: [HUDMenuAction] = []
+
+        func addItem(_ title: String, state: NSControl.StateValue = .off, handler: @escaping @MainActor () -> Void) {
+            let target = HUDMenuAction(handler)
+            actions.append(target)
+            let item = NSMenuItem(title: title, action: #selector(HUDMenuAction.invoke), keyEquivalent: "")
+            item.target = target
+            item.state = state
+            menu.addItem(item)
+        }
+
+        addItem("选择文件夹直接关联…") { [coordinator] in
+            coordinator.quickBindWorkspaceFolder()
+        }
+
+        if !coordinator.workspaceProfiles.isEmpty {
+            menu.addItem(.separator())
+            for item in coordinator.workspaceProfiles {
+                let selected = item.id == coordinator.activeProfileID
+                addItem(item.name, state: selected ? .on : .off) { [coordinator] in
+                    coordinator.selectWorkspaceProfile(item.id)
+                }
+            }
+        }
+
+        menu.addItem(.separator())
+        if let profile = coordinator.activeProfile {
+            addItem("编辑「\(profile.name)」…") { edit(profile) }
+            addItem("取消关联工作区") { [coordinator] in
+                coordinator.selectWorkspaceProfile(nil)
+            }
+        }
+        addItem("新建备战工作区…") { edit(CopilotWorkspaceProfile(name: "")) }
+
+        // Keep action targets alive for the synchronous tracking loop of NSMenu.popUp.
+        withExtendedLifetime(actions) {
+            menu.popUp(positioning: nil, at: NSPoint(x: 0, y: anchor.bounds.height + 4), in: anchor)
         }
     }
 
@@ -448,105 +632,173 @@ struct CopilotHUD: View {
     private var teleprompterView: some View {
         GeometryReader { area in
             let searching = !insight.activeSearchStatus.isEmpty
-            let captionsHeight = min(coordinator.isTranscriptExpanded ? 230.0 : 138.0,
-                                     area.size.height * (coordinator.isTranscriptExpanded ? 0.64 : 0.43))
+            let captionsHeight = min(
+                coordinator.isTranscriptExpanded
+                    ? max(230.0, area.size.height * 0.48)
+                    : max(138.0, area.size.height * 0.28),
+                area.size.height * 0.68
+            )
             VStack(spacing: 0) {
                 captionsSection
                     .frame(height: captionsHeight)
                 Divider()
-                ScrollView(.vertical, showsIndicators: false) {
-                    VStack(alignment: .leading, spacing: 12) {
-                        if let notice = coordinator.notice {
-                            Text(notice)
-                                .font(.system(size: 13))
-                                .foregroundStyle(AearTheme.coralInk(scheme))
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                        if !insight.focus.isEmpty || !insight.subtext.isEmpty {
-                            VStack(alignment: .leading, spacing: 4) {
-                                HStack(alignment: .firstTextBaseline, spacing: 9) {
-                                    Text("对话焦点")
-                                        .font(.system(size: 13.5, weight: .semibold))
-                                        .foregroundStyle(AearTheme.secondaryInk(scheme))
-                                        .fixedSize()
-                                    if !insight.focus.isEmpty {
-                                        Text(insight.focus)
-                                            .font(.system(size: 15, weight: .medium))
-                                            .lineSpacing(3)
-                                            .lineLimit(searching ? 1 : nil)
-                                            .help(insight.focus)
+                ScrollViewReader { proxy in
+                    ScrollView(.vertical, showsIndicators: true) {
+                        VStack(alignment: .leading, spacing: 12) {
+                            Color.clear.frame(height: 0).id("insight-top")
+                            if let notice = coordinator.notice {
+                                Text(notice)
+                                    .font(.system(size: 13))
+                                    .foregroundStyle(AearTheme.coralInk(scheme))
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            if searching {
+                                HStack(spacing: 10) {
+                                    ProgressView().controlSize(.small)
+                                    // Tool names and raw arguments are for diagnostics only.
+                                    Text("正在查询本地资料…")
+                                        .font(.system(size: 16, weight: .semibold))
+                                        .foregroundStyle(AearTheme.pineGreenInk(scheme))
+                                        .lineLimit(2)
+                                }
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 14)
+                                .background(AearTheme.pineGreenInk(scheme).opacity(0.10),
+                                            in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+                            }
+                            if coordinator.hasActiveInsight {
+                                insightContentView(insight, keyPrefix: "active", compactFocus: searching)
+                            } else if !searching && coordinator.notice == nil {
+                                HStack(spacing: 8) {
+                                    if insight.isStreaming {
+                                        Image(systemName: "waveform")
+                                        Text("正在整理接话建议…")
+                                    } else if let reason = coordinator.automationUnavailable {
+                                        Image(systemName: "info.circle")
+                                        Text(reason)
+                                    } else if !coordinator.autoPromptEnabled {
+                                        Image(systemName: "pause.circle")
+                                        Text("自动提词已暂停，字幕继续更新。")
+                                    } else {
+                                        Image(systemName: "waveform")
+                                        Text("听到问题时，耳返会自动查资料，给你回复建议。")
                                     }
                                 }
-                                if !insight.subtext.isEmpty {
-                                    Text(insight.subtext)
-                                        .font(.system(size: 14))
-                                        .foregroundStyle(AearTheme.secondaryInk(scheme))
-                                        .lineSpacing(3)
-                                        .lineLimit(searching ? 1 : nil)
+                                .font(.system(size: 14))
+                                .foregroundStyle(AearTheme.secondaryInk(scheme))
+                            }
+                            if !coordinator.insightHistory.isEmpty {
+                                Divider().padding(.top, 2)
+                                HStack(spacing: 5) {
+                                    Image(systemName: "clock.arrow.circlepath")
+                                        .font(.system(size: 11, weight: .semibold))
+                                    Text("历史提词 · \(coordinator.insightHistory.count)")
+                                        .font(.system(size: 12, weight: .semibold))
+                                    Spacer()
+                                    Button("清空", action: coordinator.clearInsightHistory)
+                                        .buttonStyle(.plain)
+                                        .font(.system(size: 11.5))
+                                }
+                                .foregroundStyle(AearTheme.secondaryInk(scheme))
+
+                                ForEach(coordinator.insightHistory) { entry in
+                                    VStack(alignment: .leading, spacing: 10) {
+                                        insightContentView(
+                                            entry.snapshot,
+                                            keyPrefix: entry.id.uuidString,
+                                            timestampMS: entry.timestampMS
+                                        )
+                                    }
+                                    .frame(maxWidth: .infinity, alignment: .topLeading)
+                                    .padding(12)
+                                    .background(
+                                        scheme == .dark ? Color.white.opacity(0.045) : Color.white.opacity(0.52),
+                                        in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                    )
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                            .strokeBorder(
+                                                scheme == .dark ? Color.white.opacity(0.08) : Color.black.opacity(0.06),
+                                                lineWidth: 1
+                                            )
+                                    )
                                 }
                             }
-                            .textSelection(.enabled)
                         }
-                        if searching {
-                            HStack(spacing: 10) {
-                                ProgressView().controlSize(.small)
-                                // Tool names and raw arguments are for diagnostics only.
-                                Text("正在查询本地资料…")
-                                    .font(.system(size: 16, weight: .semibold))
-                                    .foregroundStyle(AearTheme.pineGreenInk(scheme))
-                                    .lineLimit(2)
+                        .frame(maxWidth: .infinity, alignment: .topLeading)
+                        .padding(.vertical, 14)
+                    }
+                    .onChange(of: insight.lastUpdatedMS) { _, _ in
+                        if insight.isManualPrompt && !coordinator.hasActiveInsight {
+                            withAnimation(.easeOut(duration: 0.16)) {
+                                proxy.scrollTo("insight-top", anchor: .top)
                             }
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 14)
-                            .background(AearTheme.pineGreenInk(scheme).opacity(0.10),
-                                        in: RoundedRectangle(cornerRadius: 13, style: .continuous))
-                        }
-                        evidenceBlock
-                        if !insight.replies.isEmpty { repliesBlock }
-                        if !insight.interjectionCue.isEmpty {
-                            HStack(alignment: .firstTextBaseline, spacing: 7) {
-                                Image(systemName: "clock")
-                                Text(insight.interjectionCue)
-                            }
-                            .font(.system(size: 14, weight: .medium))
-                            .foregroundStyle(AearTheme.secondaryInk(scheme))
-                            .accessibilityLabel("插话时机，\(insight.interjectionCue)")
-                        }
-                        if !coordinator.hasActiveInsight && !searching && coordinator.notice == nil {
-                            HStack(spacing: 8) {
-                                if insight.isStreaming {
-                                    Image(systemName: "waveform")
-                                    Text("正在整理接话建议…")
-                                } else if let reason = coordinator.automationUnavailable {
-                                    Image(systemName: "info.circle")
-                                    Text(reason)
-                                } else if !coordinator.autoPromptEnabled {
-                                    Image(systemName: "pause.circle")
-                                    Text("自动提词已暂停，字幕继续更新。")
-                                } else {
-                                    Image(systemName: "waveform")
-                                    Text("听到问题时，耳返会自动查资料，给你回复建议。")
-                                }
-                            }
-                            .font(.system(size: 14))
-                            .foregroundStyle(AearTheme.secondaryInk(scheme))
                         }
                     }
-                    .frame(maxWidth: .infinity, alignment: .topLeading)
-                    .padding(.vertical, 14)
                 }
-                // Bring a new lookup into view after a long reply without
-                // changing the user's position in the live transcript.
-                .id(searching)
             }
             .padding(.horizontal, 18)
         }
     }
 
     @ViewBuilder
-    private var evidenceBlock: some View {
-        if let item = insight.evidence {
+    private func insightContentView(
+        _ item: CopilotInsightSnapshot,
+        keyPrefix: String,
+        timestampMS: Int64? = nil,
+        compactFocus: Bool = false
+    ) -> some View {
+        if !item.focus.isEmpty || !item.subtext.isEmpty || timestampMS != nil {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(alignment: .firstTextBaseline, spacing: 9) {
+                    Text("对话焦点")
+                        .font(.system(size: timestampMS == nil ? 13.5 : 12.5, weight: .semibold))
+                        .foregroundStyle(AearTheme.secondaryInk(scheme))
+                        .fixedSize()
+                    if !item.focus.isEmpty {
+                        Text(item.focus)
+                            .font(.system(size: timestampMS == nil ? 15 : 14, weight: .medium))
+                            .lineSpacing(3)
+                            .lineLimit(compactFocus ? 1 : nil)
+                            .help(item.focus)
+                    }
+                    if let timestampMS {
+                        Spacer(minLength: 4)
+                        Text(Self.historyClock.string(from: Date(timeIntervalSince1970: Double(timestampMS) / 1000)))
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundStyle(AearTheme.secondaryInk(scheme).opacity(0.8))
+                            .fixedSize()
+                    }
+                }
+                if !item.subtext.isEmpty {
+                    Text(item.subtext)
+                        .font(.system(size: timestampMS == nil ? 14 : 13))
+                        .foregroundStyle(AearTheme.secondaryInk(scheme))
+                        .lineSpacing(3)
+                        .lineLimit(compactFocus ? 1 : nil)
+                }
+            }
+            .textSelection(.enabled)
+        }
+        evidenceCardView(item.evidence)
+        if !item.replies.isEmpty {
+            repliesListView(item.replies, keyPrefix: keyPrefix)
+        }
+        if !item.interjectionCue.isEmpty {
+            HStack(alignment: .firstTextBaseline, spacing: 7) {
+                Image(systemName: "clock")
+                Text(item.interjectionCue)
+            }
+            .font(.system(size: timestampMS == nil ? 14 : 13, weight: .medium))
+            .foregroundStyle(AearTheme.secondaryInk(scheme))
+            .accessibilityLabel("插话时机，\(item.interjectionCue)")
+        }
+    }
+
+    @ViewBuilder
+    private func evidenceCardView(_ evidence: CopilotEvidenceCard?) -> some View {
+        if let item = evidence {
             VStack(alignment: .leading, spacing: 7) {
                 if item.isFactMismatchWarning {
                     TahoeTagPill(text: "事实出入", style: .orange, symbol: "exclamationmark.triangle")
@@ -570,10 +822,11 @@ struct CopilotHUD: View {
         }
     }
 
-    private var repliesBlock: some View {
+    private func repliesListView(_ replies: [CopilotReplyOption], keyPrefix: String) -> some View {
         VStack(spacing: 9) {
-            ForEach(Array(insight.replies.prefix(2).enumerated()), id: \.offset) { index, reply in
-                let isHovered = hoveredReply == index
+            ForEach(Array(replies.prefix(2).enumerated()), id: \.offset) { index, reply in
+                let hoverKey = "\(keyPrefix)-\(index)"
+                let isHovered = hoveredReplyKey == hoverKey
                 Button { copy(reply.primaryText) } label: {
                     VStack(alignment: .leading, spacing: 5) {
                         HStack {
@@ -629,7 +882,7 @@ struct CopilotHUD: View {
                 }
                 .buttonStyle(.plain)
                 .help("点击复制这段话术")
-                .onHover { hoveredReply = $0 ? index : nil }
+                .onHover { hoveredReplyKey = $0 ? hoverKey : nil }
             }
         }
     }
@@ -995,5 +1248,104 @@ struct CopilotHUD: View {
             do { try await Task.sleep(for: .seconds(1.4)) } catch { return }
             copied = nil
         }
+    }
+}
+
+@MainActor
+private final class WeakAnchorView {
+    weak var view: NSView?
+}
+
+private final class FlippedMenuAnchorNSView: NSView {
+    override var isFlipped: Bool { true }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override var mouseDownCanMoveWindow: Bool { false }
+}
+
+private struct HUDMenuAnchor: NSViewRepresentable {
+    let box: WeakAnchorView
+
+    func makeNSView(context: Context) -> NSView {
+        let view = FlippedMenuAnchorNSView()
+        box.view = view
+        return view
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        box.view = nsView
+    }
+}
+
+@MainActor
+private final class HUDMenuAction: NSObject {
+    private let handler: @MainActor () -> Void
+    init(_ handler: @escaping @MainActor () -> Void) { self.handler = handler }
+    @objc func invoke() { handler() }
+}
+
+private final class HUDResizeGripNSView: NSView {
+    var onResizeFinished: ((NSSize) -> Void)?
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override var mouseDownCanMoveWindow: Bool { false }
+
+    override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
+        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        let strokeColor = isDark
+            ? NSColor.white.withAlphaComponent(0.28)
+            : NSColor.black.withAlphaComponent(0.22)
+        strokeColor.setStroke()
+
+        let path = NSBezierPath()
+        path.lineWidth = 1.25
+        path.lineCapStyle = .round
+        let inset: CGFloat = 2.5
+        for offset: CGFloat in [0, 4, 8] {
+            path.move(to: NSPoint(x: bounds.maxX - inset - offset, y: bounds.minY + inset))
+            path.line(to: NSPoint(x: bounds.maxX - inset, y: bounds.minY + inset + offset))
+        }
+        path.stroke()
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        guard let window else { return }
+        let startPoint = NSEvent.mouseLocation
+        let startFrame = window.frame
+        let minSize = window.minSize
+        let maxSize = window.maxSize
+
+        while let next = window.nextEvent(matching: [.leftMouseDragged, .leftMouseUp]) {
+            let current = NSEvent.mouseLocation
+            let dx = current.x - startPoint.x
+            let dy = startPoint.y - current.y
+            let width = min(max(startFrame.width + dx, minSize.width), maxSize.width)
+            let height = min(max(startFrame.height + dy, minSize.height), maxSize.height)
+            let updated = NSRect(
+                x: startFrame.minX,
+                y: startFrame.maxY - height,
+                width: width,
+                height: height
+            )
+            window.setFrame(updated, display: true)
+            if next.type == .leftMouseUp {
+                onResizeFinished?(window.frame.size)
+                break
+            }
+        }
+    }
+}
+
+private struct HUDResizeGrip: NSViewRepresentable {
+    let onResizeFinished: (NSSize) -> Void
+
+    func makeNSView(context: Context) -> HUDResizeGripNSView {
+        let view = HUDResizeGripNSView()
+        view.onResizeFinished = onResizeFinished
+        return view
+    }
+
+    func updateNSView(_ nsView: HUDResizeGripNSView, context: Context) {
+        nsView.onResizeFinished = onResizeFinished
     }
 }

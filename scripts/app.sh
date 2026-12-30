@@ -30,13 +30,18 @@ APP="$ROOT/build/Earpiece.app"
 rm -rf "$APP"
 cp -R "$ROOT/build/DerivedData/Build/Products/Debug/Earpiece.app" "$APP"
 
+swift build -c debug --product aearctl
+cp "$(swift build -c debug --show-bin-path)/aearctl" "$APP/Contents/MacOS/aearctl"
+
 IDENTITY="$(security find-identity -v -p codesigning 2>/dev/null | grep 'Apple Development' | head -1 | awk '{print $2}' || true)"
 if [[ -n "$IDENTITY" ]]; then
   find "$APP/Contents" \( -name "*.dylib" -o -name "*.framework" -o -name "*.xpc" \) -print0 | while IFS= read -r -d '' item; do
     codesign --force --options runtime --sign "$IDENTITY" "$item" 2>/dev/null
   done
+  codesign --force --options runtime --entitlements "$ROOT/A-ear/A-ear.entitlements" --sign "$IDENTITY" "$APP/Contents/MacOS/aearctl"
   codesign --force --options runtime --entitlements "$ROOT/A-ear/A-ear.entitlements" --sign "$IDENTITY" "$APP" 2>/dev/null
 else
+  codesign --force --sign - --entitlements "$ROOT/A-ear/A-ear.entitlements" "$APP"
   echo "提示：未找到 Apple Development 证书，$APP 将使用 ad-hoc 签名（每次重新构建可能需重新授麦克风权限）。" >&2
 fi
 

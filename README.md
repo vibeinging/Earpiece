@@ -63,11 +63,12 @@
 
 ### 1. 共享屏幕也看不见的「隐身小窗」（Mac `⌥⌘E` / Win `Alt+Ctrl+E`）
 通话中按一下快捷键，耳返小窗就会浮在手边。我们在窗口底层直接开了系统级防捕获属性（macOS `NSPanel.sharingType = .none` / Windows `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)`）——**哪怕你正在腾讯会议、飞书、Zoom 里投屏演示，对方屏幕上也干干净净，只有你自己看得见提示。**
-- **对方话里藏着什么顾虑？** 一眼给你标出来；
+- **对方话里藏着什么顾虑？** 一眼给你标出来；「对话焦点」下方自动保留**整场历史提词**，随时上下滚动回看前面的查证与建议；
 - **该怎么接话？** 实时给你**两条不同态度的口语原话**，不用动脑子，照着念就行，还会提示你怎么自然插话；
-- **对方飙英语？** 原话底下**实时滚出中文字幕**，连给你的接话提示都配好了「地道英文照念句 + 中文意思」；开完会搜中文也能直接翻出那句英文。
+- **对方飙英语？** 原话底下**实时滚出中文字幕**，连给你的接话提示都配好了「地道英文照念句 + 中文意思」；开完会搜中文也能直接翻出那句英文；
+- **自由缩放、会中切工作区、挂断保留复盘**：任意拖拽边缘或右下角手柄调整小窗尺寸并自动记忆；开会中途忘选项目目录？直接在小窗里一键关联/切换工作区且不断字幕；挂断电话后小窗**不会自动关掉、也不清空现场记录**，同时在顶部显示自动总结进度，等你复盘完再手动关闭。
 
-**会中只看自己需要的提示。** 当前开发版的 Mac 和 Windows 浮窗左上角有两个独立开关。开启「自动提词」，耳返会在对方提问、点名或谈到先前约定时查资料、给出回复建议。开启「自动翻译」，英语发言下方会显示中文。两项都能随时暂停，原话和手动提问仍可用。使用前请先启用副驾并配置好 AI 模型。
+**会中只看自己需要的提示。** 浮窗左上角有两个独立开关：开启「自动提词」，耳返会在对方提问、点名或谈到先前约定时查资料、给出回复建议；开启「自动翻译」，英语发言下方会显示中文。两项都能随时暂停，原话和手动提问仍可用。使用前请先启用副驾并配置好 AI 模型。
 
 ### 2. 会上实时 `grep` 最新代码，对方说错了当场亮 `⚠️`
 开会前花 **10 秒**，把今天要聊的代码/文档文件夹和以前相关的老会议勾进去（支持 `.swift / .py / .go / .ts / .rs / .java / .md / .pdf / .docx` 等）。  
@@ -83,9 +84,9 @@
 系统自带听写一遇到“中英夹杂 + 技术词”就满屏乱码。我们直接内置了开源 **`SenseVoice-Small`** 端侧语音小模型，还会自动拿你项目里的类名、接口名给同音字纠错。  
 担心本地跑模型吃内存？我们专门做了动态内存管家：**开完会闲置满 10 分钟，模型自动从内存卸载，干干净净腾出约 450MB 内存。哪怕是 8G 内存的 MacBook Air，或者几年前的老款 Intel Mac，照样丝滑运行。**
 
-### 5. 8 秒认出你的声音 + 挂断 30 秒待办自动挂上屏幕顶
+### 5. 8 秒认出你的声音 + 挂断即出「五段式」正式纪要与悬浮待办
 - **8 秒录一句你的声音**：办公室隔壁工位聊得再热闹，没你开口就自动折叠成「旁听」，绝不乱塞进你的待办；开大会只听不说，点一下「闭麦听会（仅电脑声）」就只录对方，硬件静音键还会自动联动。
-- **挂断 30 秒出纪要和悬浮待办**：精炼好的重点和待办自动挂进屏幕最上方的极简小条——**鼠标滑过去就展开，点哪条待办直接跳回当时的总结，点一下时间戳立刻回听那句原声。** 还能一键导出 `earpiece` Skill，让 Claude Code、Codex、Antigravity 直接查你以前的会议记录。
+- **挂断立刻封存转写，自动生成五段式高管级纪要**：即使在全天录音模式下，挂断电话也会立刻切分并转写尾段，同时按新通话事件自动拆分 5 分钟内连打的两通电话。内置**五段式平实公文风纪要引擎**（`核心结论` → `核心现状/业务痛点梳理` → `解决方案/落地路径规划` → `后续行动安排` → `待办`），优先结合 `[我的速记]` 纠正 ASR 谐音、破除时间流水账、过滤个人排期寒暄并做角色抽象；一键复制即可直接发群，支持一键重新生成，提炼出的待办自动挂上屏幕顶部极简悬浮条——**鼠标滑过去就展开，点时间戳立刻回听原声。**
 
 ---
 
@@ -114,30 +115,30 @@
   </tr>
 </table>
 
-### 3. 开完会直接进 AI 写代码：DSH 插件 · MCP Server · Agent Skill
+### 3. 开完会直接进 AI 写代码：DSH 左侧栏独立插件 · MCP Server · Agent Skill
 
-开会只是上半场，落地改代码、拆任务才是下半场。耳返把录音、原话、纪要和待办以同构的本地 SQLite（`earpiece.sqlite3`）和实时流（`live.json`）开放给你常用的本机 AI 工具：
+开会只是上半场，落地改代码、拆任务才是下半场。耳返支持**两种独立使用形态**，底层共享同构本地库（`earpiece.sqlite3` + `live.json`）：
 
-- **DeepSeek Harness（DSH）官方原生插件 [`@vibeinging/dsh-earpiece`](plugins/dsh-earpiece/README.md)**（Mac / Windows 通用）：
+- **DeepSeek Harness（DSH）官方左侧栏插件 [`@vibeinging/dsh-earpiece`](plugins/dsh-earpiece/README.md)**（Mac / Windows 通用，**无需安装桌面 App 也能独立开箱即用**）：
   ```sh
   dsh plugin --profile web add -w @vibeinging/dsh-earpiece
   ```
-  装好后在 DSH 会话顶部直接多出一个 **「耳返」会议工作台**（`conversation.view`）与标题栏快捷入口：会中看实时双轨原话、点时间戳原地回听原声、**勾选几句原话一键塞进当前 DSH 输入框**；还能配合 `@vibeinging/dsh-session-teams` 拉起开发/测试多窗口并行改代码，测试跑通后自动勾掉耳返桌面顶部悬浮条里的对应待办。
-- **标准 MCP Server & Agent Skill**：在「设置 → 连接外部 AI」里一键接入 **Codex / Claude Code / Cursor / Antigravity**，随时直接问 AI *“查一下今天评审会王总说的超时细节，顺手帮我改完”*。
+  装好后在 DSH 左侧栏直接出现 **「耳返」工作台**：一键在 DSH 内启用本机录音引擎与 `SenseVoice-Small` 离线模型，支持「仅会议 / 持续录音」自动监听与「闭麦听会」；零碎环境音自动折叠、会中随手记 `[我的速记]`、点原话直接回听录音；**挂断电话自动调用 DSH Agent 生成五段式纪要与待办**（无需另填 API Key），并可在内嵌的当前工作区对话里直接对照会议原话改代码、勾掉待办。
+- **标准 MCP Server & Agent Skill**：在桌面版「设置 → 连接外部 AI」里一键接入 **Codex / Claude Code / Cursor / Antigravity**，随时直接问 AI *“查一下今天评审会敲定的超时细节，顺手帮我改完”*。
 
 ---
 
 ## 3 步用起来
 
 1. **下载安装**：去 [官方网站](https://vibeinging.github.io/Earpiece/) 或 [GitHub Releases](https://github.com/vibeinging/Earpiece/releases) 获取对应平台的安装包：
-   - **macOS 14.0+**（双击拖进「应用程序」）：通用版 `Earpiece-0.2.0.dmg`（M1–M4 / Intel）或 Intel 专享轻量版 `Earpiece-0.2.0-intel-x86_64.dmg`
+   - **macOS 14.0+**（双击拖进「应用程序」）：通用版 `Earpiece-0.2.1.dmg`（M1–M4 / Intel）或 Intel 专享轻量版 `Earpiece-0.2.1-intel-x86_64.dmg`
    - **Windows 10/11**（NSIS `.exe` / `.msi`，支持 WASAPI 进程回环与防投屏隐身）：见 [Windows 使用与构建说明](windows/README.md)（由 GitHub Actions `Windows release` 自动打包，也可本地一键构建）
 2. **点两下授权，顺手配好模型**：
    - 跟着弹窗允许**麦克风**和系统音频采集（macOS 为「仅系统音频录制」，无需录屏画面权限；Windows 走原生 WASAPI 无需虚拟声卡）。默认推荐 **「仅通话 / 开会时自动录」**，平时静默待命零打扰，检测到会议自动双轨开录。
    - 在「设置 → AI 与声纹」里一键下好本机 **`SenseVoice-Small`** 离线语音模型，再填上你自己的大模型（DeepSeek、OpenAI、豆包，或者本机免费不联网的 Ollama / [Mako](https://github.com/vibeinging/mako) 都行；极速模型不填就默认用主模型）。
-3. **会前 10 秒勾目录，会中呼出隐身小窗**：
-   - 会前选好项目文件夹、勾一下相关的老会议，写一句本场目标；
-   - 电话一通按 **`⌥⌘E`**（Windows 为 **`Alt+Ctrl+E`**）唤出隐身小窗，切中文会议、英语同传或双语模式就行；挂断 30 秒自动出纪要和顶部待办。
+3. **会前或会中一键关联目录，挂断自动收口**：
+   - 会前（或开会中途直接在小窗内）选好项目文件夹、勾一下相关的老会议；
+   - 电话一通按 **`⌥⌘E`**（Windows 为 **`Alt+Ctrl+E`**）唤出可自由缩放的隐身小窗，切中文会议、英语同传或双语模式；挂断即刻自动生成五段式纪要与顶部待办，小窗保持打开方便复盘。
    - **常用快捷键**：
      - macOS：`⌥⌘E` 开关耳返小窗 · `⌘K` 搜历史 · `⌥⌘R` 开始/暂停录音 · `⌥⌘N` 随手记一笔
      - Windows：`Alt+Ctrl+E` 开关耳返小窗 · `Ctrl+K` 搜历史 · `Alt+Ctrl+R` 开始/暂停录音 · `Alt+Ctrl+N` 随手记一笔
@@ -219,7 +220,7 @@
   - `windows/src-tauri/` & `windows/src/`：Tauri v2 桌面总装与 5 窗口 React/TS 界面
   - `.github/workflows/windows-release.yml`：Windows CI 门禁与 NSIS `.exe` / `.msi` 自动发版
 - **DeepSeek Harness（DSH）官方插件**
-  - `plugins/dsh-earpiece/`：`@vibeinging/dsh-earpiece` 独立 npm 包（Node 内置 `node:sqlite` 零编译、5 个 DSH Agent 工具、官方 `conversation.view` 全页会议工作台 + 原声回放 + 划句直写输入框、兼容 Mac `aearctl daemon` 与 Windows `earpiece-daemon`）
+  - `plugins/dsh-earpiece/`：`@vibeinging/dsh-earpiece` 独立 npm 包（Node 内置 `node:sqlite` 零编译、6 个 DSH Agent 工具含 `earpiece_save_summary`、DSH 左侧栏独立工作台、一键装引擎与离线模型、会后自动调用 DSH Agent 生成五段式纪要、零碎片段折叠与速记读写、原声回放、兼容 Mac `aearctl daemon` 与 Windows `earpiece-daemon`）
 - **其他**：`website/`（官网源码）、`Tests/`（XCTest）、`scripts/`（`app.sh` / `cli.sh` / `release.sh`）
 
 ### 调试环境变量
@@ -243,7 +244,7 @@ pnpm test && pnpm build                            # 运行前端单测与生产
 
 # 3. DSH 插件（@vibeinging/dsh-earpiece）
 cd plugins/dsh-earpiece
-pnpm install && pnpm run check                     # lint + typecheck + 41 单测 + 构建 + 包体纯度校验
+pnpm install && pnpm run check                     # lint + typecheck + 75 单测 + 构建 + 包体纯度校验
 dsh plugin --profile web add -w "$PWD"             # 本地装入 DSH web profile 联调
 ```
 

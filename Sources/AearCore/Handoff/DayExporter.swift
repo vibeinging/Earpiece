@@ -248,7 +248,12 @@ public enum DayExporter {
             chunks: chunks,
             callEventTimesMS: callEvents
         )
-        let conversations = ConversationGrouper.group(segments, callChunkIDs: callChunkIDs, chunkOrigins: chunkOrigins)
+        let conversations = ConversationGrouper.group(
+            segments,
+            callChunkIDs: callChunkIDs,
+            chunkOrigins: chunkOrigins,
+            callEventTimesMS: callEvents
+        )
         guard !conversations.isEmpty else { return nil }
 
         let states = try store.transcripts(chunkIDs: chunks.map(\.id))
