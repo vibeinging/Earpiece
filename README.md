@@ -6,6 +6,14 @@
 
 **开会时，只有你自己看得见的桌面「隐形提词器」（macOS & Windows）**
 
+<a href="https://vibeinging.github.io/Earpiece/demo/"><img src="website/demo/lab.webp" width="720" alt="播放 60 秒组会演示。导师突然点名，去掉数据增强后，准确率降了多少？" /></a>
+
+**[▶ 观看 60 秒组会演示](https://vibeinging.github.io/Earpiece/demo/)** · [下载视频](https://github.com/vibeinging/Earpiece/releases/download/v0.2.0/Earpiece-Lab-Demo-zh-CN.mp4)
+
+导师追问实验数据，耳返自动核对实验表和上周的组会记录，给出回复建议，标明数据出处。
+
+<sub>macOS 开发版演示 · 示例数据 · 合成旁白<br />角色原型 上善无形 · 鲸鱼娘设计 ZipZipPipe · 视频及封面改编自 DSH-Grind 演示，按 <a href="https://creativecommons.org/licenses/by-nc-sa/4.0/deed.zh-hans">CC BY-NC-SA 4.0</a> 分享</sub>
+
 看过演唱会的人都知道，歌手耳朵里都戴着一副**「耳返」**：台下观众什么都听不见，但歌手能听见节拍和实时提示，所以永远不会忘词、不会抢拍。  
 我们做的，就是装在你电脑里的这副「隐形耳返」：**共享屏幕时别人看不见它，但整场会它都在悄悄帮你翻代码、译英语、递台词，挂断电话顺手把纪要和待办全理好，还能直接接进 DeepSeek Harness（DSH）、Codex、Claude Code 接着改代码。**
 
