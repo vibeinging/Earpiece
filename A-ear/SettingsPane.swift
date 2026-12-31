@@ -363,18 +363,41 @@ struct SettingsPane: View {
                                 }
 
                                 VStack(alignment: .leading, spacing: 4) {
-                                    Text("额外请求体（JSON 对象）")
-                                        .font(AearFont.callout)
-                                    TextField("{\"reasoning_effort\":\"none\"}", text: setting(\.llm.extraBodyJSON), axis: .vertical)
+                                    HStack(spacing: 12) {
+                                        Text("额外请求体（JSON 对象）")
+                                            .font(AearFont.callout)
+                                        Spacer()
+                                        Button("填入关思考示例") {
+                                            controller.updateSettings { $0.llm.extraBodyJSON = #"{"reasoning_effort":"none"}"# }
+                                        }
+                                        .font(AearFont.meta)
+                                        .buttonStyle(.borderless)
+                                        Button("清空") {
+                                            controller.updateSettings { $0.llm.extraBodyJSON = "" }
+                                        }
+                                        .font(AearFont.meta)
+                                        .buttonStyle(.borderless)
+                                        .disabled(controller.settings.llm.extraBodyJSON.isEmpty)
+                                    }
+                                    TextField("留空不附加额外请求参数", text: setting(\.llm.extraBodyJSON), axis: .vertical)
                                         .textFieldStyle(.roundedBorder)
                                         .font(AearFont.mono)
                                         .lineLimit(1...4)
                                 }
 
                                 VStack(alignment: .leading, spacing: 4) {
-                                    Text("额外请求头（JSON 对象，值为字符串）")
-                                        .font(AearFont.callout)
-                                    TextField("{\"X-Custom-Header\":\"value\"}", text: setting(\.llm.extraHeadersJSON), axis: .vertical)
+                                    HStack(spacing: 12) {
+                                        Text("额外请求头（JSON 对象，值为字符串）")
+                                            .font(AearFont.callout)
+                                        Spacer()
+                                        Button("清空") {
+                                            controller.updateSettings { $0.llm.extraHeadersJSON = "" }
+                                        }
+                                        .font(AearFont.meta)
+                                        .buttonStyle(.borderless)
+                                        .disabled(controller.settings.llm.extraHeadersJSON.isEmpty)
+                                    }
+                                    TextField("留空不附加额外请求头", text: setting(\.llm.extraHeadersJSON), axis: .vertical)
                                         .textFieldStyle(.roundedBorder)
                                         .font(AearFont.mono)
                                         .lineLimit(1...3)
@@ -386,7 +409,7 @@ struct SettingsPane: View {
                                         .foregroundStyle(.orange)
                                 }
 
-                                Text("对测试连接、纪要、分段摘要、重叠纠错、实时副驾与翻译的所有请求生效。额外请求体中的同名键会覆盖内置值（例如 temperature、max_tokens、reasoning_effort、chat_template_kwargs）。")
+                                Text("示例：额外请求体如 {\"reasoning_effort\":\"none\"}（关思考）或 {\"chat_template_kwargs\":{\"thinking\":false}}；额外请求头如 {\"X-Custom-Header\":\"value\"}。所有模型请求均携带这些配置，额外请求体中的同名键覆盖内置值（如 temperature、max_tokens）。")
                                     .font(AearFont.meta)
                                     .foregroundStyle(.secondary)
                                     .fixedSize(horizontal: false, vertical: true)
