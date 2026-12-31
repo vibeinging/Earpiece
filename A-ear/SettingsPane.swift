@@ -22,6 +22,9 @@ struct SettingsPane: View {
     @State private var llmKeySaved = false
     @State private var showCopilotAdvanced = false
     @State private var showLLMAutomation = false
+    @State private var showLLMRequestAdvanced = false
+    @State private var llmTemperatureText = ""
+    @State private var llmMaxTokensText = ""
     @State private var showSilentAudioAdvanced = false
     @State private var selectedTab: SettingsTab = .intelligence
 
@@ -322,6 +325,80 @@ struct SettingsPane: View {
                         }
                         .font(AearFont.metaMedium)
                         .foregroundStyle(.secondary)
+
+                        DisclosureGroup("高级请求参数", isExpanded: $showLLMRequestAdvanced) {
+                            VStack(alignment: .leading, spacing: 10) {
+                                LabeledContent("温度覆盖") {
+                                    TextField("默认", text: $llmTemperatureText)
+                                        .frame(width: 90)
+                                    Text("0–2，留空用场景默认")
+                                        .font(AearFont.meta)
+                                        .foregroundStyle(.secondary)
+                                }
+                                .font(AearFont.callout)
+                                .onChange(of: llmTemperatureText) { _, newValue in
+                                    let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
+                                    if trimmed.isEmpty {
+                                        controller.updateSettings { $0.llm.temperatureOverride = nil }
+                                    } else if let value = Double(trimmed) {
+                                        controller.updateSettings { $0.llm.temperatureOverride = value }
+                                    }
+                                }
+
+                                LabeledContent("Max Tokens 覆盖") {
+                                    TextField("默认", text: $llmMaxTokensText)
+                                        .frame(width: 90)
+                                    Text("正整数，留空用默认")
+                                        .font(AearFont.meta)
+                                        .foregroundStyle(.secondary)
+                                }
+                                .font(AearFont.callout)
+                                .onChange(of: llmMaxTokensText) { _, newValue in
+                                    let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
+                                    if trimmed.isEmpty {
+                                        controller.updateSettings { $0.llm.maxTokensOverride = nil }
+                                    } else if let value = Int(trimmed) {
+                                        controller.updateSettings { $0.llm.maxTokensOverride = value }
+                                    }
+                                }
+
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text("额外请求体（JSON 对象）")
+                                        .font(AearFont.callout)
+                                    TextField("{\"reasoning_effort\":\"none\"}", text: setting(\.llm.extraBodyJSON), axis: .vertical)
+                                        .textFieldStyle(.roundedBorder)
+                                        .font(AearFont.mono)
+                                        .lineLimit(1...4)
+                                }
+
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text("额外请求头（JSON 对象，值为字符串）")
+                                        .font(AearFont.callout)
+                                    TextField("{\"X-Custom-Header\":\"value\"}", text: setting(\.llm.extraHeadersJSON), axis: .vertical)
+                                        .textFieldStyle(.roundedBorder)
+                                        .font(AearFont.mono)
+                                        .lineLimit(1...3)
+                                }
+
+                                if let hint = llmRequestOverridesHint {
+                                    Label(hint, systemImage: "exclamationmark.triangle.fill")
+                                        .font(AearFont.meta)
+                                        .foregroundStyle(.orange)
+                                }
+
+                                Text("对测试连接、纪要、分段摘要、重叠纠错、实时副驾与翻译的所有请求生效。额外请求体中的同名键会覆盖内置值（例如 temperature、max_tokens、reasoning_effort、chat_template_kwargs）。")
+                                    .font(AearFont.meta)
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            .padding(.top, 8)
+                            .onAppear {
+                                llmTemperatureText = controller.settings.llm.temperatureOverride.map { "\($0)" } ?? ""
+                                llmMaxTokensText = controller.settings.llm.maxTokensOverride.map { "\($0)" } ?? ""
+                            }
+                        }
+                        .font(AearFont.metaMedium)
+                        .foregroundStyle(.secondary)
                     }
                     .padding(14)
                     .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
@@ -416,6 +493,22 @@ struct SettingsPane: View {
                 }
             }
         )
+    }
+
+    private var llmRequestOverridesHint: String? {
+        let temp = llmTemperatureText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !temp.isEmpty {
+            guard let value = Double(temp), (0...2).contains(value) else {
+                return "温度覆盖需为 0 到 2 之间的数字，留空则使用默认温度。"
+            }
+        }
+        let maxTokens = llmMaxTokensText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !maxTokens.isEmpty {
+            guard let value = Int(maxTokens), value > 0 else {
+                return "Max Tokens 覆盖需为正整数，留空则使用默认上限。"
+            }
+        }
+        return controller.settings.llm.requestOverridesError
     }
 
     private var recordingCard: some View {

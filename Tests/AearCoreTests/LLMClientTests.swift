@@ -484,6 +484,163 @@ final class LLMClientTests: AearTestCase {
         XCTAssertEqual(searchJSON["count"] as? Int, 1)
     }
 
+    private final class CaptureStreamTransport: LLMStreamingTransport, @unchecked Sendable {
+        private let lock = NSLock()
+        private(set) var requests: [URLRequest] = []
+        private let deltas: [String]
+
+        init(deltas: [String]) {
+            self.deltas = deltas
+        }
+
+        func stream(_ request: URLRequest) async throws -> AsyncThrowingStream<String, Error> {
+            lock.lock()
+            requests.append(request)
+            lock.unlock()
+            return AsyncThrowingStream { continuation in
+                for delta in deltas { continuation.yield(delta) }
+                continuation.finish()
+            }
+        }
+    }
+
+    private func bodyObject(_ request: URLRequest) throws -> [String: Any] {
+        let data = try XCTUnwrap(request.httpBody)
+        return try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+    }
+
+    func testLLMOverridesApplyAcrossNonStreamStreamAndAgentRequests() async throws {
+        let settings = LLMSettings(
+            enabled: true,
+            preset: .custom,
+            baseURL: "https://gw.example.com/v1",
+            model: "test-model",
+            temperatureOverride: 0.7,
+            maxTokensOverride: 8192,
+            extraBodyJSON: #"{"reasoning_effort":"none","top_p":0.9}"#,
+            extraHeadersJSON: #"{"X-Gateway-Route":"internal"}"#
+        )
+
+        let transport = MockTransport { _ in (try! self.chatCompletionJSON("OK"), 200) }
+        _ = try await LLMClient.testConnection(settings: settings, apiKey: "sk-test", transport: transport)
+        let nonStreamReq = try XCTUnwrap(transport.requests.first)
+        let nonStreamBody = try bodyObject(nonStreamReq)
+        XCTAssertEqual(try XCTUnwrap(nonStreamBody["temperature"] as? Double), 0.7, accuracy: 0.0001)
+        XCTAssertEqual(nonStreamBody["max_tokens"] as? Int, 8192)
+        XCTAssertEqual(nonStreamBody["reasoning_effort"] as? String, "none")
+        XCTAssertEqual(try XCTUnwrap(nonStreamBody["top_p"] as? Double), 0.9, accuracy: 0.0001)
+        XCTAssertNil(nonStreamBody["stream"])
+        XCTAssertNotNil(nonStreamBody["messages"])
+        XCTAssertEqual(nonStreamReq.value(forHTTPHeaderField: "X-Gateway-Route"), "internal")
+        XCTAssertEqual(nonStreamReq.value(forHTTPHeaderField: "Authorization"), "Bearer sk-test")
+
+        let streamTransport = CaptureStreamTransport(deltas: ["OK"])
+        let streamed = try await LLMClient.streamComplete(
+            settings: settings, apiKey: "sk-test", systemPrompt: "s", userPrompt: "u",
+            streamingTransport: streamTransport
+        )
+        XCTAssertEqual(streamed, "OK")
+        let streamReq = try XCTUnwrap(streamTransport.requests.first)
+        let streamBody = try bodyObject(streamReq)
+        XCTAssertEqual(streamBody["stream"] as? Bool, true)
+        XCTAssertEqual(try XCTUnwrap(streamBody["temperature"] as? Double), 0.7, accuracy: 0.0001)
+        XCTAssertEqual(streamBody["max_tokens"] as? Int, 8192)
+        XCTAssertEqual(streamBody["reasoning_effort"] as? String, "none")
+
+        let agentTransport = CaptureStreamTransport(deltas: ["done"])
+        let turn = try await LLMClient.streamAgentTurn(
+            settings: settings, apiKey: "sk-test",
+            messages: [.system("s"), .user("u")],
+            tools: [LLMToolDefinition(name: "lookup", description: "d", parameters: [:])],
+            streamingTransport: agentTransport
+        )
+        XCTAssertEqual(turn.content, "done")
+        let agentReq = try XCTUnwrap(agentTransport.requests.first)
+        let agentBody = try bodyObject(agentReq)
+        XCTAssertEqual(agentBody["stream"] as? Bool, true)
+        XCTAssertEqual(agentBody["max_tokens"] as? Int, 8192)
+        XCTAssertEqual(agentBody["reasoning_effort"] as? String, "none")
+        XCTAssertEqual(agentBody["tool_choice"] as? String, "auto")
+        XCTAssertEqual((agentBody["tools"] as? [Any])?.count, 1)
+        XCTAssertEqual((agentBody["messages"] as? [Any])?.count, 2)
+
+        var extraWins = settings
+        extraWins.temperatureOverride = nil
+        extraWins.maxTokensOverride = nil
+        extraWins.extraBodyJSON = #"{"temperature":0.55,"max_tokens":1234}"#
+        let overrideTransport = MockTransport { _ in (try! self.chatCompletionJSON("OK"), 200) }
+        _ = try await LLMClient.testConnection(settings: extraWins, apiKey: "sk-test", transport: overrideTransport)
+        let extraBody = try bodyObject(try XCTUnwrap(overrideTransport.requests.first))
+        XCTAssertEqual(try XCTUnwrap(extraBody["temperature"] as? Double), 0.55, accuracy: 0.0001)
+        XCTAssertEqual(extraBody["max_tokens"] as? Int, 1234)
+    }
+
+    func testLLMInvalidOverridesFailBeforeNetwork() async throws {
+        var configs: [LLMSettings] = []
+        func make(_ mutate: (inout LLMSettings) -> Void) -> LLMSettings {
+            var s = LLMSettings(enabled: true, preset: .custom, baseURL: "https://gw.example.com/v1", model: "m")
+            mutate(&s)
+            return s
+        }
+        configs.append(make { $0.extraBodyJSON = "{bad" })
+        configs.append(make { $0.extraBodyJSON = "[1,2]" })
+        configs.append(make { $0.extraHeadersJSON = #"{"X-Num":123}"# })
+        configs.append(make { $0.temperatureOverride = 2.5 })
+        configs.append(make { $0.maxTokensOverride = 0 })
+
+        for settings in configs {
+            XCTAssertNotNil(settings.requestOverridesError)
+            XCTAssertThrowsError(try settings.validateRequestOverrides()) { error in
+                guard case LLMError.invalidConfig = error else {
+                    return XCTFail("expected invalidConfig, got \(error)")
+                }
+            }
+            let http = MockTransport { _ in (Data(), 200) }
+            do {
+                _ = try await LLMClient.testConnection(settings: settings, apiKey: "sk", transport: http)
+                XCTFail("expected invalidConfig throw")
+            } catch {}
+            XCTAssertTrue(http.requests.isEmpty)
+
+            let stream = CaptureStreamTransport(deltas: ["unexpected"])
+            do {
+                _ = try await LLMClient.streamComplete(
+                    settings: settings, apiKey: "sk", systemPrompt: "s", userPrompt: "u",
+                    streamingTransport: stream
+                )
+                XCTFail("expected invalidConfig throw on stream")
+            } catch {}
+            XCTAssertTrue(stream.requests.isEmpty)
+        }
+    }
+
+    func testLLMSettingsAdvancedFieldsCodableCompatibility() throws {
+        let legacy = #"{"enabled":true,"preset":"custom","baseURL":"https://gw.example.com/v1","model":"m"}"#
+        let decodedLegacy = try JSONDecoder().decode(LLMSettings.self, from: Data(legacy.utf8))
+        XCTAssertNil(decodedLegacy.temperatureOverride)
+        XCTAssertNil(decodedLegacy.maxTokensOverride)
+        XCTAssertEqual(decodedLegacy.extraBodyJSON, "")
+        XCTAssertEqual(decodedLegacy.extraHeadersJSON, "")
+        XCTAssertEqual(decodedLegacy.effectiveTemperature(0.25), 0.25, accuracy: 0.0001)
+        XCTAssertEqual(decodedLegacy.effectiveMaxTokens(4096), 4096)
+
+        let explicitNull = #"{"temperatureOverride":null,"maxTokensOverride":null}"#
+        let decodedNull = try JSONDecoder().decode(LLMSettings.self, from: Data(explicitNull.utf8))
+        XCTAssertNil(decodedNull.temperatureOverride)
+        XCTAssertNil(decodedNull.maxTokensOverride)
+
+        var full = LLMSettings(
+            enabled: true, preset: .custom, baseURL: "https://gw.example.com/v1", model: "m",
+            temperatureOverride: 0.3, maxTokensOverride: 12000,
+            extraBodyJSON: #"{"reasoning_effort":"none"}"#, extraHeadersJSON: #"{"X-A":"b"}"#
+        )
+        let data = try JSONEncoder().encode(full)
+        XCTAssertEqual(try JSONDecoder().decode(LLMSettings.self, from: data), full)
+        full.applyPreset(.ollama)
+        XCTAssertEqual(full.extraBodyJSON, #"{"reasoning_effort":"none"}"#)
+        XCTAssertEqual(full.temperatureOverride, 0.3)
+    }
+
     private func runPython(_ script: URL, args: [String]) throws -> String {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/env")

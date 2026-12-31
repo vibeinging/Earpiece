@@ -63,6 +63,11 @@ public struct LLMSettings: Equatable, Sendable {
     public var autoOptimizeOverlaps: Bool = true
     public var autoSummarizeConversations: Bool = true
 
+    public var temperatureOverride: Double?
+    public var maxTokensOverride: Int?
+    public var extraBodyJSON: String
+    public var extraHeadersJSON: String
+
     public init(
         enabled: Bool = false,
         preset: LLMPreset = .deepseek,
@@ -70,7 +75,11 @@ public struct LLMSettings: Equatable, Sendable {
         model: String? = nil,
         autoOptimizeOverlaps: Bool = true,
         autoSummarizeConversations: Bool = true,
-        copilotModel: String = ""
+        copilotModel: String = "",
+        temperatureOverride: Double? = nil,
+        maxTokensOverride: Int? = nil,
+        extraBodyJSON: String = "",
+        extraHeadersJSON: String = ""
     ) {
         self.enabled = enabled
         self.preset = preset
@@ -79,6 +88,68 @@ public struct LLMSettings: Equatable, Sendable {
         self.copilotModel = copilotModel
         self.autoOptimizeOverlaps = autoOptimizeOverlaps
         self.autoSummarizeConversations = autoSummarizeConversations
+        self.temperatureOverride = temperatureOverride
+        self.maxTokensOverride = maxTokensOverride
+        self.extraBodyJSON = extraBodyJSON
+        self.extraHeadersJSON = extraHeadersJSON
+    }
+
+    public func effectiveTemperature(_ fallback: Double) -> Double {
+        temperatureOverride ?? fallback
+    }
+
+    public func effectiveMaxTokens(_ fallback: Int) -> Int {
+        guard let value = maxTokensOverride, value > 0 else { return fallback }
+        return value
+    }
+
+    public func validateRequestOverrides() throws {
+        if let temperatureOverride,
+           !temperatureOverride.isFinite || temperatureOverride < 0 || temperatureOverride > 2 {
+            throw LLMError.invalidConfig("温度覆盖值需在 0 到 2 之间")
+        }
+        if let maxTokensOverride, maxTokensOverride <= 0 {
+            throw LLMError.invalidConfig("Max Tokens 覆盖值需为正整数")
+        }
+        _ = try extraBodyObject()
+        _ = try extraHeadersObject()
+    }
+
+    public var requestOverridesError: String? {
+        do {
+            try validateRequestOverrides()
+            return nil
+        } catch let error as LLMError {
+            return error.errorDescription
+        } catch {
+            return String(describing: error)
+        }
+    }
+
+    public func extraBodyObject() throws -> [String: JSONValue] {
+        try Self.decodeExtraJSONObject(extraBodyJSON, label: "额外请求体")
+    }
+
+    public func extraHeadersObject() throws -> [String: String] {
+        let object = try Self.decodeExtraJSONObject(extraHeadersJSON, label: "额外请求头")
+        var headers: [String: String] = [:]
+        for (key, value) in object {
+            guard !key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  case .string(let str) = value else {
+                throw LLMError.invalidConfig("额外请求头的键必须非空且值必须是字符串")
+            }
+            headers[key] = str
+        }
+        return headers
+    }
+
+    private static func decodeExtraJSONObject(_ raw: String, label: String) throws -> [String: JSONValue] {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty { return [:] }
+        guard let object = JSONValue.decodeObject(from: trimmed) else {
+            throw LLMError.invalidConfig("\(label)必须是合法的 JSON 对象")
+        }
+        return object
     }
 
     /// True when this configuration points at a local OpenAI-compatible proxy (e.g. Ollama, LM Studio, local gateway).
@@ -116,6 +187,7 @@ public struct LLMSettings: Equatable, Sendable {
 extension LLMSettings: Codable {
     private enum CodingKeys: String, CodingKey {
         case enabled, preset, baseURL, model, copilotModel, autoOptimizeOverlaps, autoSummarizeConversations
+        case temperatureOverride, maxTokensOverride, extraBodyJSON, extraHeadersJSON
     }
 
     public init(from decoder: Decoder) throws {
@@ -128,5 +200,9 @@ extension LLMSettings: Codable {
         copilotModel = (try? values.decode(String.self, forKey: .copilotModel)) ?? ""
         autoOptimizeOverlaps = (try? values.decode(Bool.self, forKey: .autoOptimizeOverlaps)) ?? true
         autoSummarizeConversations = (try? values.decode(Bool.self, forKey: .autoSummarizeConversations)) ?? true
+        temperatureOverride = try? values.decode(Double.self, forKey: .temperatureOverride)
+        maxTokensOverride = try? values.decode(Int.self, forKey: .maxTokensOverride)
+        extraBodyJSON = (try? values.decode(String.self, forKey: .extraBodyJSON)) ?? ""
+        extraHeadersJSON = (try? values.decode(String.self, forKey: .extraHeadersJSON)) ?? ""
     }
 }
