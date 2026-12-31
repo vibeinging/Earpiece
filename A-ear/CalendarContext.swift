@@ -9,6 +9,8 @@ struct CalendarMeeting: Equatable, Sendable {
     var startMS: Int64
     var endMS: Int64
     var attendees: [String]
+    var notes: String = ""
+    var urlString: String? = nil
 }
 
 /// Reads local macOS Calendar events (only after explicit user permission) to automatically label
@@ -79,9 +81,30 @@ final class CalendarContext: @unchecked Sendable {
                 seen.insert(display)
                 names.append(display)
             }
-            return CalendarMeeting(title: title, startMS: startMS, endMS: endMS, attendees: names)
+            let notes = (event.notes ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let urlString = event.url?.absoluteString
+            return CalendarMeeting(
+                title: title,
+                startMS: startMS,
+                endMS: endMS,
+                attendees: names,
+                notes: notes,
+                urlString: urlString
+            )
         }
         .sorted { $0.startMS < $1.startMS }
+    }
+
+    /// Returns an ongoing or soon-starting calendar meeting within `lookaheadMinutes` for automatic pre-meeting prep.
+    func upcomingOrActiveMeeting(nowMS: Int64 = DayTime.nowMS(), lookaheadMinutes: Int = 20) -> CalendarMeeting? {
+        guard isAuthorized else { return nil }
+        let day = DayTime.dayKey(forMS: nowMS)
+        let lookaheadMS = Int64(max(1, lookaheadMinutes)) * 60_000
+        let list = meetings(onDay: day)
+        if let active = list.first(where: { $0.startMS <= nowMS && nowMS < $0.endMS }) {
+            return active
+        }
+        return list.first(where: { $0.startMS > nowMS && $0.startMS - nowMS <= lookaheadMS })
     }
 
     /// Finds the calendar meeting best overlapping `conversation`.

@@ -13,6 +13,8 @@ public struct CopilotStreamParser: Sendable {
     private var field: Field?
     private var pending = ""
     private var body = ""
+    private var thinkPending = ""
+    private var insideThink = false
     private var snapshot = CopilotInsightSnapshot()
     private var card: CopilotEvidenceCard
     private var replies: [Field: CopilotReplyOption] = [:]
@@ -24,7 +26,8 @@ public struct CopilotStreamParser: Sendable {
     public mutating func ingest(_ delta: String) -> CopilotInsightSnapshot {
         snapshot.isStreaming = true
         snapshot.lastUpdatedMS = DayTime.nowMS()
-        for character in delta {
+        let filtered = stripThinkDelta(delta)
+        for character in filtered {
             if character == "[" {
                 body += pending
                 pending = "["
@@ -51,11 +54,54 @@ public struct CopilotStreamParser: Sendable {
         snapshot.lastUpdatedMS = DayTime.nowMS()
         snapshot.isStreaming = false
         snapshot.lastTriggerReason = triggerReason
+        if !insideThink, !thinkPending.isEmpty {
+            body += thinkPending
+        }
+        thinkPending = ""
+        insideThink = false
         body += pending
         pending = ""
         updateField()
         if field == nil { snapshot.focus = body.trimmingCharacters(in: .whitespacesAndNewlines) }
         return snapshot
+    }
+
+    private mutating func stripThinkDelta(_ delta: String) -> String {
+        let openTag = "<think>"
+        let closeTag = "</think>"
+        var out = ""
+        for ch in delta {
+            if insideThink {
+                if ch == "<" {
+                    thinkPending = "<"
+                } else if !thinkPending.isEmpty {
+                    thinkPending.append(ch)
+                    if thinkPending == closeTag {
+                        insideThink = false
+                        thinkPending = ""
+                    } else if !closeTag.hasPrefix(thinkPending) {
+                        thinkPending = ""
+                    }
+                }
+            } else {
+                if ch == "<" {
+                    out += thinkPending
+                    thinkPending = "<"
+                } else if thinkPending.isEmpty {
+                    out.append(ch)
+                } else {
+                    thinkPending.append(ch)
+                    if thinkPending == openTag {
+                        insideThink = true
+                        thinkPending = ""
+                    } else if !openTag.hasPrefix(thinkPending) {
+                        out += thinkPending
+                        thinkPending = ""
+                    }
+                }
+            }
+        }
+        return out
     }
 
     private mutating func updateField() {

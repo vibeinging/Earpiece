@@ -995,15 +995,45 @@ extension LLMClient {
         _ payload: T, settings: LLMSettings, encoder: JSONEncoder
     ) throws -> Data {
         let baseData = try encoder.encode(payload)
-        var object: [String: JSONValue] = [:]
-        if let decoded = try? JSONDecoder().decode(JSONValue.self, from: baseData),
-           let baseObject = decoded.objectValue {
-            object = baseObject
+        let extra = try settings.extraBodyObject()
+        guard !extra.isEmpty else { return baseData }
+        let decoded = try JSONDecoder().decode(JSONValue.self, from: baseData)
+        guard var object = decoded.objectValue else {
+            throw LLMError.invalidConfig("无法合并额外请求体")
         }
-        for (key, value) in try settings.extraBodyObject() {
+        for (key, value) in extra {
             object[key] = value
         }
         return try encoder.encode(JSONValue.object(object))
+    }
+
+    static func completeSummaryPrompt(
+        settings: LLMSettings,
+        apiKey: String?,
+        systemPrompt: String,
+        userPrompt: String,
+        temperature: Double = 0.2,
+        maxTokens: Int = 4096,
+        timeoutSeconds: TimeInterval = 60,
+        transport: LLMHTTPTransport = URLSessionLLMTransport()
+    ) async throws -> String {
+        guard settings.enabled else { throw LLMError.disabled }
+        let model = settings.model.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !model.isEmpty else { throw LLMError.invalidResponse("未指定模型") }
+        let url = try chatCompletionsURL(from: settings)
+        let key = try validatedKey(for: settings, apiKey: apiKey)
+        return try await complete(
+            url: url,
+            model: model,
+            apiKey: key,
+            systemPrompt: systemPrompt,
+            userPrompt: userPrompt,
+            temperature: temperature,
+            maxTokens: settings.summaryMaxTokens(maxTokens),
+            timeoutSeconds: timeoutSeconds,
+            settings: settings,
+            transport: transport
+        )
     }
 
     private static func applyExtraHeaders(_ request: inout URLRequest, settings: LLMSettings) throws {
@@ -1330,6 +1360,10 @@ extension LLMClient {
     }
 
     private struct AgentChatRequest: Encodable {
+        struct ThinkingControl: Encodable {
+            var type: String
+        }
+
         var model: String
         var messages: [WireChatMessage]
         var tools: [LLMToolDefinition]?
@@ -1337,6 +1371,8 @@ extension LLMClient {
         var temperature: Double
         var max_tokens: Int
         var stream: Bool
+        var enable_thinking: Bool?
+        var thinking: ThinkingControl?
     }
 
     private static func agentChatRequest(
@@ -1348,15 +1384,25 @@ extension LLMClient {
         temperature: Double,
         maxTokens: Int,
         timeoutSeconds: TimeInterval,
-        settings: LLMSettings
+        settings: LLMSettings,
+        disableThinking: Bool = false
     ) throws -> URLRequest {
         try settings.validateRequestOverrides()
         var request = URLRequest(url: url, timeoutInterval: timeoutSeconds)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.setValue("text/event-stream, application/json", forHTTPHeaderField: "Accept")
         if let apiKey {
             request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+        }
+        let host = url.host?.lowercased() ?? ""
+        var enableThinking: Bool? = nil
+        var thinking: AgentChatRequest.ThinkingControl? = nil
+        if disableThinking && !LLMSettings.isLikelySlowReasoningModel(model) {
+            if host.contains("dashscope.aliyuncs.com") {
+                enableThinking = false
+            } else if host.contains("volces.com") {
+                thinking = .init(type: "disabled")
+            }
         }
         let payload = AgentChatRequest(
             model: model,
@@ -1365,17 +1411,20 @@ extension LLMClient {
             tool_choice: tools.isEmpty ? nil : "auto",
             temperature: settings.effectiveTemperature(temperature),
             max_tokens: settings.lightMaxTokens(maxTokens),
-            stream: true
+            stream: true,
+            enable_thinking: enableThinking,
+            thinking: thinking
         )
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.withoutEscapingSlashes]
         request.httpBody = try encodeMergedBody(payload, settings: settings, encoder: encoder)
         try applyExtraHeaders(&request, settings: settings)
+        request.setValue("text/event-stream, application/json", forHTTPHeaderField: "Accept")
         return request
     }
 
     /// Streams one OpenAI-compatible multi-turn assistant response with optional tool declarations.
-    /// Falls back cleanly to a tool-less request if a legacy endpoint rejects `tools` with HTTP 400.
+    /// Falls back cleanly to a tool-less or vanilla request if an endpoint rejects `tools` or thinking controls with HTTP 400.
     public static func streamAgentTurn(
         settings: LLMSettings,
         apiKey: String?,
@@ -1385,6 +1434,7 @@ extension LLMClient {
         temperature: Double = 0.2,
         maxTokens: Int = 4096,
         timeoutSeconds: TimeInterval = 60,
+        disableThinking: Bool = false,
         streamingTransport: LLMStreamingTransport = URLSessionLLMStreamingTransport(),
         onTextDelta: (@Sendable (String) -> Void)? = nil
     ) async throws -> LLMAssistantTurn {
@@ -1401,16 +1451,23 @@ extension LLMClient {
             let req = try agentChatRequest(
                 url: url, model: model, apiKey: key, messages: messages,
                 tools: tools, temperature: temperature, maxTokens: maxTokens,
-                timeoutSeconds: timeoutSeconds, settings: settings
+                timeoutSeconds: timeoutSeconds, settings: settings, disableThinking: disableThinking
             )
             eventStream = try await streamingTransport.streamEvents(req)
-        } catch let LLMError.httpError(code, body) where code == 400 && !tools.isEmpty {
+        } catch let LLMError.httpError(code, body) where code == 400 && (disableThinking || !tools.isEmpty) {
             let lower = body.lowercased()
-            if lower.contains("tool") || lower.contains("function") {
+            if disableThinking && (lower.contains("think") || lower.contains("unknown") || lower.contains("extra") || tools.isEmpty) {
+                let fallbackReq = try agentChatRequest(
+                    url: url, model: model, apiKey: key, messages: messages,
+                    tools: tools, temperature: temperature, maxTokens: maxTokens,
+                    timeoutSeconds: timeoutSeconds, settings: settings, disableThinking: false
+                )
+                eventStream = try await streamingTransport.streamEvents(fallbackReq)
+            } else if !tools.isEmpty && (lower.contains("tool") || lower.contains("function")) {
                 let fallbackReq = try agentChatRequest(
                     url: url, model: model, apiKey: key, messages: messages,
                     tools: [], temperature: temperature, maxTokens: maxTokens,
-                    timeoutSeconds: timeoutSeconds, settings: settings
+                    timeoutSeconds: timeoutSeconds, settings: settings, disableThinking: false
                 )
                 eventStream = try await streamingTransport.streamEvents(fallbackReq)
             } else {

@@ -42,6 +42,18 @@ public enum LLMPreset: String, Codable, Equatable, Sendable, CaseIterable {
         }
     }
 
+    /// Low-latency non-thinking model recommended for live meeting teleprompter and translation.
+    public var defaultFastCopilotModel: String {
+        switch self {
+        case .deepseek: return "deepseek-chat"
+        case .qwen: return "qwen-turbo"
+        case .doubao: return "doubao-1-5-lite-32k-250115"
+        case .openai: return "gpt-4o-mini"
+        case .ollama: return ""
+        case .custom: return ""
+        }
+    }
+
     public var requiresAPIKey: Bool {
         self != .ollama
     }
@@ -58,6 +70,15 @@ public struct LLMSettings: Equatable, Sendable {
     public var effectiveCopilotModel: String {
         let fast = copilotModel.trimmingCharacters(in: .whitespacesAndNewlines)
         return fast.isEmpty ? model.trimmingCharacters(in: .whitespacesAndNewlines) : fast
+    }
+
+    /// Detects reasoning/thinking models whose long chain-of-thought stalls live 1-second teleprompter UX.
+    public static func isLikelySlowReasoningModel(_ modelName: String) -> Bool {
+        let lower = modelName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !lower.isEmpty else { return false }
+        let markers = ["reasoner", "-r1", "/r1", "qwq", "thinking", "deep-research"]
+        if markers.contains(where: { lower.contains($0) }) { return true }
+        return lower == "o1" || lower.hasPrefix("o1-") || lower == "o3" || lower.hasPrefix("o3-")
     }
 
     public var autoOptimizeOverlaps: Bool = true

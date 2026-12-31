@@ -120,6 +120,8 @@ struct CopilotHUD: View {
     @State private var copyReset: Task<Void, Never>?
     @State private var hoveredReplyKey: String?
     @State private var workspaceMenuAnchor = WeakAnchorView()
+    @State private var prepInviteDraft = ""
+    @State private var isCheatSheetExpanded = true
 
     private static let historyClock: DateFormatter = {
         let formatter = DateFormatter()
@@ -212,6 +214,10 @@ struct CopilotHUD: View {
 
             if let source = coordinator.sourcePreview {
                 preview(source)
+                    .padding(.horizontal, 18)
+                    .padding(.bottom, 16)
+            } else if coordinator.isShowingPrepSheet {
+                meetingPrepInlineView
                     .padding(.horizontal, 18)
                     .padding(.bottom, 16)
             } else if let editing {
@@ -498,6 +504,136 @@ struct CopilotHUD: View {
         }
     }
 
+    private var prepCapsule: some View {
+        let ready = coordinator.hasPreparedCheatSheet
+        return Button {
+            if prepInviteDraft.isEmpty {
+                prepInviteDraft = coordinator.activeProfile?.meetingInviteText ?? ""
+            }
+            coordinator.setShowingPrepSheet(true)
+        } label: {
+            HStack(spacing: 4) {
+                if coordinator.isPreparingMeeting {
+                    ProgressView().controlSize(.mini)
+                } else {
+                    Image(systemName: ready ? "checkmark.seal.fill" : "doc.text.magnifyingglass")
+                        .font(.system(size: 10.5, weight: .semibold))
+                }
+                Text(coordinator.isPreparingMeeting ? "备战中…" : (ready ? "已备战" : "邀请备战"))
+                    .font(.system(size: 11.5, weight: .medium))
+                    .lineLimit(1)
+            }
+            .foregroundStyle(ready ? AearTheme.pineGreenInk(scheme) : AearTheme.secondaryInk(scheme))
+            .padding(.horizontal, 8.5)
+            .padding(.vertical, 4)
+            .background(
+                ready
+                    ? AearTheme.pineGreenInk(scheme).opacity(scheme == .dark ? 0.22 : 0.12)
+                    : AearTheme.neutralPillFill(scheme).opacity(0.9),
+                in: Capsule()
+            )
+            .overlay(
+                Capsule().strokeBorder(
+                    ready
+                        ? AearTheme.pineGreenInk(scheme).opacity(0.32)
+                        : (scheme == .dark ? Color.white.opacity(0.12) : Color.black.opacity(0.06)),
+                    lineWidth: 1
+                )
+            )
+        }
+        .buttonStyle(.plain)
+        .fixedSize()
+        .help("粘贴腾讯会议 / 飞书会议邀请或飞书·腾讯文档链接，提前生成本场速查卡")
+    }
+
+    private var meetingPrepInlineView: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Button {
+                    coordinator.setShowingPrepSheet(false)
+                } label: {
+                    Label("返回副驾", systemImage: "chevron.left")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(AearTheme.ceruleanInk(scheme))
+                }
+                .buttonStyle(.plain)
+                Spacer()
+                Text("会前智能备战")
+                    .font(.system(size: 13.5, weight: .semibold))
+            }
+
+            if let cal = coordinator.upcomingCalendarMeeting {
+                HStack(spacing: 8) {
+                    Image(systemName: "calendar")
+                        .foregroundStyle(AearTheme.cerulean)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("检测到日程：\(cal.title)")
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .lineLimit(1)
+                        if !cal.attendees.isEmpty {
+                            Text("参会人：\(cal.attendees.prefix(4).joined(separator: "、"))")
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                    }
+                    Spacer()
+                    Button("一键备战") {
+                        coordinator.runMeetingPrep(inviteText: cal.notes, calendarMeeting: cal)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(AearTheme.cerulean)
+                    .controlSize(.small)
+                    .disabled(coordinator.isPreparingMeeting)
+                }
+                .padding(10)
+                .background(AearTheme.ceruleanTintFill(scheme), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+            }
+
+            Text("粘贴腾讯会议 / 飞书邀请，或直接贴飞书·腾讯文档链接（自动识别拉取并关联代码与老会议）：")
+                .font(.system(size: 12))
+                .foregroundStyle(AearTheme.secondaryInk(scheme))
+
+            TextEditor(text: $prepInviteDraft)
+                .font(.system(size: 12.5))
+                .scrollContentBackground(.hidden)
+                .padding(8)
+                .frame(height: 86)
+                .background(AearTheme.subtleFill(scheme), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+            HStack(spacing: 8) {
+                Button {
+                    coordinator.runMeetingPrep(inviteText: prepInviteDraft)
+                } label: {
+                    HStack(spacing: 5) {
+                        if coordinator.isPreparingMeeting { ProgressView().controlSize(.mini) }
+                        Text(coordinator.isPreparingMeeting ? "正在拉取资料并生成…" : "拉取文档并生成备战卡")
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(AearTheme.cerulean)
+                .controlSize(.small)
+                .disabled(coordinator.isPreparingMeeting || prepInviteDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+                if let msg = coordinator.prepStatusMessage {
+                    Text(msg)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(AearTheme.secondaryInk(scheme))
+                        .lineLimit(2)
+                }
+                Spacer()
+            }
+
+            if coordinator.hasPreparedCheatSheet {
+                Divider()
+                ScrollView {
+                    MarkdownMessageView(text: coordinator.activeCheatSheetMarkdown, compact: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+        }
+    }
+
     private var callStrip: some View {
         let activeCall = coordinator.inCall || !meeting.participants.isEmpty
         return Group {
@@ -533,6 +669,7 @@ struct CopilotHUD: View {
 
                     HStack(spacing: 6) {
                         workspaceCapsule
+                        prepCapsule
 
                         if coordinator.isIndexingWorkspace {
                             ProgressView().controlSize(.mini)
@@ -552,6 +689,7 @@ struct CopilotHUD: View {
             } else {
                 HStack(spacing: 6) {
                     workspaceCapsule
+                    prepCapsule
 
                     if coordinator.isIndexingWorkspace {
                         ProgressView().controlSize(.mini)
@@ -670,6 +808,36 @@ struct CopilotHUD: View {
                             if coordinator.hasActiveInsight {
                                 insightContentView(insight, keyPrefix: "active", compactFocus: searching)
                             } else if !searching && coordinator.notice == nil {
+                                if coordinator.hasPreparedCheatSheet {
+                                    VStack(alignment: .leading, spacing: 8) {
+                                        Button {
+                                            isCheatSheetExpanded.toggle()
+                                        } label: {
+                                            HStack(spacing: 6) {
+                                                Image(systemName: "bolt.fill")
+                                                    .font(.system(size: 11, weight: .semibold))
+                                                    .foregroundStyle(AearTheme.cerulean)
+                                                Text("本场备战速查卡")
+                                                    .font(.system(size: 13, weight: .semibold))
+                                                    .foregroundStyle(.primary)
+                                                Spacer()
+                                                Image(systemName: isCheatSheetExpanded ? "chevron.up" : "chevron.down")
+                                                    .font(.system(size: 10.5, weight: .semibold))
+                                                    .foregroundStyle(AearTheme.secondaryInk(scheme))
+                                            }
+                                        }
+                                        .buttonStyle(.plain)
+                                        if isCheatSheetExpanded {
+                                            MarkdownMessageView(text: coordinator.activeCheatSheetMarkdown, compact: true)
+                                        }
+                                    }
+                                    .padding(12)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .background(
+                                        scheme == .dark ? Color.white.opacity(0.06) : Color.white.opacity(0.75),
+                                        in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                    )
+                                }
                                 HStack(spacing: 8) {
                                     if insight.isStreaming {
                                         Image(systemName: "waveform")
@@ -749,6 +917,11 @@ struct CopilotHUD: View {
         timestampMS: Int64? = nil,
         compactFocus: Bool = false
     ) -> some View {
+        // Reply-first visual hierarchy: show immediately speakable replies and evidence at the top.
+        if !item.replies.isEmpty {
+            repliesListView(item.replies, keyPrefix: keyPrefix)
+        }
+        evidenceCardView(item.evidence)
         if !item.focus.isEmpty || !item.subtext.isEmpty || timestampMS != nil {
             VStack(alignment: .leading, spacing: 4) {
                 HStack(alignment: .firstTextBaseline, spacing: 9) {
@@ -780,10 +953,6 @@ struct CopilotHUD: View {
                 }
             }
             .textSelection(.enabled)
-        }
-        evidenceCardView(item.evidence)
-        if !item.replies.isEmpty {
-            repliesListView(item.replies, keyPrefix: keyPrefix)
         }
         if !item.interjectionCue.isEmpty {
             HStack(alignment: .firstTextBaseline, spacing: 7) {
@@ -1226,10 +1395,18 @@ struct CopilotHUD: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
 
-            if let file = source.file {
-                Button("在 Finder 中显示") { NSWorkspace.shared.activateFileViewerSelecting([file]) }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
+            HStack(spacing: 8) {
+                if let remoteURL = source.remoteURL {
+                    Button("打开原在线文档 ↗") { NSWorkspace.shared.open(remoteURL) }
+                        .buttonStyle(.borderedProminent)
+                        .tint(AearTheme.cerulean)
+                        .controlSize(.small)
+                }
+                if let file = source.file {
+                    Button("在 Finder 中显示") { NSWorkspace.shared.activateFileViewerSelecting([file]) }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                }
             }
         }
     }

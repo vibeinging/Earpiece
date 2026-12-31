@@ -7,6 +7,13 @@ public struct CopilotWorkspaceProfile: Codable, Equatable, Sendable, Identifiabl
     public var pinnedMeetingKeys: [String]
     public var sessionGoal: String
     public var updatedMS: Int64
+    public var cloudDocSubscriptionIDs: [String]
+    public var pinnedCloudDocURLs: [String]
+    public var meetingInviteText: String
+    public var preparedCheatSheet: String
+    public var preparedGlossary: [String]
+    public var preparedSynonyms: [String: [String]]
+    public var preparedUpdatedMS: Int64?
 
     public init(
         id: String = "wp_\(UUID().uuidString.prefix(8).lowercased())",
@@ -14,7 +21,14 @@ public struct CopilotWorkspaceProfile: Codable, Equatable, Sendable, Identifiabl
         folderPaths: [String] = [],
         pinnedMeetingKeys: [String] = [],
         sessionGoal: String = "",
-        updatedMS: Int64 = DayTime.nowMS()
+        updatedMS: Int64 = DayTime.nowMS(),
+        cloudDocSubscriptionIDs: [String] = [],
+        pinnedCloudDocURLs: [String] = [],
+        meetingInviteText: String = "",
+        preparedCheatSheet: String = "",
+        preparedGlossary: [String] = [],
+        preparedSynonyms: [String: [String]] = [:],
+        preparedUpdatedMS: Int64? = nil
     ) {
         self.id = id
         self.name = name
@@ -22,6 +36,36 @@ public struct CopilotWorkspaceProfile: Codable, Equatable, Sendable, Identifiabl
         self.pinnedMeetingKeys = pinnedMeetingKeys
         self.sessionGoal = sessionGoal
         self.updatedMS = updatedMS
+        self.cloudDocSubscriptionIDs = cloudDocSubscriptionIDs
+        self.pinnedCloudDocURLs = pinnedCloudDocURLs
+        self.meetingInviteText = meetingInviteText
+        self.preparedCheatSheet = preparedCheatSheet
+        self.preparedGlossary = preparedGlossary
+        self.preparedSynonyms = preparedSynonyms
+        self.preparedUpdatedMS = preparedUpdatedMS
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, name, folderPaths, pinnedMeetingKeys, sessionGoal, updatedMS
+        case cloudDocSubscriptionIDs, pinnedCloudDocURLs, meetingInviteText
+        case preparedCheatSheet, preparedGlossary, preparedSynonyms, preparedUpdatedMS
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        name = try c.decode(String.self, forKey: .name)
+        folderPaths = (try? c.decodeIfPresent([String].self, forKey: .folderPaths)) ?? []
+        pinnedMeetingKeys = (try? c.decodeIfPresent([String].self, forKey: .pinnedMeetingKeys)) ?? []
+        sessionGoal = (try? c.decodeIfPresent(String.self, forKey: .sessionGoal)) ?? ""
+        updatedMS = (try? c.decodeIfPresent(Int64.self, forKey: .updatedMS)) ?? DayTime.nowMS()
+        cloudDocSubscriptionIDs = (try? c.decodeIfPresent([String].self, forKey: .cloudDocSubscriptionIDs)) ?? []
+        pinnedCloudDocURLs = (try? c.decodeIfPresent([String].self, forKey: .pinnedCloudDocURLs)) ?? []
+        meetingInviteText = (try? c.decodeIfPresent(String.self, forKey: .meetingInviteText)) ?? ""
+        preparedCheatSheet = (try? c.decodeIfPresent(String.self, forKey: .preparedCheatSheet)) ?? ""
+        preparedGlossary = (try? c.decodeIfPresent([String].self, forKey: .preparedGlossary)) ?? []
+        preparedSynonyms = (try? c.decodeIfPresent([String: [String]].self, forKey: .preparedSynonyms)) ?? [:]
+        preparedUpdatedMS = try? c.decodeIfPresent(Int64.self, forKey: .preparedUpdatedMS)
     }
 }
 
@@ -123,6 +167,8 @@ public struct WorkspaceBrief: Equatable, Sendable {
     public var indexedFileCount: Int
     public var indexedChunkCount: Int
     public var buildElapsedMS: Int64
+    public var oralToCodeSynonyms: [String: [String]]
+    public var preparedCheatSheet: String
 
     public init(
         profileID: String?,
@@ -131,7 +177,9 @@ public struct WorkspaceBrief: Equatable, Sendable {
         glossaryTerms: [String],
         indexedFileCount: Int,
         indexedChunkCount: Int,
-        buildElapsedMS: Int64
+        buildElapsedMS: Int64,
+        oralToCodeSynonyms: [String: [String]] = [:],
+        preparedCheatSheet: String = ""
     ) {
         self.profileID = profileID
         self.profileName = profileName
@@ -140,6 +188,8 @@ public struct WorkspaceBrief: Equatable, Sendable {
         self.indexedFileCount = indexedFileCount
         self.indexedChunkCount = indexedChunkCount
         self.buildElapsedMS = buildElapsedMS
+        self.oralToCodeSynonyms = oralToCodeSynonyms
+        self.preparedCheatSheet = preparedCheatSheet
     }
 }
 

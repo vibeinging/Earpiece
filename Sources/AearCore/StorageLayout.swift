@@ -81,6 +81,8 @@ public enum StorageLayout {
     public static var handoffDirectory: URL { applicationSupportDirectory.appendingPathComponent("handoff", isDirectory: true) }
     /// Always-up-to-date daily transcripts (`<YYYY-MM-DD>/transcript.md`, `transcript.json`, `manifest.json`).
     public static var transcriptsDirectory: URL { applicationSupportDirectory.appendingPathComponent("transcripts", isDirectory: true) }
+    /// Local Markdown cache for pulled/synced Feishu and Tencent Docs knowledge bases.
+    public static var cloudDocsDirectory: URL { applicationSupportDirectory.appendingPathComponent("CloudDocs", isDirectory: true) }
     /// Machine-readable snapshot of active paths so exported Skills follow storage location changes.
     public static var pathsFileURL: URL { applicationSupportDirectory.appendingPathComponent("paths.json") }
     /// Live streaming utterances from the chunk currently being recorded, so external Agents

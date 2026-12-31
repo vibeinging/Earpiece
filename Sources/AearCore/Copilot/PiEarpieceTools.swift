@@ -971,3 +971,101 @@ public struct PiScheduleReminderTool: PiAgentTool {
     }
 }
 #endif
+
+// MARK: - 17. cloud_docs (Feishu / Tencent Docs Live Fetch & Search)
+
+public struct PiCloudDocsTool: PiAgentTool {
+    private let cloudDocs: CloudDocsSyncManager
+
+    public init(cloudDocs: CloudDocsSyncManager) {
+        self.cloudDocs = cloudDocs
+    }
+
+    public let name = "cloud_docs"
+    public let promptSnippet = "Fetch or search Feishu (Lark) and Tencent Docs links/documents and cache them locally"
+    public let promptGuidelines = [
+        "Use cloud_docs(action='fetch_url', url='...') when the user pastes a Feishu or Tencent Docs URL.",
+        "Use cloud_docs(action='search', query='...') to search connected Feishu or Tencent Docs cloud workspaces.",
+    ]
+
+    public var definition: LLMToolDefinition {
+        LLMToolDefinition(
+            name: name,
+            description: "Read, search, or list cached Feishu (Lark) and Tencent Docs documents.",
+            parameters: [
+                "type": .string("object"),
+                "properties": .object([
+                    "action": .object([
+                        "type": .string("string"),
+                        "enum": .array([.string("fetch_url"), .string("search"), .string("list_cached")]),
+                        "description": .string("Operation to perform."),
+                    ]),
+                    "url": .object([
+                        "type": .string("string"),
+                        "description": .string("Feishu or Tencent Docs URL to fetch (for fetch_url)."),
+                    ]),
+                    "query": .object([
+                        "type": .string("string"),
+                        "description": .string("Search keywords (for search)."),
+                    ]),
+                ]),
+                "required": .array([.string("action")]),
+            ]
+        )
+    }
+
+    public func execute(arguments: [String: JSONValue]) async -> PiToolExecutionResult {
+        let action = (arguments["action"]?.stringValue ?? "").lowercased()
+        switch action {
+        case "fetch_url":
+            guard let rawURL = arguments["url"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  let link = CloudDocURLParser.parse(urlString: rawURL) else {
+                return PiToolExecutionResult(content: "Invalid or unsupported Feishu/Tencent Docs URL.", isError: true, summary: "无效的云文档链接")
+            }
+            do {
+                let record = try await cloudDocs.pullLink(link)
+                let fileURL = await cloudDocs.cachedFileURL(for: record)
+                let text = (try? String(contentsOf: fileURL, encoding: .utf8)) ?? ""
+                return PiToolExecutionResult(
+                    content: "Pulled [\(record.platform.displayName)] \(record.title) (\(record.sourceURL)):\n\n\(text.prefix(4000))",
+                    isError: false,
+                    citations: [record.relativePath + ":1"],
+                    summary: "已拉取 \(record.title)"
+                )
+            } catch {
+                return PiToolExecutionResult(content: "Failed to fetch cloud doc: \(error.localizedDescription)", isError: true, summary: "云文档拉取失败")
+            }
+
+        case "search":
+            guard let query = arguments["query"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !query.isEmpty else {
+                return PiToolExecutionResult(content: "Missing query.", isError: true, summary: "缺少搜索关键词")
+            }
+            let hits = await cloudDocs.searchRemote(query: query, limitPerPlatform: 5)
+            guard !hits.isEmpty else {
+                return PiToolExecutionResult(content: "No matching Feishu or Tencent Docs found for '\(query)'.", isError: false, summary: "未搜到云文档")
+            }
+            let lines = hits.map { "- [\($0.platform.displayName)] \($0.title) (\($0.url))" }
+            return PiToolExecutionResult(
+                content: "Found \(hits.count) cloud document(s):\n" + lines.joined(separator: "\n"),
+                isError: false,
+                summary: "找到 \(hits.count) 篇云文档"
+            )
+
+        case "list_cached":
+            let records = await cloudDocs.allCachedRecords()
+            if records.isEmpty {
+                return PiToolExecutionResult(content: "No cached Feishu or Tencent Docs yet.", isError: false, summary: "暂无已缓存云文档")
+            }
+            let lines = records.prefix(30).map { "- [\($0.platform.displayName)] \($0.title) -> \($0.relativePath) (\($0.sourceURL))" }
+            return PiToolExecutionResult(
+                content: "Cached cloud documents (\(records.count)):\n" + lines.joined(separator: "\n"),
+                isError: false,
+                summary: "共 \(records.count) 篇已缓存云文档"
+            )
+
+        default:
+            return PiToolExecutionResult(content: "Unsupported action '\(action)'. Allowed: fetch_url, search, list_cached.", isError: true, summary: "不支持的操作")
+        }
+    }
+}

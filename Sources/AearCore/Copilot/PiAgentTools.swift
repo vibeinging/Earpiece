@@ -43,7 +43,8 @@ public enum PiAgentToolRegistry {
         workspaceIndexer: WorkspaceIndexer,
         store: Store?,
         pinnedMeetingKeys: [String] = [],
-        onTodosMutated: (@Sendable () -> Void)? = nil
+        onTodosMutated: (@Sendable () -> Void)? = nil,
+        cloudDocs: CloudDocsSyncManager? = nil
     ) -> [any PiAgentTool] {
         var tools: [any PiAgentTool] = [
             PiReadTool(indexer: workspaceIndexer),
@@ -54,6 +55,9 @@ public enum PiAgentToolRegistry {
         #if os(macOS)
         tools.append(PiGitTool(indexer: workspaceIndexer))
         #endif
+        if let cloudDocs {
+            tools.append(PiCloudDocsTool(cloudDocs: cloudDocs))
+        }
         tools.append(contentsOf: mcpTools(store: store, pinnedMeetingKeys: pinnedMeetingKeys, onStoreMutated: onTodosMutated))
         return tools
     }

@@ -61,11 +61,30 @@ final class CopilotCoordinator: ObservableObject {
     @Published private(set) var sourcePreview: SourcePreview? { didSet { resizeHUD() } }
     @Published private(set) var previewedMeetingHit: HistoricalMeetingHit?
     @Published private(set) var focusedMeeting: MeetingCopilotEngine.FocusedMeetingBrief?
+    @Published var cloudDocsConfig = CloudDocsConfiguration()
+    @Published private(set) var cachedCloudDocs: [CachedCloudDocRecord] = []
+    @Published private(set) var larkCLIStatus = LarkCLIStatus()
+    @Published private(set) var isSyncingCloudDocs = false
+    @Published private(set) var cloudDocsNotice: String?
+    @Published private(set) var isPreparingMeeting = false
+    @Published private(set) var prepStatusMessage: String?
+    @Published private(set) var activePrepOutcome: MeetingPrepOutcome?
+    @Published private(set) var upcomingCalendarMeeting: CalendarMeeting?
+    @Published var isShowingPrepSheet = false
+
+    var activeCheatSheetMarkdown: String {
+        let outcomeSheet = activePrepOutcome?.cheatSheetMarkdown.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !outcomeSheet.isEmpty { return outcomeSheet }
+        return activeProfile?.preparedCheatSheet.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    }
+
+    var hasPreparedCheatSheet: Bool { !activeCheatSheetMarkdown.isEmpty }
 
     struct SourcePreview {
         let title: String
         let text: String
         let file: URL?
+        var remoteURL: URL? = nil
     }
 
     struct ArchivedInsight: Identifiable, Equatable {
@@ -77,6 +96,11 @@ final class CopilotCoordinator: ObservableObject {
     let recorder: RecorderController
     private let transcript: TranscriptController
     private let store: Store
+    let cloudDocs: CloudDocsSyncManager
+    private let calendarContext = CalendarContext()
+    private var backgroundMaintenanceTask: Task<Void, Never>?
+    private var autoPreparedCalendarKeys = Set<String>()
+    private var lastDraftPrewarmMS: Int64 = 0
     @Published private var settings: AppSettings
     private var panel: NSPanel?
     private let hotkey = GlobalHotkey(binding: HotkeyBinding(keyCode: UInt32(kVK_ANSI_E), modifiers: [.option, .command]))
@@ -134,19 +158,21 @@ final class CopilotCoordinator: ObservableObject {
         self.recorder = recorder
         self.transcript = transcript
         store = transcript.databaseStore
+        cloudDocs = CloudDocsSyncManager(store: transcript.databaseStore)
         speakerResolver = LiveSpeakerResolver(
             store: transcript.databaseStore,
             matcherSettings: recorder.settings.diarization.sensitivity.matcherSettings
         )
         settings = recorder.settings
         activeProfileID = recorder.settings.activeWorkspaceProfileID
-        engine = MeetingCopilotEngine(workspaceIndexer: index, store: transcript.databaseStore)
-        appChatEngine = MeetingCopilotEngine(workspaceIndexer: index, store: transcript.databaseStore)
+        engine = MeetingCopilotEngine(workspaceIndexer: index, store: transcript.databaseStore, cloudDocs: cloudDocs)
+        appChatEngine = MeetingCopilotEngine(workspaceIndexer: index, store: transcript.databaseStore, cloudDocs: cloudDocs)
         do {
             workspaceProfiles = try store.copilotWorkspaceProfiles()
         } catch {
             notice = "工作区读取失败，\(error.localizedDescription)"
         }
+        cloudDocsConfig = (try? store.cloudDocsConfiguration()) ?? CloudDocsConfiguration()
         sessionGoal = activeProfile?.sessionGoal ?? ""
         #if !EARPIECE_HUD_TESTS
         let savedW = UserDefaults.standard.double(forKey: Self.hudWidthDefaultsKey)
@@ -195,6 +221,8 @@ final class CopilotCoordinator: ObservableObject {
             notice = "⌥⌘E 已被占用，请从菜单栏打开耳返"
         }
         rebuildWorkspace()
+        refreshCloudDocsState()
+        startBackgroundMaintenance()
         handleCallStateChanged(isActive: recorder.activeMeeting != nil)
         updateDemand()
     }
@@ -202,6 +230,8 @@ final class CopilotCoordinator: ObservableObject {
     func shutdown() {
         started = false
         inCall = false
+        backgroundMaintenanceTask?.cancel()
+        backgroundMaintenanceTask = nil
         permissionRefresh?.cancel()
         stopInspection()
         clearSpeakerTasks()
@@ -338,8 +368,22 @@ final class CopilotCoordinator: ObservableObject {
 
     func setEditingWorkspace(_ editing: Bool) {
         isEditingWorkspace = editing
+        if editing { isShowingPrepSheet = false }
         resizeHUD()
         if editing, let panel {
+            NSApp.activate(ignoringOtherApps: true)
+            panel.makeKeyAndOrderFront(nil)
+        }
+    }
+
+    func setShowingPrepSheet(_ showing: Bool) {
+        isShowingPrepSheet = showing
+        if showing {
+            isEditingWorkspace = false
+            refreshUpcomingCalendarMeeting()
+        }
+        resizeHUD()
+        if showing, let panel {
             NSApp.activate(ignoringOtherApps: true)
             panel.makeKeyAndOrderFront(nil)
         }
@@ -692,6 +736,295 @@ final class CopilotCoordinator: ObservableObject {
         }.value
     }
 
+    // MARK: - Cloud Docs (Feishu / Tencent Docs) & Pre-Meeting Invite Prep
+
+    func refreshCloudDocsState() {
+        Task { [weak self, cloudDocs] in
+            let config = await cloudDocs.configuration()
+            let records = await cloudDocs.allCachedRecords()
+            let cli = await cloudDocs.feishu.probeLarkCLI(forceRefresh: true)
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                self.cloudDocsConfig = config
+                self.cachedCloudDocs = records
+                self.larkCLIStatus = cli
+            }
+        }
+    }
+
+    func refreshUpcomingCalendarMeeting() {
+        let upcoming = calendarContext.upcomingOrActiveMeeting(lookaheadMinutes: 25)
+        upcomingCalendarMeeting = upcoming
+    }
+
+    private func startBackgroundMaintenance() {
+        backgroundMaintenanceTask?.cancel()
+        backgroundMaintenanceTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(12))
+            while !Task.isCancelled {
+                await self?.performPeriodicMaintenance()
+                do { try await Task.sleep(for: .seconds(300)) } catch { return }
+            }
+        }
+    }
+
+    private func performPeriodicMaintenance() async {
+        guard started else { return }
+        let synced = await cloudDocs.syncDueSubscriptions()
+        if synced > 0 {
+            let records = await cloudDocs.allCachedRecords()
+            let config = await cloudDocs.configuration()
+            cachedCloudDocs = records
+            cloudDocsConfig = config
+            if !inCall { rebuildWorkspace() }
+        }
+        refreshUpcomingCalendarMeeting()
+        guard let meeting = upcomingCalendarMeeting, !inCall, !isPreparingMeeting else { return }
+        let key = "\(meeting.startMS)#\(meeting.title)"
+        guard !autoPreparedCalendarKeys.contains(key) else { return }
+        let hasAgendaOrDocs = !meeting.notes.isEmpty || !meeting.attendees.isEmpty || !CloudDocURLParser.extractLinks(from: meeting.notes).isEmpty
+        guard hasAgendaOrDocs else { return }
+        autoPreparedCalendarKeys.insert(key)
+        await runMeetingPrepAsync(inviteText: meeting.notes, calendarMeeting: meeting)
+    }
+
+    func saveCloudDocsSettings(
+        preferLocalLarkCLI: Bool? = nil,
+        feishuBrand: String? = nil,
+        feishuAppID: String? = nil,
+        feishuAppSecret: String? = nil,
+        feishuManualToken: String? = nil,
+        tencentEndpoint: String? = nil,
+        tencentToken: String? = nil
+    ) {
+        var next = cloudDocsConfig
+        if let preferLocalLarkCLI { next.preferLocalLarkCLI = preferLocalLarkCLI }
+        if let feishuBrand { next.feishuBrand = feishuBrand }
+        if let feishuAppID { next.feishuAppID = feishuAppID.trimmingCharacters(in: .whitespacesAndNewlines) }
+        if let tencentEndpoint {
+            let clean = tencentEndpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+            next.tencentMCPEndpoint = clean.isEmpty ? CloudDocsConfiguration.defaultTencentMCPEndpoint : clean
+        }
+        cloudDocsConfig = next
+        Task { [weak self, cloudDocs] in
+            if let feishuAppSecret {
+                let trimmed = feishuAppSecret.trimmingCharacters(in: .whitespacesAndNewlines)
+                if trimmed.isEmpty { KeychainSecret.delete(account: CloudDocsConfiguration.feishuAppSecretKeychainAccount) }
+                else { _ = KeychainSecret.save(trimmed, account: CloudDocsConfiguration.feishuAppSecretKeychainAccount) }
+            }
+            if let feishuManualToken {
+                let trimmed = feishuManualToken.trimmingCharacters(in: .whitespacesAndNewlines)
+                if trimmed.isEmpty { KeychainSecret.delete(account: CloudDocsConfiguration.feishuOAuthTokenKeychainAccount) }
+                else { _ = KeychainSecret.save(trimmed, account: CloudDocsConfiguration.feishuOAuthTokenKeychainAccount) }
+            }
+            if let tencentToken {
+                let trimmed = tencentToken.trimmingCharacters(in: .whitespacesAndNewlines)
+                if trimmed.isEmpty { KeychainSecret.delete(account: CloudDocsConfiguration.tencentDocsTokenKeychainAccount) }
+                else { _ = KeychainSecret.save(trimmed, account: CloudDocsConfiguration.tencentDocsTokenKeychainAccount) }
+            }
+            try? await cloudDocs.saveConfiguration(next)
+            await MainActor.run { [weak self] in
+                self?.cloudDocsNotice = "云文档连接设置已保存"
+            }
+        }
+    }
+
+    func startFeishuBrowserOAuth(appID: String, appSecret: String, brand: String) {
+        saveCloudDocsSettings(feishuBrand: brand, feishuAppID: appID, feishuAppSecret: appSecret)
+        isSyncingCloudDocs = true
+        cloudDocsNotice = "正在打开浏览器进行飞书 OAuth 授权…"
+        Task { [weak self, cloudDocs] in
+            do {
+                _ = try await cloudDocs.feishu.authorizeInBrowser(appID: appID, appSecret: appSecret, brand: brand)
+                await MainActor.run { [weak self] in
+                    self?.isSyncingCloudDocs = false
+                    self?.cloudDocsNotice = "飞书 OAuth 授权成功，已保存至本机钥匙串"
+                }
+            } catch {
+                await MainActor.run { [weak self] in
+                    self?.isSyncingCloudDocs = false
+                    self?.cloudDocsNotice = "飞书授权失败：\(error.localizedDescription)"
+                }
+            }
+        }
+    }
+
+    func testTencentDocsConnection(tokenOverride: String? = nil, endpoint: String? = nil) async -> (ok: Bool, message: String) {
+        let ep = endpoint ?? cloudDocsConfig.tencentMCPEndpoint
+        do {
+            let tools = try await cloudDocs.tencent.testConnection(endpoint: ep, tokenOverride: tokenOverride)
+            return (true, "腾讯文档连接成功（已发现 \(tools.count) 个 MCP 工具）")
+        } catch {
+            return (false, error.localizedDescription)
+        }
+    }
+
+    func pullCloudDocs(fromText rawText: String) {
+        let links = CloudDocURLParser.extractLinks(from: rawText)
+        guard !links.isEmpty else {
+            cloudDocsNotice = "未识别到飞书文档（feishu.cn / larksuite.com）或腾讯文档（docs.qq.com）链接"
+            return
+        }
+        isSyncingCloudDocs = true
+        cloudDocsNotice = "正在拉取 \(links.count) 篇云文档…"
+        let profileID = activeProfileID
+        Task { [weak self, cloudDocs] in
+            let result = await cloudDocs.pullLinks(in: rawText, profileID: profileID)
+            let records = await cloudDocs.allCachedRecords()
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                self.isSyncingCloudDocs = false
+                self.cachedCloudDocs = records
+                if result.errors.isEmpty {
+                    let titles = result.pulled.map(\.title).prefix(3).joined(separator: "、")
+                    self.cloudDocsNotice = "已拉取 \(result.pulled.count) 篇：\(titles)"
+                } else {
+                    self.cloudDocsNotice = "成功 \(result.pulled.count) 篇；失败：\(result.errors.first ?? "")"
+                }
+                if !result.pulled.isEmpty { self.rebuildWorkspace() }
+            }
+        }
+    }
+
+    func browseFeishuWikiSpaces() async throws -> [FeishuRemoteSpace] {
+        try await cloudDocs.feishu.listWikiSpaces(config: cloudDocsConfig)
+    }
+
+    func browseTencentSpaceNodes(nodeID: String = "") async throws -> [TencentDocRemoteItem] {
+        try await cloudDocs.tencent.listSpaceNodes(nodeID: nodeID, endpoint: cloudDocsConfig.tencentMCPEndpoint)
+    }
+
+    func addCloudDocSubscription(_ sub: CloudDocSubscription, syncImmediately: Bool = true) {
+        var next = cloudDocsConfig
+        next.subscriptions.removeAll { $0.platform == sub.platform && $0.kind == sub.kind && $0.targetIDOrURL == sub.targetIDOrURL }
+        next.subscriptions.insert(sub, at: 0)
+        cloudDocsConfig = next
+        Task { [weak self, cloudDocs] in
+            try? await cloudDocs.saveConfiguration(next)
+            if syncImmediately {
+                await self?.syncCloudDocSubscriptionAsync(id: sub.id)
+            }
+        }
+    }
+
+    func syncCloudDocSubscription(id: String) {
+        Task { [weak self] in
+            await self?.syncCloudDocSubscriptionAsync(id: id)
+        }
+    }
+
+    private func syncCloudDocSubscriptionAsync(id: String) async {
+        isSyncingCloudDocs = true
+        cloudDocsNotice = "正在增量同步云文档…"
+        do {
+            let count = try await cloudDocs.syncSubscription(id: id)
+            let records = await cloudDocs.allCachedRecords()
+            let config = await cloudDocs.configuration()
+            cachedCloudDocs = records
+            cloudDocsConfig = config
+            isSyncingCloudDocs = false
+            cloudDocsNotice = "同步完成，共缓存 \(count) 篇文档"
+            rebuildWorkspace()
+        } catch {
+            let config = await cloudDocs.configuration()
+            cloudDocsConfig = config
+            isSyncingCloudDocs = false
+            cloudDocsNotice = "同步失败：\(error.localizedDescription)"
+        }
+    }
+
+    func removeCloudDocSubscription(id: String) {
+        var next = cloudDocsConfig
+        next.subscriptions.removeAll { $0.id == id }
+        cloudDocsConfig = next
+        Task { [cloudDocs] in
+            try? await cloudDocs.saveConfiguration(next)
+        }
+    }
+
+    func removeCachedCloudDoc(id: String) {
+        Task { [weak self, cloudDocs] in
+            await cloudDocs.removeCachedRecord(id: id)
+            let records = await cloudDocs.allCachedRecords()
+            await MainActor.run { [weak self] in
+                self?.cachedCloudDocs = records
+                self?.rebuildWorkspace()
+            }
+        }
+    }
+
+    func openCloudDocsCacheInFinder() {
+        Task { [cloudDocs] in
+            let url = await cloudDocs.cacheDirectoryURL()
+            try? StorageLayout.ensureDirectory(url)
+            await MainActor.run {
+                NSWorkspace.shared.activateFileViewerSelecting([url])
+            }
+        }
+    }
+
+    func runMeetingPrep(inviteText: String, calendarMeeting: CalendarMeeting? = nil) {
+        Task { [weak self] in
+            await self?.runMeetingPrepAsync(inviteText: inviteText, calendarMeeting: calendarMeeting)
+        }
+    }
+
+    private func runMeetingPrepAsync(inviteText: String, calendarMeeting: CalendarMeeting?) async {
+        guard !isPreparingMeeting else { return }
+        isPreparingMeeting = true
+        prepStatusMessage = "正在解析会议邀请并拉取关联飞书 / 腾讯文档…"
+        let currentProfile = activeProfile
+        let llmSettings = settings.llm
+        let key = apiKey ?? KeychainSecret.load(account: LLMClient.keychainAccount)
+
+        let outcome = await MeetingPrepService.prepare(
+            inviteText: inviteText,
+            calendarTitle: calendarMeeting?.title,
+            calendarAttendees: calendarMeeting?.attendees ?? [],
+            calendarNotes: calendarMeeting?.notes,
+            profile: currentProfile,
+            workspaceIndexer: index,
+            store: store,
+            cloudDocs: cloudDocs,
+            settings: llmSettings,
+            apiKey: key
+        )
+
+        let records = await cloudDocs.allCachedRecords()
+        cachedCloudDocs = records
+        activePrepOutcome = outcome
+        isPreparingMeeting = false
+
+        var summaryBits: [String] = []
+        if !outcome.pulledDocs.isEmpty { summaryBits.append("拉取 \(outcome.pulledDocs.count) 篇云文档") }
+        if outcome.matchedMeetingsCount > 0 { summaryBits.append("命中 \(outcome.matchedMeetingsCount) 场历史会议") }
+        if !outcome.matchedCodeCitations.isEmpty { summaryBits.append("\(outcome.matchedCodeCitations.count) 处代码锚点") }
+        if !outcome.pullErrors.isEmpty { summaryBits.append("部分拉取失败：\(outcome.pullErrors[0])") }
+        prepStatusMessage = summaryBits.isEmpty ? "备战速查卡已就绪" : "已备战：\(summaryBits.joined(separator: " · "))"
+
+        // Persist onto active profile (or create a clean meeting-prep profile) and refresh WorkspaceBrief.
+        if var profile = currentProfile {
+            profile.meetingInviteText = inviteText
+            profile.preparedCheatSheet = outcome.cheatSheetMarkdown
+            profile.preparedGlossary = outcome.glossaryTerms
+            profile.preparedSynonyms = outcome.oralToCodeSynonyms
+            profile.preparedUpdatedMS = outcome.generatedAtMS
+            saveWorkspaceProfile(profile)
+        } else {
+            let created = CopilotWorkspaceProfile(
+                name: outcome.title.isEmpty ? "会前备战" : String(outcome.title.prefix(32)),
+                folderPaths: [],
+                sessionGoal: String(inviteText.prefix(240)),
+                meetingInviteText: inviteText,
+                preparedCheatSheet: outcome.cheatSheetMarkdown,
+                preparedGlossary: outcome.glossaryTerms,
+                preparedSynonyms: outcome.oralToCodeSynonyms,
+                preparedUpdatedMS: outcome.generatedAtMS
+            )
+            saveWorkspaceProfile(created)
+        }
+    }
+
     private func rebuildWorkspace() {
         guard started else {
             sessionGoal = activeProfile?.sessionGoal ?? ""
@@ -711,30 +1044,45 @@ final class CopilotCoordinator: ObservableObject {
         // Keep it and any tool results in chat history out of the new workspace.
         index = WorkspaceIndexer()
         retireAppChat()
-        appChatEngine = MeetingCopilotEngine(workspaceIndexer: index, store: store)
+        appChatEngine = MeetingCopilotEngine(workspaceIndexer: index, store: store, cloudDocs: cloudDocs)
         appChatMessages = []
         appChatNotice = nil
         dismissAppChatSource()
         previewedMeetingHit = nil
         resetSession(preserveLiveTranscript: preserveLive)
-        guard wantsIndexing, profile != nil else { indexing = nil; return }
         let role = settings.userRoleBrief
-        indexing = Task.detached(priority: .utility) { [weak self, index, store] in
-            let pins = profile?.pinnedMeetingKeys ?? []
-            let goal = profile?.sessionGoal.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        indexing = Task.detached(priority: .utility) { [weak self, index, store, cloudDocs] in
+            let cloudRoots = await cloudDocs.activeCacheRoots()
+            let effectiveProfile = profile ?? (cloudRoots.isEmpty ? nil : CopilotWorkspaceProfile(
+                id: "wp_clouddocs_auto",
+                name: "云文档知识库",
+                folderPaths: []
+            ))
+            guard wantsIndexing, let effectiveProfile else {
+                await MainActor.run { [weak self] in
+                    guard let self, self.indexingGeneration == gen else { return }
+                    self.isIndexingWorkspace = false
+                }
+                return
+            }
+            let pins = effectiveProfile.pinnedMeetingKeys
+            let goal = effectiveProfile.sessionGoal.trimmingCharacters(in: .whitespacesAndNewlines)
             // Warm the segment cache even without a goal. Never add unrelated results
             // from the warm-up query to the model's workspace context.
             let warmOnly = goal.isEmpty && pins.isEmpty
             let history = try? store.rankRelevantHistory(query: warmOnly ? "会议" : goal, pinnedMeetingKeys: pins)
             guard !Task.isCancelled else { return }
-            let brief = profile.map {
-                index.index(profile: $0, historicalHits: warmOnly ? [] : history ?? [], userRoleBrief: role)
-            }
+            let brief = index.index(
+                profile: effectiveProfile,
+                historicalHits: warmOnly ? [] : history ?? [],
+                userRoleBrief: role,
+                extraFolderPaths: cloudRoots
+            )
             await MainActor.run { [weak self] in
                 guard let self, !Task.isCancelled, self.indexingGeneration == gen else { return }
                 self.activeBrief = brief
                 self.isIndexingWorkspace = false
-                if brief != nil { self.configure() }
+                self.configure()
             }
         }
     }
@@ -775,7 +1123,7 @@ final class CopilotCoordinator: ObservableObject {
         insight = CopilotInsightSnapshot()
         resizeHUD()
         retireEngine()
-        engine = MeetingCopilotEngine(workspaceIndexer: index, store: store)
+        engine = MeetingCopilotEngine(workspaceIndexer: index, store: store, cloudDocs: cloudDocs)
         syncAutoPrompt()
         syncMeetingContext()
         configure()
@@ -1066,6 +1414,17 @@ final class CopilotCoordinator: ObservableObject {
                 }
                 if line.isFinal { draftMentions[line.track] = nil }
             }
+            if !line.isFinal && line.track != .me {
+                let nowMS = DayTime.nowMS()
+                if line.text.count >= 12 && nowMS - lastDraftPrewarmMS >= 800 {
+                    lastDraftPrewarmMS = nowMS
+                    let draftQuery = String(line.text.suffix(120))
+                    let idx = index
+                    Task.detached(priority: .utility) {
+                        _ = idx.search(query: draftQuery, limit: 2, deadline: .now() + .milliseconds(15))
+                    }
+                }
+            }
             guard line.isFinal else { continue }
             let turn = annotatedTurn(line, aliases: aliases)
             enqueueTurn(turn)
@@ -1263,14 +1622,17 @@ final class CopilotCoordinator: ObservableObject {
     ) -> (SourcePreview?, HistoricalMeetingHit?) {
         if let resolved = index.resolveCitation(citation) {
             let passage = index.readFileWindow(absolutePath: resolved.url.path, aroundLine: resolved.line)
+            let remote = CloudDocsSyncManager.extractSourceURL(fromCachedFile: resolved.url)
             return (SourcePreview(title: citation, text: passage ?? "（无法读取文件片段）",
-                                  file: passage == nil ? nil : resolved.url), nil)
+                                  file: passage == nil ? nil : resolved.url, remoteURL: remote), nil)
         }
         if let hit = index.search(query: query, limit: 10).first(where: { $0.citation == citation }) {
             let chunk = hit.chunk
             let passage = index.readFileWindow(absolutePath: chunk.absolutePath, aroundLine: chunk.startLine)
+            let fileURL = URL(fileURLWithPath: chunk.absolutePath)
+            let remote = CloudDocsSyncManager.extractSourceURL(fromCachedFile: fileURL)
             return (SourcePreview(title: citation, text: passage ?? chunk.snippet,
-                                  file: passage == nil ? nil : URL(fileURLWithPath: chunk.absolutePath)), nil)
+                                  file: passage == nil ? nil : fileURL, remoteURL: remote), nil)
         }
         let history = try? store.rankRelevantHistory(query: query, pinnedMeetingKeys: pins)
         if let meeting = history?.first(where: { $0.citation == citation }) {

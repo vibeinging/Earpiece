@@ -113,6 +113,7 @@ struct SettingsPane: View {
                     switch selectedTab {
                     case .intelligence:
                         WorkspaceProfilesCard(copilot: copilot)
+                        CloudDocsIntegrationCard(copilot: copilot)
                         copilotCard
                         aiModelCard
                         speakersCard
@@ -230,12 +231,50 @@ struct SettingsPane: View {
                         }
 
                         HStack(spacing: 10) {
-                            Text("模型名称")
+                            Text("主模型")
                                 .font(AearFont.callout)
                                 .frame(width: 82, alignment: .leading)
                             TextField(controller.settings.llm.preset.defaultModel, text: setting(\.llm.model))
                                 .textFieldStyle(.roundedBorder)
                                 .font(AearFont.mono)
+                        }
+                        Text("用于会后五段式纪要与会前深度备战。")
+                            .font(AearFont.meta)
+                            .foregroundStyle(.secondary)
+                            .padding(.leading, 92)
+
+                        HStack(spacing: 10) {
+                            Text("极速提词")
+                                .font(AearFont.callout)
+                                .frame(width: 82, alignment: .leading)
+                            TextField(
+                                controller.settings.llm.preset.defaultFastCopilotModel.isEmpty
+                                    ? "可选，留空同主模型（建议非思考 Flash 模型）"
+                                    : "推荐：\(controller.settings.llm.preset.defaultFastCopilotModel)",
+                                text: setting(\.llm.copilotModel)
+                            )
+                            .textFieldStyle(.roundedBorder)
+                            .font(AearFont.mono)
+
+                            let recommendedFast = controller.settings.llm.preset.defaultFastCopilotModel
+                            if !recommendedFast.isEmpty && controller.settings.llm.copilotModel != recommendedFast {
+                                Button("用 \(recommendedFast)") {
+                                    controller.updateSettings { $0.llm.copilotModel = recommendedFast }
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                            }
+                        }
+
+                        if LLMSettings.isLikelySlowReasoningModel(controller.settings.llm.effectiveCopilotModel) {
+                            HStack(alignment: .top, spacing: 6) {
+                                Image(systemName: "exclamationmark.triangle.fill")
+                                    .foregroundStyle(.orange)
+                                Text("当前实时提词模型「\(controller.settings.llm.effectiveCopilotModel)」属于推理思考模型，首字通常需 8～20 秒易跟不上对话节奏。建议在「极速提词」槽位改填非思考极速模型（如 deepseek-chat / qwen-turbo / flash）。")
+                                    .font(AearFont.meta)
+                                    .foregroundStyle(.orange)
+                            }
+                            .padding(.leading, 92)
                         }
 
                         if controller.settings.llm.requiresAPIKey {
@@ -329,25 +368,42 @@ struct SettingsPane: View {
                             VStack(alignment: .leading, spacing: 10) {
                                 LabeledContent("温度覆盖") {
                                     TextField("默认", text: $llmTemperatureText)
+                                        .textFieldStyle(.roundedBorder)
                                         .frame(width: 90)
                                     Text("0–2，留空用场景默认")
                                         .font(AearFont.meta)
                                         .foregroundStyle(.secondary)
                                 }
                                 .font(AearFont.callout)
+                                .onChange(of: controller.settings.llm.temperatureOverride, initial: true) { _, newValue in
+                                    let formatted = newValue.map { "\($0)" } ?? ""
+                                    let trimmed = llmTemperatureText.trimmingCharacters(in: .whitespacesAndNewlines)
+                                    let currentParsed = Double(trimmed)
+                                    if newValue == nil {
+                                        if !trimmed.isEmpty && currentParsed != nil && (0...2).contains(currentParsed!) {
+                                            llmTemperatureText = ""
+                                        }
+                                    } else if currentParsed != newValue {
+                                        llmTemperatureText = formatted
+                                    }
+                                }
                                 .onChange(of: llmTemperatureText) { _, newValue in
                                     let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
                                     if trimmed.isEmpty {
-                                        controller.updateSettings { $0.llm.temperatureOverride = nil }
+                                        if controller.settings.llm.temperatureOverride != nil {
+                                            controller.updateSettings { $0.llm.temperatureOverride = nil }
+                                        }
                                     } else if let value = Double(trimmed), (0...2).contains(value) {
-                                        controller.updateSettings { $0.llm.temperatureOverride = value }
+                                        if controller.settings.llm.temperatureOverride != value {
+                                            controller.updateSettings { $0.llm.temperatureOverride = value }
+                                        }
                                     }
                                 }
 
                                 TokenLimitField("全局 Max Tokens", value: setting(\.llm.maxTokensOverride), placeholder: "场景默认")
                                 TokenLimitField("纪要与纠错", value: setting(\.llm.summaryMaxTokensOverride))
                                 TokenLimitField("副驾与轻任务", value: setting(\.llm.lightMaxTokensOverride))
-                                Text("分组留空时沿用全局上限。纪要包含分段和汇总，轻任务包含翻译、摘要压缩、测试连接和 Agent。额外请求体中的 max_tokens 优先级最高。")
+                                Text("分组留空时沿用全局上限。纪要包含分段、汇总与会前备战，轻任务包含翻译、摘要压缩、测试连接和 Agent。额外请求体中的 max_tokens 优先级最高。")
                                     .font(AearFont.meta)
                                     .foregroundStyle(.secondary)
                                     .fixedSize(horizontal: false, vertical: true)
@@ -405,9 +461,6 @@ struct SettingsPane: View {
                                     .fixedSize(horizontal: false, vertical: true)
                             }
                             .padding(.top, 8)
-                            .onAppear {
-                                llmTemperatureText = controller.settings.llm.temperatureOverride.map { "\($0)" } ?? ""
-                            }
                         }
                         .font(AearFont.metaMedium)
                         .foregroundStyle(.secondary)
@@ -529,6 +582,7 @@ struct SettingsPane: View {
                         .foregroundStyle(.orange)
                 }
                 TextField(placeholder, text: $text)
+                    .textFieldStyle(.roundedBorder)
                     .frame(width: 100)
             }
             .font(AearFont.callout)
@@ -2156,6 +2210,402 @@ private struct WorkspaceProfileEditor: View {
         for url in panel.urls {
             let path = url.standardizedFileURL.path
             if !profile.folderPaths.contains(path) { profile.folderPaths.append(path) }
+        }
+    }
+}
+
+private struct CloudDocsIntegrationCard: View {
+    @ObservedObject var copilot: CopilotCoordinator
+    @State private var quickLinkText = ""
+    @State private var showFeishuAdvanced = false
+    @State private var feishuAppID = ""
+    @State private var feishuAppSecret = ""
+    @State private var feishuManualToken = ""
+    @State private var feishuBrand = "feishu"
+    @State private var tencentToken = ""
+    @State private var tencentEndpoint = CloudDocsConfiguration.defaultTencentMCPEndpoint
+    @State private var tencentTestResult: (ok: Bool, message: String)?
+    @State private var isTestingTencent = false
+    @State private var discoveredFeishuSpaces: [FeishuRemoteSpace] = []
+    @State private var discoveredTencentNodes: [TencentDocRemoteItem] = []
+    @State private var showCachedList = false
+    @State private var syncIntervalMinutes = 60
+
+    var body: some View {
+        GlassCard(cornerRadius: 16, padding: 20) {
+            VStack(alignment: .leading, spacing: 14) {
+                HStack(spacing: 10) {
+                    Label("飞书 & 腾讯文档联通", systemImage: "cloud.fill")
+                        .font(.headline)
+                    Spacer()
+                    if !copilot.cachedCloudDocs.isEmpty {
+                        Text("已缓存 \(copilot.cachedCloudDocs.count) 篇")
+                            .font(AearFont.meta)
+                            .foregroundStyle(AearTheme.cerulean)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 3.5)
+                            .background(AearTheme.cerulean.opacity(0.14), in: Capsule())
+                    }
+                    Button("打开本地缓存") {
+                        copilot.openCloudDocsCacheInFinder()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+
+                Text("支持直接贴飞书 / 腾讯文档链接秒拉，或绑定知识空间 / 目录定期增量同步为本地 Markdown。开会现场 <10ms 离线检索，零网络等待。")
+                    .font(AearFont.meta)
+                    .foregroundStyle(.secondary)
+
+                // 1) Quick pull by pasting links
+                HStack(spacing: 8) {
+                    TextField("粘贴飞书文档 / Wiki 或腾讯文档（docs.qq.com）链接立即拉取…", text: $quickLinkText)
+                        .textFieldStyle(.roundedBorder)
+                    Button {
+                        let input = quickLinkText
+                        quickLinkText = ""
+                        copilot.pullCloudDocs(fromText: input)
+                    } label: {
+                        HStack(spacing: 5) {
+                            if copilot.isSyncingCloudDocs { ProgressView().controlSize(.mini) }
+                            Text("立即拉取")
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(AearTheme.cerulean)
+                    .disabled(copilot.isSyncingCloudDocs || quickLinkText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+
+                if let notice = copilot.cloudDocsNotice {
+                    Text(notice)
+                        .font(AearFont.meta)
+                        .foregroundStyle(AearTheme.cerulean)
+                }
+
+                Divider().opacity(0.45)
+
+                // 2) Feishu Section
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(spacing: 8) {
+                        Text("飞书云文档 / 知识库")
+                            .font(AearFont.bodyMedium)
+                        if copilot.larkCLIStatus.available {
+                            let label = copilot.larkCLIStatus.userName.map { "已自动复用本机 lark-cli（\($0)）" } ?? "已自动复用本机 lark-cli"
+                            TahoeTagPill(text: label, style: .green, showDot: true)
+                        } else {
+                            TahoeTagPill(text: "未检测到本机 lark-cli", style: .neutral)
+                        }
+                        Spacer()
+                        Button("浏览飞书知识空间") {
+                            Task {
+                                if let spaces = try? await copilot.browseFeishuWikiSpaces() {
+                                    discoveredFeishuSpaces = spaces
+                                }
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+
+                    if !discoveredFeishuSpaces.isEmpty {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("点击订阅并增量同步到本地：")
+                                .font(AearFont.meta)
+                                .foregroundStyle(.secondary)
+                            ForEach(discoveredFeishuSpaces.prefix(8)) { space in
+                                HStack {
+                                    Text(space.name).font(AearFont.callout).lineLimit(1)
+                                    Spacer()
+                                    Button("订阅同步") {
+                                        copilot.addCloudDocSubscription(CloudDocSubscription(
+                                            platform: .feishu,
+                                            kind: .wikiSpace,
+                                            targetIDOrURL: space.spaceID,
+                                            title: "飞书知识库 · \(space.name)",
+                                            autoSyncIntervalMinutes: syncIntervalMinutes
+                                        ))
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
+                                }
+                            }
+                        }
+                        .padding(10)
+                        .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    }
+
+                    DisclosureGroup("飞书开放平台 OAuth 扫码 / 自建应用凭证（无 lark-cli 时使用）", isExpanded: $showFeishuAdvanced) {
+                        VStack(alignment: .leading, spacing: 10) {
+                            Toggle("优先复用本机已登录的 lark-cli", isOn: Binding(
+                                get: { copilot.cloudDocsConfig.preferLocalLarkCLI },
+                                set: { copilot.saveCloudDocsSettings(preferLocalLarkCLI: $0) }
+                            ))
+                            .font(AearFont.callout)
+                            .toggleStyle(.switch)
+
+                            HStack(spacing: 10) {
+                                Text("版本").font(AearFont.callout).frame(width: 74, alignment: .leading)
+                                Picker("", selection: $feishuBrand) {
+                                    Text("飞书中国版 (feishu.cn)").tag("feishu")
+                                    Text("Lark 国际版 (larksuite.com)").tag("lark")
+                                }
+                                .labelsHidden()
+                                .frame(width: 220)
+                            }
+                            HStack(spacing: 10) {
+                                Text("App ID").font(AearFont.callout).frame(width: 74, alignment: .leading)
+                                TextField("cli_xxxxxxxx", text: $feishuAppID)
+                                    .textFieldStyle(.roundedBorder)
+                                    .font(AearFont.mono)
+                            }
+                            HStack(spacing: 10) {
+                                Text("App Secret").font(AearFont.callout).frame(width: 74, alignment: .leading)
+                                SecureField("仅保存在系统钥匙串…", text: $feishuAppSecret)
+                                    .textFieldStyle(.roundedBorder)
+                                    .font(AearFont.mono)
+                            }
+                            HStack(spacing: 10) {
+                                Text("用户 Token").font(AearFont.callout).frame(width: 74, alignment: .leading)
+                                SecureField("可选：直接填 user_access_token", text: $feishuManualToken)
+                                    .textFieldStyle(.roundedBorder)
+                                    .font(AearFont.mono)
+                            }
+                            HStack(spacing: 8) {
+                                Button("飞书浏览器扫码授权") {
+                                    copilot.startFeishuBrowserOAuth(appID: feishuAppID, appSecret: feishuAppSecret, brand: feishuBrand)
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .tint(AearTheme.cerulean)
+                                .controlSize(.small)
+                                .disabled(feishuAppID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || feishuAppSecret.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+                                Button("保存凭证") {
+                                    copilot.saveCloudDocsSettings(
+                                        feishuBrand: feishuBrand,
+                                        feishuAppID: feishuAppID,
+                                        feishuAppSecret: feishuAppSecret,
+                                        feishuManualToken: feishuManualToken
+                                    )
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                            }
+                            Text("在飞书开放平台应用安全设置添加回调地址 http://127.0.0.1:24682/feishu/oauth/callback 即可一键扫码登录。")
+                                .font(AearFont.meta)
+                                .foregroundStyle(.secondary)
+                        }
+                        .padding(.top, 8)
+                    }
+                    .font(AearFont.metaMedium)
+                    .foregroundStyle(.secondary)
+                }
+
+                Divider().opacity(0.45)
+
+                // 3) Tencent Docs Section
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(spacing: 8) {
+                        Text("腾讯文档（官方 MCP 开放平台）")
+                            .font(AearFont.bodyMedium)
+                        Spacer()
+                        Button("获取 Token ↗") {
+                            if let url = URL(string: "https://docs.qq.com") {
+                                NSWorkspace.shared.open(url)
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+
+                    HStack(spacing: 10) {
+                        Text("API Token")
+                            .font(AearFont.callout)
+                            .frame(width: 74, alignment: .leading)
+                        SecureField("登录 docs.qq.com → 更多操作 → 开放平台 获取", text: $tencentToken)
+                            .textFieldStyle(.roundedBorder)
+                            .font(AearFont.mono)
+                        Button("保存") {
+                            copilot.saveCloudDocsSettings(tencentEndpoint: tencentEndpoint, tencentToken: tencentToken)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(AearTheme.cerulean)
+                        .controlSize(.small)
+                    }
+
+                    HStack(spacing: 8) {
+                        Button {
+                            isTestingTencent = true
+                            let tok = tencentToken.trimmingCharacters(in: .whitespacesAndNewlines)
+                            if !tok.isEmpty {
+                                copilot.saveCloudDocsSettings(tencentEndpoint: tencentEndpoint, tencentToken: tok)
+                            }
+                            Task {
+                                let res = await copilot.testTencentDocsConnection(
+                                    tokenOverride: tok.isEmpty ? nil : tok,
+                                    endpoint: tencentEndpoint
+                                )
+                                tencentTestResult = res
+                                isTestingTencent = false
+                            }
+                        } label: {
+                            HStack(spacing: 5) {
+                                if isTestingTencent { ProgressView().controlSize(.mini) }
+                                Text(isTestingTencent ? "测试中…" : "测试连接")
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(isTestingTencent)
+
+                        Button("浏览腾讯文档空间") {
+                            Task {
+                                if let nodes = try? await copilot.browseTencentSpaceNodes() {
+                                    discoveredTencentNodes = nodes
+                                }
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+
+                        Button("订阅我的空间根目录") {
+                            copilot.addCloudDocSubscription(CloudDocSubscription(
+                                platform: .tencentDocs,
+                                kind: .folder,
+                                targetIDOrURL: "",
+                                title: "腾讯文档 · 我的空间",
+                                autoSyncIntervalMinutes: syncIntervalMinutes
+                            ))
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+
+                        if let res = tencentTestResult {
+                            Label(res.message, systemImage: res.ok ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                                .font(AearFont.meta)
+                                .foregroundStyle(res.ok ? Color(red: 0.16, green: 0.68, blue: 0.56) : .orange)
+                                .lineLimit(2)
+                        }
+                    }
+
+                    if !discoveredTencentNodes.isEmpty {
+                        VStack(alignment: .leading, spacing: 6) {
+                            ForEach(discoveredTencentNodes.prefix(8)) { node in
+                                HStack {
+                                    Image(systemName: node.isFolder ? "folder" : "doc.text")
+                                        .foregroundStyle(.secondary)
+                                    Text(node.title).font(AearFont.callout).lineLimit(1)
+                                    Spacer()
+                                    if node.isFolder {
+                                        Button("订阅目录") {
+                                            copilot.addCloudDocSubscription(CloudDocSubscription(
+                                                platform: .tencentDocs,
+                                                kind: .folder,
+                                                targetIDOrURL: node.fileID,
+                                                title: "腾讯文档 · \(node.title)",
+                                                autoSyncIntervalMinutes: syncIntervalMinutes
+                                            ))
+                                        }
+                                        .buttonStyle(.bordered)
+                                        .controlSize(.small)
+                                    } else {
+                                        Button("拉取") {
+                                            copilot.pullCloudDocs(fromText: node.url)
+                                        }
+                                        .buttonStyle(.bordered)
+                                        .controlSize(.small)
+                                    }
+                                }
+                            }
+                        }
+                        .padding(10)
+                        .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    }
+                }
+
+                // 4) Subscriptions & Cached Documents
+                if !copilot.cloudDocsConfig.subscriptions.isEmpty {
+                    Divider().opacity(0.45)
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("已订阅的定时同步源")
+                            .font(AearFont.calloutMedium)
+                        ForEach(copilot.cloudDocsConfig.subscriptions) { sub in
+                            HStack(spacing: 8) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(sub.title).font(AearFont.callout).lineLimit(1)
+                                    HStack(spacing: 8) {
+                                        Text(sub.autoSyncIntervalMinutes > 0 ? "每 \(sub.autoSyncIntervalMinutes) 分钟增量同步" : "手动同步")
+                                        if sub.lastSyncCount > 0 { Text("· \(sub.lastSyncCount) 篇") }
+                                        if let err = sub.lastError { Text("· \(err)").foregroundStyle(.orange) }
+                                    }
+                                    .font(AearFont.meta)
+                                    .foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                Button("立即同步") { copilot.syncCloudDocSubscription(id: sub.id) }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
+                                    .disabled(copilot.isSyncingCloudDocs)
+                                Button(role: .destructive) {
+                                    copilot.removeCloudDocSubscription(id: sub.id)
+                                } label: {
+                                    Image(systemName: "trash")
+                                }
+                                .buttonStyle(.plain)
+                                .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                }
+
+                if !copilot.cachedCloudDocs.isEmpty {
+                    DisclosureGroup("已缓存云文档列表（\(copilot.cachedCloudDocs.count) 篇）", isExpanded: $showCachedList) {
+                        VStack(alignment: .leading, spacing: 6) {
+                            ForEach(copilot.cachedCloudDocs.prefix(20)) { doc in
+                                HStack(spacing: 8) {
+                                    Text(doc.platform == .feishu ? "飞书" : "腾讯")
+                                        .font(AearFont.meta)
+                                        .foregroundStyle(AearTheme.cerulean)
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(AearTheme.cerulean.opacity(0.12), in: Capsule())
+                                    Text(doc.title).font(AearFont.callout).lineLimit(1)
+                                    Spacer()
+                                    if let url = URL(string: doc.sourceURL) {
+                                        Button("原文档 ↗") { NSWorkspace.shared.open(url) }
+                                            .buttonStyle(.plain)
+                                            .font(AearFont.meta)
+                                            .foregroundStyle(AearTheme.cerulean)
+                                    }
+                                    Button {
+                                        copilot.removeCachedCloudDoc(id: doc.id)
+                                    } label: {
+                                        Image(systemName: "xmark.circle")
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                        }
+                        .padding(.top, 6)
+                    }
+                    .font(AearFont.metaMedium)
+                    .foregroundStyle(.secondary)
+                }
+            }
+        }
+        .task {
+            copilot.refreshCloudDocsState()
+            feishuAppID = copilot.cloudDocsConfig.feishuAppID
+            feishuBrand = copilot.cloudDocsConfig.feishuBrand
+            tencentEndpoint = copilot.cloudDocsConfig.tencentMCPEndpoint
+            let (secret, tTok) = await Task.detached(priority: .utility) {
+                (
+                    KeychainSecret.load(account: CloudDocsConfiguration.feishuAppSecretKeychainAccount) ?? "",
+                    KeychainSecret.load(account: CloudDocsConfiguration.tencentDocsTokenKeychainAccount) ?? ""
+                )
+            }.value
+            if feishuAppSecret.isEmpty { feishuAppSecret = secret }
+            if tencentToken.isEmpty { tencentToken = tTok }
         }
     }
 }

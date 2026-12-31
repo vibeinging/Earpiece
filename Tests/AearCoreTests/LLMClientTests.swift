@@ -737,6 +737,43 @@ final class LLMClientTests: AearTestCase {
         XCTAssertEqual(full.lightMaxTokensOverride, 600)
     }
 
+    func testStreamingRequestsPreserveAcceptHeaderAndMergeThinkingControls() async throws {
+        let settings = LLMSettings(
+            enabled: true,
+            preset: .qwen,
+            model: "qwen-plus",
+            copilotModel: "qwen-turbo",
+            lightMaxTokensOverride: 900,
+            extraBodyJSON: #"{"enable_thinking":true,"top_p":0.85}"#,
+            extraHeadersJSON: #"{"Accept":"application/json","X-Route":"canary"}"#
+        )
+
+        let stream = CaptureStreamTransport(deltas: ["OK"])
+        _ = try await LLMClient.streamComplete(
+            settings: settings, apiKey: "sk-test", systemPrompt: "s", userPrompt: "u",
+            streamingTransport: stream
+        )
+        let streamReq = try XCTUnwrap(stream.requests.first)
+        XCTAssertEqual(streamReq.value(forHTTPHeaderField: "Accept"), "text/event-stream, application/json")
+        XCTAssertEqual(streamReq.value(forHTTPHeaderField: "X-Route"), "canary")
+
+        let agent = CaptureStreamTransport(deltas: ["OK"])
+        _ = try await LLMClient.streamAgentTurn(
+            settings: settings, apiKey: "sk-test",
+            messages: [.user("u")],
+            disableThinking: true,
+            streamingTransport: agent
+        )
+        let agentReq = try XCTUnwrap(agent.requests.first)
+        XCTAssertEqual(agentReq.value(forHTTPHeaderField: "Accept"), "text/event-stream, application/json")
+        XCTAssertEqual(agentReq.value(forHTTPHeaderField: "X-Route"), "canary")
+        let agentBody = try bodyObject(agentReq)
+        XCTAssertEqual(agentBody["max_tokens"] as? Int, 900)
+        // Explicit extraBodyJSON wins over automatic disableThinking injection.
+        XCTAssertEqual(agentBody["enable_thinking"] as? Bool, true)
+        XCTAssertEqual(try XCTUnwrap(agentBody["top_p"] as? Double), 0.85, accuracy: 0.0001)
+    }
+
     private func runPython(_ script: URL, args: [String]) throws -> String {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/env")

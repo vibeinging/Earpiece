@@ -51,12 +51,13 @@ public final class WorkspaceIndexer: @unchecked Sendable {
 
     public func index(
         profile: CopilotWorkspaceProfile, historicalHits: [HistoricalMeetingHit] = [],
-        userRoleBrief: String = "", maxBriefChars: Int = 2800
+        userRoleBrief: String = "", maxBriefChars: Int = 2800, extraFolderPaths: [String] = []
     ) -> WorkspaceBrief {
         buildLock.lock()
         defer { buildLock.unlock() }
         let start = DispatchTime.now().uptimeNanoseconds
-        let roots = profile.folderPaths.compactMap { path -> String? in
+        let combinedPaths = profile.folderPaths + extraFolderPaths.filter { !profile.folderPaths.contains($0) }
+        let roots = combinedPaths.compactMap { path -> String? in
             guard !Self.blockedPath(path), let path = Self.canonical(path), !Self.blockedPath(path) else { return nil }
             return path == "/" ? path : path + "/"
         }
@@ -84,6 +85,9 @@ public final class WorkspaceIndexer: @unchecked Sendable {
                 return true
             }
         }
+        for term in profile.preparedGlossary where next.glossary.count < 64 && !next.glossary.contains(term) {
+            next.glossary.append(term)
+        }
         // The engine supplies the role separately. Keep searchable content out of its frozen prefix.
         let pins = CopilotMeetingPins(profile.pinnedMeetingKeys)
         var context = ["目标：\(profile.sessionGoal.prefix(500))"]
@@ -92,7 +96,7 @@ public final class WorkspaceIndexer: @unchecked Sendable {
         }
         context += overview
         if !modules.isEmpty { context.append("目录与模块：" + modules.sorted().prefix(24).joined(separator: "、")) }
-        if !next.glossary.isEmpty { context.append("文件名：" + next.glossary.joined(separator: "、")) }
+        if !next.glossary.isEmpty { context.append("文件名：" + next.glossary.prefix(32).joined(separator: "、")) }
         var prompt = ""
         for character in context.joined(separator: "\n").prefix(max(0, maxBriefChars)) {
             guard prompt.utf8.count + character.utf8.count < 2048 else { break }
@@ -102,7 +106,9 @@ public final class WorkspaceIndexer: @unchecked Sendable {
             profileID: profile.id, profileName: profile.name,
             promptContext: prompt, glossaryTerms: next.glossary,
             indexedFileCount: count, indexedChunkCount: 0,
-            buildElapsedMS: Int64((DispatchTime.now().uptimeNanoseconds - start) / 1_000_000)
+            buildElapsedMS: Int64((DispatchTime.now().uptimeNanoseconds - start) / 1_000_000),
+            oralToCodeSynonyms: profile.preparedSynonyms,
+            preparedCheatSheet: profile.preparedCheatSheet
         )
         next.brief = brief
         lock.withLock { snapshot = next }
@@ -123,7 +129,7 @@ public final class WorkspaceIndexer: @unchecked Sendable {
         search(query: query, limit: limit, deadline: .now() + .seconds(2))
     }
 
-    func search(query: String, limit: Int, deadline: DispatchTime) -> [WorkspaceSearchHit] {
+    public func search(query: String, limit: Int, deadline: DispatchTime) -> [WorkspaceSearchHit] {
         let tokens = FastSearchTokenizer.tokenizeQuery(query)
         guard limit > 0, !tokens.terms.isEmpty else { return [] }
         let roots = lock.withLock { snapshot.roots }
