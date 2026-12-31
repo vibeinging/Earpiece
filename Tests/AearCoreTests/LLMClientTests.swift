@@ -92,7 +92,7 @@ final class LLMClientTests: AearTestCase {
         ```
         """)
         let transport = MockTransport { _ in (responseBody, 200) }
-        let settings = LLMSettings(enabled: true, preset: .deepseek)
+        let settings = LLMSettings(enabled: true, preset: .deepseek, summaryMaxTokensOverride: 9000, lightMaxTokensOverride: 800)
 
         let candidates = [
             LLMClient.OverlapCandidate(
@@ -121,6 +121,7 @@ final class LLMClientTests: AearTestCase {
             transport: transport
         )
 
+        XCTAssertEqual(try bodyObject(XCTUnwrap(transport.requests.first))["max_tokens"] as? Int, 9000)
         XCTAssertEqual(refinements.count, 1)
         XCTAssertEqual(refinements[0].segmentID, 10)
         XCTAssertEqual(refinements[0].refinedText, "今天下午三点在二号会议室对齐 A-ear 发版清单。")
@@ -388,10 +389,16 @@ final class LLMClientTests: AearTestCase {
             }
         }
 
-        let settings = LLMSettings(enabled: true, preset: .ollama)
+        let settings = LLMSettings(
+            enabled: true, preset: .ollama, maxTokensOverride: 7000,
+            summaryMaxTokensOverride: 9000, lightMaxTokensOverride: 800
+        )
         let draft = try await LLMClient.summarizeConversation(conv, settings: settings, apiKey: nil, transport: transport)
 
         XCTAssertEqual(transport.requests.count, 3, "Expected 2 Stage-1 window digests + 1 Stage-2 synthesis request")
+        for request in transport.requests {
+            XCTAssertEqual(try bodyObject(request)["max_tokens"] as? Int, 9000)
+        }
         XCTAssertEqual(draft.title, "超长架构评审总结")
         XCTAssertEqual(draft.actionItems.count, 1)
         // Global line #815 maps to segments[814] (id 1814) even though it came from Stage-1 window #2!
@@ -488,15 +495,19 @@ final class LLMClientTests: AearTestCase {
         private let lock = NSLock()
         private(set) var requests: [URLRequest] = []
         private let deltas: [String]
+        private let rejectTools: Bool
 
-        init(deltas: [String]) {
+        init(deltas: [String], rejectTools: Bool = false) {
             self.deltas = deltas
+            self.rejectTools = rejectTools
         }
 
         func stream(_ request: URLRequest) async throws -> AsyncThrowingStream<String, Error> {
-            lock.lock()
-            requests.append(request)
-            lock.unlock()
+            lock.withLock { requests.append(request) }
+            if rejectTools, let data = request.httpBody,
+               let body = try JSONSerialization.jsonObject(with: data) as? [String: Any], body["tools"] != nil {
+                throw LLMError.httpError(400, "tools unsupported")
+            }
             return AsyncThrowingStream { continuation in
                 for delta in deltas { continuation.yield(delta) }
                 continuation.finish()
@@ -566,13 +577,89 @@ final class LLMClientTests: AearTestCase {
 
         var extraWins = settings
         extraWins.temperatureOverride = nil
-        extraWins.maxTokensOverride = nil
+        extraWins.lightMaxTokensOverride = 750
         extraWins.extraBodyJSON = #"{"temperature":0.55,"max_tokens":1234}"#
         let overrideTransport = MockTransport { _ in (try! self.chatCompletionJSON("OK"), 200) }
         _ = try await LLMClient.testConnection(settings: extraWins, apiKey: "sk-test", transport: overrideTransport)
         let extraBody = try bodyObject(try XCTUnwrap(overrideTransport.requests.first))
         XCTAssertEqual(try XCTUnwrap(extraBody["temperature"] as? Double), 0.55, accuracy: 0.0001)
         XCTAssertEqual(extraBody["max_tokens"] as? Int, 1234)
+    }
+
+    func testLightRequestsInheritLegacyLimitUntilExplicitlyOverridden() async throws {
+        let legacy = #"{"enabled":true,"preset":"ollama","maxTokensOverride":8192}"#
+        var settings = try JSONDecoder().decode(LLMSettings.self, from: Data(legacy.utf8))
+        let http = MockTransport { _ in (try self.chatCompletionJSON("OK"), 200) }
+        settings.summaryMaxTokensOverride = 9000
+        _ = try await LLMClient.testConnection(settings: settings, apiKey: nil, transport: http)
+        settings.lightMaxTokensOverride = 800
+        _ = try await LLMClient.testConnection(settings: settings, apiKey: nil, transport: http)
+        _ = try await LLMClient.compactMeetingTurns(
+            previousDigest: "", turnsText: "test", settings: settings, apiKey: nil, transport: http
+        )
+        let stream = CaptureStreamTransport(deltas: ["OK"])
+        _ = try await LLMClient.streamComplete(
+            settings: settings, apiKey: nil, systemPrompt: "s", userPrompt: "u", streamingTransport: stream
+        )
+        _ = try await LLMClient.translateToChinese(
+            englishText: "hello", settings: settings, apiKey: nil, streamingTransport: stream
+        )
+        let agent = CaptureStreamTransport(deltas: ["OK"], rejectTools: true)
+        _ = try await LLMClient.streamAgentTurn(
+            settings: settings, apiKey: nil, messages: [.user("u")],
+            tools: [LLMToolDefinition(name: "lookup", description: "d", parameters: [:])],
+            streamingTransport: agent
+        )
+        XCTAssertEqual(try agent.requests.map { try bodyObject($0)["max_tokens"] as? Int }, [800, 800])
+        XCTAssertNil(try bodyObject(XCTUnwrap(agent.requests.last))["tools"])
+        settings.lightMaxTokensOverride = nil
+        settings.maxTokensOverride = nil
+        _ = try await LLMClient.testConnection(settings: settings, apiKey: nil, transport: http)
+        XCTAssertEqual(try http.requests.map { try bodyObject($0)["max_tokens"] as? Int }, [8192, 800, 800, 256])
+        XCTAssertEqual(try stream.requests.map { try bodyObject($0)["max_tokens"] as? Int }, [800, 800])
+    }
+
+    func testMalformedSuccessfulResponsesDescribeFormatWithoutEchoingPayload() async throws {
+        let settings = LLMSettings(enabled: true, preset: .ollama)
+        let cases = [
+            ("", "空响应"),
+            ("  data: private-marker", "SSE"),
+            ("<html>private-marker</html>", "网页"),
+            ("private-marker" + String(repeating: "x", count: 2000), "合法 JSON"),
+            (#"{"error":{"message":"Bearer private-marker"}}"#, "error"),
+            (#"{"result":"private-marker"}"#, "choices"),
+            (#"{"choices":[]}"#, "数组为空"),
+            (#"{"choices":[{"delta":"private-marker"}]}"#, "choices[0].message"),
+            (#"{"choices":[{"message":{"content":["private-marker"]}}]}"#, "字段类型"),
+            (#"{"choices":[{"message":{"content":""}}]}"#, "正文为空")
+        ]
+        for (payload, expected) in cases {
+            let http = MockTransport { _ in (Data(payload.utf8), 200) }
+            do {
+                _ = try await LLMClient.testConnection(settings: settings, apiKey: nil, transport: http)
+                XCTFail("Expected invalidResponse for \(expected)")
+            } catch LLMError.invalidResponse(let detail) {
+                XCTAssertTrue(detail.contains(expected), detail)
+                XCTAssertFalse(detail.contains("private-marker"))
+                XCTAssertLessThanOrEqual(detail.count, 200)
+            }
+        }
+    }
+
+    func testLengthLimitReportsTruncationAndPreservesConnectionFallback() async throws {
+        let settings = LLMSettings(enabled: true, preset: .ollama)
+        let payload = #"{"choices":[{"message":{"reasoning_content":"private-marker","content":""},"finish_reason":"length"}]}"#
+        let http = MockTransport { _ in (Data(payload.utf8), 200) }
+        _ = try await LLMClient.testConnection(settings: settings, apiKey: nil, transport: http)
+        do {
+            _ = try await LLMClient.compactMeetingTurns(
+                previousDigest: "", turnsText: "test", settings: settings, apiKey: nil, transport: http
+            )
+            XCTFail("Expected truncation error")
+        } catch LLMError.invalidResponse(let detail) {
+            XCTAssertTrue(detail.contains("max_tokens"))
+            XCTAssertFalse(detail.contains("private-marker"))
+        }
     }
 
     func testLLMInvalidOverridesFailBeforeNetwork() async throws {
@@ -587,6 +674,8 @@ final class LLMClientTests: AearTestCase {
         configs.append(make { $0.extraHeadersJSON = #"{"X-Num":123}"# })
         configs.append(make { $0.temperatureOverride = 2.5 })
         configs.append(make { $0.maxTokensOverride = 0 })
+        configs.append(make { $0.summaryMaxTokensOverride = -1 })
+        configs.append(make { $0.lightMaxTokensOverride = 0 })
 
         for settings in configs {
             XCTAssertNotNil(settings.requestOverridesError)
@@ -599,7 +688,7 @@ final class LLMClientTests: AearTestCase {
             do {
                 _ = try await LLMClient.testConnection(settings: settings, apiKey: "sk", transport: http)
                 XCTFail("expected invalidConfig throw")
-            } catch {}
+            } catch LLMError.invalidConfig {}
             XCTAssertTrue(http.requests.isEmpty)
 
             let stream = CaptureStreamTransport(deltas: ["unexpected"])
@@ -609,7 +698,7 @@ final class LLMClientTests: AearTestCase {
                     streamingTransport: stream
                 )
                 XCTFail("expected invalidConfig throw on stream")
-            } catch {}
+            } catch LLMError.invalidConfig {}
             XCTAssertTrue(stream.requests.isEmpty)
         }
     }
@@ -619,19 +708,24 @@ final class LLMClientTests: AearTestCase {
         let decodedLegacy = try JSONDecoder().decode(LLMSettings.self, from: Data(legacy.utf8))
         XCTAssertNil(decodedLegacy.temperatureOverride)
         XCTAssertNil(decodedLegacy.maxTokensOverride)
+        XCTAssertNil(decodedLegacy.summaryMaxTokensOverride)
+        XCTAssertNil(decodedLegacy.lightMaxTokensOverride)
         XCTAssertEqual(decodedLegacy.extraBodyJSON, "")
         XCTAssertEqual(decodedLegacy.extraHeadersJSON, "")
         XCTAssertEqual(decodedLegacy.effectiveTemperature(0.25), 0.25, accuracy: 0.0001)
         XCTAssertEqual(decodedLegacy.effectiveMaxTokens(4096), 4096)
 
-        let explicitNull = #"{"temperatureOverride":null,"maxTokensOverride":null}"#
+        let explicitNull = #"{"temperatureOverride":null,"maxTokensOverride":null,"summaryMaxTokensOverride":null,"lightMaxTokensOverride":null}"#
         let decodedNull = try JSONDecoder().decode(LLMSettings.self, from: Data(explicitNull.utf8))
         XCTAssertNil(decodedNull.temperatureOverride)
         XCTAssertNil(decodedNull.maxTokensOverride)
+        XCTAssertNil(decodedNull.summaryMaxTokensOverride)
+        XCTAssertNil(decodedNull.lightMaxTokensOverride)
 
         var full = LLMSettings(
             enabled: true, preset: .custom, baseURL: "https://gw.example.com/v1", model: "m",
             temperatureOverride: 0.3, maxTokensOverride: 12000,
+            summaryMaxTokensOverride: 24000, lightMaxTokensOverride: 600,
             extraBodyJSON: #"{"reasoning_effort":"none"}"#, extraHeadersJSON: #"{"X-A":"b"}"#
         )
         let data = try JSONEncoder().encode(full)
@@ -639,6 +733,8 @@ final class LLMClientTests: AearTestCase {
         full.applyPreset(.ollama)
         XCTAssertEqual(full.extraBodyJSON, #"{"reasoning_effort":"none"}"#)
         XCTAssertEqual(full.temperatureOverride, 0.3)
+        XCTAssertEqual(full.summaryMaxTokensOverride, 24000)
+        XCTAssertEqual(full.lightMaxTokensOverride, 600)
     }
 
     private func runPython(_ script: URL, args: [String]) throws -> String {

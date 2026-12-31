@@ -65,6 +65,8 @@ public struct LLMSettings: Equatable, Sendable {
 
     public var temperatureOverride: Double?
     public var maxTokensOverride: Int?
+    public var summaryMaxTokensOverride: Int?
+    public var lightMaxTokensOverride: Int?
     public var extraBodyJSON: String
     public var extraHeadersJSON: String
 
@@ -78,6 +80,8 @@ public struct LLMSettings: Equatable, Sendable {
         copilotModel: String = "",
         temperatureOverride: Double? = nil,
         maxTokensOverride: Int? = nil,
+        summaryMaxTokensOverride: Int? = nil,
+        lightMaxTokensOverride: Int? = nil,
         extraBodyJSON: String = "",
         extraHeadersJSON: String = ""
     ) {
@@ -90,6 +94,8 @@ public struct LLMSettings: Equatable, Sendable {
         self.autoSummarizeConversations = autoSummarizeConversations
         self.temperatureOverride = temperatureOverride
         self.maxTokensOverride = maxTokensOverride
+        self.summaryMaxTokensOverride = summaryMaxTokensOverride
+        self.lightMaxTokensOverride = lightMaxTokensOverride
         self.extraBodyJSON = extraBodyJSON
         self.extraHeadersJSON = extraHeadersJSON
     }
@@ -103,6 +109,14 @@ public struct LLMSettings: Equatable, Sendable {
         return value
     }
 
+    func summaryMaxTokens(_ fallback: Int) -> Int {
+        summaryMaxTokensOverride ?? effectiveMaxTokens(fallback)
+    }
+
+    func lightMaxTokens(_ fallback: Int) -> Int {
+        lightMaxTokensOverride ?? effectiveMaxTokens(fallback)
+    }
+
     public func validateRequestOverrides() throws {
         if let temperatureOverride,
            !temperatureOverride.isFinite || temperatureOverride < 0 || temperatureOverride > 2 {
@@ -110,6 +124,12 @@ public struct LLMSettings: Equatable, Sendable {
         }
         if let maxTokensOverride, maxTokensOverride <= 0 {
             throw LLMError.invalidConfig("Max Tokens 覆盖值需为正整数")
+        }
+        if let summaryMaxTokensOverride, summaryMaxTokensOverride <= 0 {
+            throw LLMError.invalidConfig("纪要与纠错的 Max Tokens 需为正整数")
+        }
+        if let lightMaxTokensOverride, lightMaxTokensOverride <= 0 {
+            throw LLMError.invalidConfig("副驾与轻任务的 Max Tokens 需为正整数")
         }
         _ = try extraBodyObject()
         _ = try extraHeadersObject()
@@ -187,7 +207,8 @@ public struct LLMSettings: Equatable, Sendable {
 extension LLMSettings: Codable {
     private enum CodingKeys: String, CodingKey {
         case enabled, preset, baseURL, model, copilotModel, autoOptimizeOverlaps, autoSummarizeConversations
-        case temperatureOverride, maxTokensOverride, extraBodyJSON, extraHeadersJSON
+        case temperatureOverride, maxTokensOverride, summaryMaxTokensOverride, lightMaxTokensOverride
+        case extraBodyJSON, extraHeadersJSON
     }
 
     public init(from decoder: Decoder) throws {
@@ -202,6 +223,8 @@ extension LLMSettings: Codable {
         autoSummarizeConversations = (try? values.decode(Bool.self, forKey: .autoSummarizeConversations)) ?? true
         temperatureOverride = try? values.decode(Double.self, forKey: .temperatureOverride)
         maxTokensOverride = try? values.decode(Int.self, forKey: .maxTokensOverride)
+        summaryMaxTokensOverride = try? values.decode(Int.self, forKey: .summaryMaxTokensOverride)
+        lightMaxTokensOverride = try? values.decode(Int.self, forKey: .lightMaxTokensOverride)
         extraBodyJSON = (try? values.decode(String.self, forKey: .extraBodyJSON)) ?? ""
         extraHeadersJSON = (try? values.decode(String.self, forKey: .extraHeadersJSON)) ?? ""
     }

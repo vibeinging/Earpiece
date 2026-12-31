@@ -24,7 +24,6 @@ struct SettingsPane: View {
     @State private var showLLMAutomation = false
     @State private var showLLMRequestAdvanced = false
     @State private var llmTemperatureText = ""
-    @State private var llmMaxTokensText = ""
     @State private var showSilentAudioAdvanced = false
     @State private var selectedTab: SettingsTab = .intelligence
 
@@ -340,27 +339,18 @@ struct SettingsPane: View {
                                     let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
                                     if trimmed.isEmpty {
                                         controller.updateSettings { $0.llm.temperatureOverride = nil }
-                                    } else if let value = Double(trimmed) {
+                                    } else if let value = Double(trimmed), (0...2).contains(value) {
                                         controller.updateSettings { $0.llm.temperatureOverride = value }
                                     }
                                 }
 
-                                LabeledContent("Max Tokens 覆盖") {
-                                    TextField("默认", text: $llmMaxTokensText)
-                                        .frame(width: 90)
-                                    Text("正整数，留空用默认")
-                                        .font(AearFont.meta)
-                                        .foregroundStyle(.secondary)
-                                }
-                                .font(AearFont.callout)
-                                .onChange(of: llmMaxTokensText) { _, newValue in
-                                    let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
-                                    if trimmed.isEmpty {
-                                        controller.updateSettings { $0.llm.maxTokensOverride = nil }
-                                    } else if let value = Int(trimmed) {
-                                        controller.updateSettings { $0.llm.maxTokensOverride = value }
-                                    }
-                                }
+                                TokenLimitField("全局 Max Tokens", value: setting(\.llm.maxTokensOverride), placeholder: "场景默认")
+                                TokenLimitField("纪要与纠错", value: setting(\.llm.summaryMaxTokensOverride))
+                                TokenLimitField("副驾与轻任务", value: setting(\.llm.lightMaxTokensOverride))
+                                Text("分组留空时沿用全局上限。纪要包含分段和汇总，轻任务包含翻译、摘要压缩、测试连接和 Agent。额外请求体中的 max_tokens 优先级最高。")
+                                    .font(AearFont.meta)
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
 
                                 VStack(alignment: .leading, spacing: 4) {
                                     HStack(spacing: 12) {
@@ -417,7 +407,6 @@ struct SettingsPane: View {
                             .padding(.top, 8)
                             .onAppear {
                                 llmTemperatureText = controller.settings.llm.temperatureOverride.map { "\($0)" } ?? ""
-                                llmMaxTokensText = controller.settings.llm.maxTokensOverride.map { "\($0)" } ?? ""
                             }
                         }
                         .font(AearFont.metaMedium)
@@ -518,17 +507,48 @@ struct SettingsPane: View {
         )
     }
 
+    private struct TokenLimitField: View {
+        let title: String
+        @Binding var value: Int?
+        let placeholder: String
+        @State private var text = ""
+
+        init(_ title: String, value: Binding<Int?>, placeholder: String = "沿用全局") {
+            self.title = title
+            self._value = value
+            self.placeholder = placeholder
+        }
+
+        var body: some View {
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            let invalid = !trimmed.isEmpty && (Int(trimmed) ?? 0) <= 0
+            LabeledContent(title) {
+                if invalid {
+                    Text("请填正整数，当前输入未保存")
+                        .font(AearFont.meta)
+                        .foregroundStyle(.orange)
+                }
+                TextField(placeholder, text: $text)
+                    .frame(width: 100)
+            }
+            .font(AearFont.callout)
+            .onChange(of: value, initial: true) { _, newValue in
+                text = newValue.map(String.init) ?? ""
+            }
+            .onChange(of: text) { _, newText in
+                let raw = newText.trimmingCharacters(in: .whitespacesAndNewlines)
+                let parsed = Int(raw)
+                guard raw.isEmpty || (parsed ?? 0) > 0, parsed != value else { return }
+                value = parsed
+            }
+        }
+    }
+
     private var llmRequestOverridesHint: String? {
         let temp = llmTemperatureText.trimmingCharacters(in: .whitespacesAndNewlines)
         if !temp.isEmpty {
             guard let value = Double(temp), (0...2).contains(value) else {
                 return "温度覆盖需为 0 到 2 之间的数字，留空则使用默认温度。"
-            }
-        }
-        let maxTokens = llmMaxTokensText.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !maxTokens.isEmpty {
-            guard let value = Int(maxTokens), value > 0 else {
-                return "Max Tokens 覆盖需为正整数，留空则使用默认上限。"
             }
         }
         return controller.settings.llm.requestOverridesError
